@@ -1,11 +1,11 @@
-use indicatif::{MultiProgress, ProgressStyle};
+use indicatif::ProgressStyle;
 use owo_colors::{AnsiColors, OwoColorize};
 use std::collections::{HashMap, HashSet};
 use std::fs::{self, OpenOptions};
 use std::io::{self, BufWriter, Write};
 use std::path::{Path, PathBuf};
 use std::time::Instant;
-use zap::{batch, cli, delete, journal, path_utils, protect, size, stop};
+use zap::{batch, cli, delete, journal, protect, size, stop};
 
 #[cfg(windows)]
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -15,7 +15,6 @@ static CONSOLE_ALLOCATED: AtomicBool = AtomicBool::new(false);
 
 fn main() {
     stop::install_handler();
-    zap::parallelism::init_global_pool();
     let start = Instant::now();
 
     let action = cli::parse_args(std::env::args_os().skip(1)).unwrap_or_else(|err| {
@@ -34,7 +33,10 @@ fn main() {
             true
         }
         cli::CliAction::ShowJournal(count) => show_journal(count),
-        cli::CliAction::Run(options) => {
+        cli::CliAction::Run(mut options) => {
+            let settings = zap::settings::Settings::load();
+            options.impact = options.impact.or(Some(settings.impact));
+            options.threads = options.threads.or(settings.threads);
             if options.batch {
                 run_batch(&options, start)
             } else {
@@ -203,9 +205,8 @@ fn confirm_interactive(
         // In parallel — a big tree can take seconds. Users can skip it with
         // --no-size-preview when the prompt must appear immediately. The
         // protected-path confirmation comes later, so preview those too.
-        use rayon::iter::{IntoParallelRefIterator, ParallelIterator};
         let results: Vec<io::Result<size::TreeStats>> = preview
-            .par_iter()
+            .iter()
             .map(|path| delete::preview_path(path, filter, true))
             .collect();
 
@@ -354,7 +355,7 @@ fn run_delete(options: &cli::CliOptions, start: Instant) -> bool {
 
     // Explicit --dry-run: preview only, never prompts. No --yes/--force:
     // show the preview with sizes, then ask for interactive confirmation.
-    if (options.dry_run || options.needs_confirm) && !options.batch {
+    if options.dry_run || options.needs_confirm {
         match confirm_interactive(
             &options.paths,
             options.dry_run,
@@ -385,20 +386,20 @@ fn run_delete(options: &cli::CliOptions, start: Instant) -> bool {
         }
     };
 
-    let errors = if let Some(count) = options.threads.filter(|_| !options.dry_run) {
-        match rayon::ThreadPoolBuilder::new().num_threads(count).build() {
-            Ok(pool) => pool.install(|| run_delete_inner(options, true, allow_dangerous)),
+    let impact = options.impact.unwrap_or_default();
+    zap::process_priority::apply(impact);
+    let errors = if let Some(count) = options.threads {
+        let pool = match zap::parallelism::deletion_pool(Some(count), impact) {
+            Ok(pool) => pool,
             Err(err) => {
-                eprintln!(
-                    "{} failed to configure thread pool: {}",
-                    " ERROR ".on_color(AnsiColors::BrightRed).black(),
-                    err
-                );
+                cli::print_error(&io::Error::other(err));
                 return false;
             }
-        }
+        };
+        pool.install(|| run_delete_parallel(options, allow_dangerous))
     } else {
-        run_delete_inner(options, false, allow_dangerous)
+        zap::parallelism::init_global_pool_for(impact);
+        run_delete_parallel(options, allow_dangerous)
     };
 
     record_journal(options, &errors);
@@ -485,6 +486,7 @@ fn run_bulk_file_roots(
     files: &[PathBuf],
     allow_dangerous: bool,
 ) -> Vec<(PathBuf, std::io::Error)> {
+    let impact = options.impact.unwrap_or_default();
     let bar = if options.silent {
         None
     } else {
@@ -499,8 +501,13 @@ fn run_bulk_file_roots(
         Some(bar)
     };
 
-    let summary =
-        delete::delete_file_roots_bulk(files, options.shred, allow_dangerous, bar.as_ref());
+    let summary = delete::delete_file_roots_bulk_with_impact(
+        files,
+        options.shred,
+        allow_dangerous,
+        bar.as_ref(),
+        impact,
+    );
     if let Some(bar) = bar {
         if summary.errors.is_empty() {
             bar.finish_with_message(format!("Deleted {} files", summary.deleted));
@@ -520,19 +527,10 @@ fn run_bulk_file_roots(
         .collect()
 }
 
-fn run_delete_inner(
-    options: &cli::CliOptions,
-    use_current_pool: bool,
-    allow_dangerous: bool,
-) -> Vec<(PathBuf, std::io::Error)> {
-    run_delete_parallel(options, use_current_pool, allow_dangerous)
-}
-
 fn run_delete_parallel(
     options: &cli::CliOptions,
-    use_current_pool: bool,
     allow_dangerous: bool,
-) -> Vec<(PathBuf, std::io::Error)> {
+) -> Vec<(PathBuf, io::Error)> {
     if let Some(files) = bulk_file_roots_candidate(options, allow_dangerous) {
         return run_bulk_file_roots(options, &files, allow_dangerous);
     }
@@ -546,72 +544,31 @@ fn run_delete_parallel(
         for (path, err) in &errors {
             report_error(path, err);
         }
-        let _ = use_current_pool;
         return errors;
     }
 
-    let errors: std::sync::Mutex<Vec<(PathBuf, std::io::Error)>> =
-        std::sync::Mutex::new(Vec::with_capacity(options.paths.len()));
-
-    // Paths never started because of a stop request are failures, not
-    // successes: the journal and the summary must not report them deleted.
-    let mark_cancelled = |rest: &[PathBuf]| {
-        let mut errors = errors.lock().unwrap();
-        for path in rest {
-            errors.push((
-                path.clone(),
-                io::Error::new(io::ErrorKind::Interrupted, "cancelled by user"),
-            ));
-        }
-    };
-
-    if options.silent {
-        rayon::scope(|s| {
-            for (i, path) in options.paths.iter().enumerate() {
-                if stop::is_stop_requested() {
-                    mark_cancelled(&options.paths[i..]);
-                    break;
-                }
-                let opts = options
-                    .to_delete_options(use_current_pool, allow_dangerous)
-                    .silent();
-                s.spawn(|_| {
-                    let result = delete::delete_path(path, opts);
-                    if let Err(err) = result {
-                        report_error(path, &err);
-                        errors.lock().unwrap().push((path.clone(), err));
-                    }
-                });
-            }
-        });
-        return errors.into_inner().unwrap();
-    }
-
-    let mp = MultiProgress::new();
-    mp.set_move_cursor(true);
-    rayon::scope(|s| {
-        for (i, path) in options.paths.iter().enumerate() {
+    // One root at a time: directory paths share this pool rather than
+    // starting several independent scanners for a mixed selection.
+    options
+        .paths
+        .iter()
+        .filter_map(|path| {
             if stop::is_stop_requested() {
-                mark_cancelled(&options.paths[i..]);
-                break;
+                return Some((
+                    path.clone(),
+                    io::Error::new(io::ErrorKind::Interrupted, "cancelled by user"),
+                ));
             }
-            let bar = indicatif::ProgressBar::new_spinner();
-            bar.set_prefix(path_utils::progress_name(path));
-            let bar = mp.add(bar);
-            let opts = options
-                .to_delete_options(use_current_pool, allow_dangerous)
-                .with_bar(bar);
-            s.spawn(|_| {
-                let result = delete::delete_path(path, opts);
-                if let Err(err) = result {
+            let result =
+                delete::delete_path(path, options.to_delete_options(true, allow_dangerous));
+            result.err().map(|err| {
+                if !options.silent && err.kind() != io::ErrorKind::Interrupted {
                     report_error(path, &err);
-                    errors.lock().unwrap().push((path.clone(), err));
                 }
-            });
-        }
-    });
-
-    errors.into_inner().unwrap()
+                (path.clone(), err)
+            })
+        })
+        .collect()
 }
 
 #[cfg(windows)]
@@ -733,7 +690,7 @@ mod tests {
             panic!("expected a run");
         };
         stop::request_stop();
-        let errors = run_delete_parallel(&options, false, false);
+        let errors = run_delete_parallel(&options, false);
         stop::reset();
         assert_eq!(errors.len(), 2);
         assert!(errors

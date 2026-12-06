@@ -38,12 +38,15 @@ mod retry;
 #[cfg(test)]
 mod tests;
 
-pub use bulk::{delete_file_roots_bulk, BulkDeleteSummary};
+pub use bulk::{delete_file_roots_bulk, delete_file_roots_bulk_with_impact, BulkDeleteSummary};
 #[cfg(test)]
 pub use directory::delete_directory;
 use directory::delete_directory_inner;
 pub use preview::preview_path;
-pub use retry::{delete_symlink, remove_dir_with_retry, remove_file_with_retry, set_writable};
+pub use retry::{
+    delete_symlink, remove_dir_with_retry, remove_file_with_retry, remove_file_with_retry_impact,
+    set_writable,
+};
 
 /// Adaptive chunk size: keeps every Rayon thread busy with roughly 256
 /// entries while clamped to [64, 65536] to avoid extremes.
@@ -77,6 +80,7 @@ pub(crate) fn is_injected_failure(path: &Path) -> bool {
 #[derive(Default)]
 pub struct DeleteOptions {
     pub threads: Option<usize>,
+    pub impact: crate::parallelism::Impact,
     pub silent: bool,
     pub bar: Option<ProgressBar>,
     pub allow_dangerous: bool,
@@ -89,6 +93,10 @@ pub struct DeleteOptions {
 impl DeleteOptions {
     pub fn with_threads(mut self, threads: Option<usize>) -> Self {
         self.threads = threads;
+        self
+    }
+    pub fn with_impact(mut self, impact: crate::parallelism::Impact) -> Self {
+        self.impact = impact;
         self
     }
     pub fn silent(mut self) -> Self {
@@ -238,6 +246,7 @@ fn delete_path_inner(path: &Path, opts: DeleteOptions) -> io::Result<()> {
             opts.bar,
             &opts.filter,
             opts.shred,
+            opts.impact,
         )
     } else if metadata.is_file() {
         // Top-level file roots must respect --include/--exclude/--min-size

@@ -1,63 +1,148 @@
 //! Shared concurrency policy for filesystem-heavy work.
 //!
-//! More workers do not imply more throughput for metadata operations. Keeping
-//! the default bounded avoids scheduler thrashing and lets the UI remain
-//! responsive, while an explicit user value still permits tuning fast SSDs.
+//! The impact profile is deliberately separate from an explicit worker count:
+//! `--threads` always wins, while the profile controls automatic defaults,
+//! queue pressure and cooperative yielding.
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Impact {
+    Low,
+    #[default]
+    Balanced,
+    Fast,
+}
+
+impl Impact {
+    pub const ALL: [Self; 3] = [Self::Low, Self::Balanced, Self::Fast];
+
+    pub const fn key(self) -> &'static str {
+        match self {
+            Self::Low => "low",
+            Self::Balanced => "balanced",
+            Self::Fast => "fast",
+        }
+    }
+
+    pub fn automatic_workers(self, logical: usize) -> usize {
+        let logical = logical.max(1);
+        match self {
+            Self::Low => logical.clamp(2, 3),
+            Self::Balanced => logical.clamp(2, 4),
+            Self::Fast => logical.clamp(4, 8),
+        }
+    }
+
+    pub const fn queue_bounds(self) -> (usize, usize) {
+        match self {
+            Self::Low => (64, 128),
+            Self::Balanced => (128, 256),
+            Self::Fast => (256, 512),
+        }
+    }
+
+    pub const fn batch_size(self) -> usize {
+        match self {
+            Self::Low => 64,
+            Self::Balanced => 128,
+            Self::Fast => 256,
+        }
+    }
+
+    pub const fn yield_delay_ms(self) -> u64 {
+        match self {
+            Self::Low => 3,
+            Self::Balanced => 0,
+            Self::Fast => 0,
+        }
+    }
+
+    pub fn parse(value: &str) -> Option<Self> {
+        match value.to_ascii_lowercase().as_str() {
+            "low" | "low-impact" | "quiet" => Some(Self::Low),
+            "balanced" | "normal" => Some(Self::Balanced),
+            "fast" => Some(Self::Fast),
+            _ => None,
+        }
+    }
+}
 
 /// Hard safety ceiling for an explicit `--threads`/GUI override.
 pub const MAX_WORKERS: usize = 64;
-/// Conservative ceiling used when the user did not request a value.
+/// Legacy name retained for callers that need the default cap.
 pub const DEFAULT_MAX_WORKERS: usize = 8;
 
 #[inline]
 pub fn logical_cpus() -> usize {
     std::thread::available_parallelism()
-        .map(|count| count.get())
+        .map(|n| n.get())
         .unwrap_or(4)
         .max(1)
 }
 
-/// Effective worker count for deletion and other I/O-heavy jobs.
 #[inline]
-pub fn worker_count(requested: Option<usize>) -> usize {
+pub fn worker_count_for(requested: Option<usize>, impact: Impact) -> usize {
     requested
-        .unwrap_or_else(|| logical_cpus().min(DEFAULT_MAX_WORKERS))
+        .unwrap_or_else(|| impact.automatic_workers(logical_cpus()))
         .clamp(1, MAX_WORKERS)
 }
 
-/// Size Rayon's global pool to the default worker budget. Deletion is bound
-/// by per-entry kernel cost: past ~8 workers wall time stays flat while the
-/// extra threads only take CPU away from everything else on the machine.
-/// Call once at startup; later calls (or a pool already in use) are no-ops.
-pub fn init_global_pool() {
+#[inline]
+pub fn worker_count(requested: Option<usize>) -> usize {
+    worker_count_for(requested, Impact::Balanced)
+}
+
+pub fn deletion_pool(
+    requested: Option<usize>,
+    impact: Impact,
+) -> Result<rayon::ThreadPool, rayon::ThreadPoolBuildError> {
+    rayon::ThreadPoolBuilder::new()
+        .num_threads(worker_count_for(requested, impact))
+        .start_handler(move |_| crate::process_priority::apply(impact))
+        .build()
+}
+
+pub fn init_global_pool_for(impact: Impact) {
     let _ = rayon::ThreadPoolBuilder::new()
-        .num_threads(worker_count(None))
+        .num_threads(worker_count_for(None, impact))
         .build_global();
 }
 
-/// A scan runs concurrently with deletion, so it receives only a portion of
-/// the shared budget. Four workers are enough to overlap directory reads on
-/// most disks without letting jwalk create an unbounded second pool.
+pub fn init_global_pool() {
+    init_global_pool_for(Impact::Balanced);
+}
+
 #[inline]
 pub fn scan_worker_count(total_workers: usize) -> usize {
     total_workers.clamp(1, MAX_WORKERS).div_ceil(4).clamp(1, 4)
 }
 
-/// Deletion receives the rest of the shared budget. The scanner itself runs
-/// on a coordinator thread, so retain at least one Rayon deletion worker.
 #[inline]
 pub fn delete_worker_count(total_workers: usize) -> usize {
     let total = total_workers.clamp(1, MAX_WORKERS);
     total.saturating_sub(scan_worker_count(total)).max(1)
 }
 
-/// Number of in-flight entries retained by the streaming delete pipeline.
+/// Number of entries kept in flight. This is intentionally independent of the
+/// input size so tens of thousands of Explorer selections apply backpressure.
+#[inline]
+pub fn queue_capacity_for(workers: usize, impact: Impact) -> usize {
+    let (min, max) = impact.queue_bounds();
+    workers.saturating_mul(impact.batch_size()).clamp(min, max)
+}
+
 #[inline]
 pub fn queue_capacity(workers: usize) -> usize {
-    workers
-        .clamp(1, MAX_WORKERS)
-        .saturating_mul(256)
-        .clamp(512, 8192)
+    queue_capacity_for(workers, Impact::Balanced)
+}
+
+#[inline]
+pub fn yield_between_batches(impact: Impact) {
+    let ms = impact.yield_delay_ms();
+    if ms > 0 {
+        std::thread::sleep(std::time::Duration::from_millis(ms));
+    } else {
+        std::thread::yield_now();
+    }
 }
 
 #[cfg(test)]
@@ -66,18 +151,19 @@ mod tests {
 
     #[test]
     fn explicit_worker_count_is_safely_clamped() {
-        assert_eq!(worker_count(Some(0)), 1);
-        assert_eq!(worker_count(Some(MAX_WORKERS + 100)), MAX_WORKERS);
+        assert_eq!(worker_count_for(Some(0), Impact::Fast), 1);
+        assert_eq!(
+            worker_count_for(Some(MAX_WORKERS + 100), Impact::Low),
+            MAX_WORKERS
+        );
     }
 
     #[test]
-    fn default_worker_count_is_bounded() {
-        assert!((1..=DEFAULT_MAX_WORKERS).contains(&worker_count(None)));
-    }
-
-    #[test]
-    fn queue_is_bounded_independently_of_input() {
-        assert_eq!(queue_capacity(usize::MAX), 8192);
-        assert!(queue_capacity(1) >= 512);
+    fn profiles_are_bounded_and_distinct() {
+        assert!(Impact::Low.automatic_workers(32) <= 3);
+        assert!(Impact::Balanced.automatic_workers(32) <= 4);
+        assert!(Impact::Fast.automatic_workers(32) <= 8);
+        assert_eq!(queue_capacity_for(1, Impact::Low), 64);
+        assert_eq!(queue_capacity_for(1, Impact::Fast), 256);
     }
 }

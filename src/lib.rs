@@ -7,6 +7,7 @@ pub mod journal;
 pub mod messages;
 pub mod parallelism;
 pub mod path_utils;
+pub mod process_priority;
 pub mod protect;
 #[cfg(windows)]
 pub mod recycle;

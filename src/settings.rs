@@ -145,6 +145,8 @@ pub struct Settings {
     pub notify_failures: bool,
     /// Worker threads; `None` = automatic.
     pub threads: Option<usize>,
+    /// Computer load profile used when threads are automatic.
+    pub impact: crate::parallelism::Impact,
 }
 
 impl Default for Settings {
@@ -157,6 +159,7 @@ impl Default for Settings {
             journal: true,
             notify_failures: true,
             threads: None,
+            impact: crate::parallelism::Impact::Balanced,
         }
     }
 }
@@ -209,6 +212,7 @@ impl Settings {
                 "auto_close" => s.auto_close = flag.unwrap_or(s.auto_close),
                 "journal" => s.journal = flag.unwrap_or(s.journal),
                 "notify_failures" => s.notify_failures = flag.unwrap_or(s.notify_failures),
+                "impact" => s.impact = crate::parallelism::Impact::parse(value).unwrap_or(s.impact),
                 "threads" => {
                     s.threads = value
                         .parse::<usize>()
@@ -255,6 +259,7 @@ impl Settings {
                 .threads
                 .map_or_else(|| "auto".to_owned(), |n| n.to_string()),
         );
+        kv("impact", self.impact.key());
         kv("menu.enabled", bool_str(self.menu.enabled));
         kv(
             "menu.layout",
@@ -312,6 +317,7 @@ mod tests {
             journal: false,
             notify_failures: false,
             threads: Some(6),
+            impact: crate::parallelism::Impact::Fast,
         };
         assert_eq!(Settings::parse(&settings.to_text()), settings);
     }

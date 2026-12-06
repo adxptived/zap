@@ -18,6 +18,7 @@ pub struct CliOptions {
     /// which made the confirmation prompt unreachable).
     pub needs_confirm: bool,
     pub threads: Option<usize>,
+    pub impact: Option<crate::parallelism::Impact>,
     pub paths: Vec<PathBuf>,
     pub batch: bool,
     pub silent: bool,
@@ -66,6 +67,7 @@ impl CliOptions {
         } else {
             DeleteOptions::default().with_threads(self.threads)
         };
+        let opts = opts.with_impact(self.impact.unwrap_or_default());
         let opts = if self.silent { opts.silent() } else { opts };
         let opts = opts.with_filter(self.filter.clone());
         let opts = if self.shred { opts.shred() } else { opts };
@@ -143,6 +145,7 @@ pub fn parse_args(args: impl IntoIterator<Item = OsString>) -> io::Result<CliAct
     let mut no_size_preview = false;
     let mut no_journal = false;
     let mut threads = None;
+    let mut impact = None;
     let mut paths = Vec::new();
     let mut filter_includes: Vec<Pattern> = Vec::new();
     let mut filter_excludes: Vec<Pattern> = Vec::new();
@@ -170,6 +173,23 @@ pub fn parse_args(args: impl IntoIterator<Item = OsString>) -> io::Result<CliAct
             Some("--no-size-preview") => no_size_preview = true,
             Some("--no-journal") => no_journal = true,
             Some("--force") | Some("--yes") => force = true,
+            Some("--impact") => {
+                let value = iter.next().ok_or_else(|| {
+                    io::Error::new(
+                        io::ErrorKind::InvalidInput,
+                        "--impact requires low, balanced, or fast",
+                    )
+                })?;
+                let value = value.to_str().ok_or_else(|| {
+                    io::Error::new(io::ErrorKind::InvalidInput, "--impact must be valid UTF-8")
+                })?;
+                impact = Some(crate::parallelism::Impact::parse(value).ok_or_else(|| {
+                    io::Error::new(
+                        io::ErrorKind::InvalidInput,
+                        "--impact must be one of: low, balanced, fast",
+                    )
+                })?);
+            }
             Some("--threads") | Some("-j") => {
                 let value = iter.next().ok_or_else(|| {
                     io::Error::new(io::ErrorKind::InvalidInput, "--threads requires a value")
@@ -367,6 +387,7 @@ pub fn parse_args(args: impl IntoIterator<Item = OsString>) -> io::Result<CliAct
         dry_run,
         needs_confirm,
         threads,
+        impact,
         paths,
         batch,
         silent,
@@ -428,6 +449,7 @@ pub fn print_help() {
         "  --threads N, -j N   Use N threads for deletion (1–{})",
         MAX_THREADS
     );
+    println!("  --impact PROFILE    Computer load: low, balanced (default), or fast");
     println!("  --include GLOB      Only delete paths matching glob pattern (repeatable)");
     println!("  --exclude GLOB      Skip paths matching glob pattern (repeatable)");
     println!(
@@ -634,6 +656,30 @@ mod tests {
             }
             _ => panic!("expected run action"),
         }
+    }
+
+    #[test]
+    fn test_parse_args_accepts_impact_profile() {
+        let result = parse_args([
+            OsString::from("--yes"),
+            OsString::from("--impact"),
+            OsString::from("low"),
+            OsString::from("file.txt"),
+        ])
+        .unwrap();
+        match result {
+            CliAction::Run(options) => {
+                assert_eq!(options.impact, Some(crate::parallelism::Impact::Low))
+            }
+            _ => panic!("expected run action"),
+        }
+        assert!(parse_args([
+            OsString::from("--yes"),
+            OsString::from("--impact"),
+            OsString::from("turbo"),
+            OsString::from("file.txt"),
+        ])
+        .is_err());
     }
 
     #[test]

@@ -17,6 +17,22 @@ pub fn delete_file_roots_bulk(
     allow_dangerous: bool,
     bar: Option<&ProgressBar>,
 ) -> BulkDeleteSummary {
+    delete_file_roots_bulk_with_impact(
+        paths,
+        shred,
+        allow_dangerous,
+        bar,
+        crate::parallelism::Impact::Balanced,
+    )
+}
+
+pub fn delete_file_roots_bulk_with_impact(
+    paths: &[std::path::PathBuf],
+    shred: bool,
+    allow_dangerous: bool,
+    bar: Option<&ProgressBar>,
+    impact: crate::parallelism::Impact,
+) -> BulkDeleteSummary {
     let deleted = AtomicU64::new(0);
     let processed = AtomicU64::new(0);
     let errors = Mutex::new(Vec::<(std::path::PathBuf, String)>::new());
@@ -80,6 +96,7 @@ pub fn delete_file_roots_bulk(
         if let Some(b) = bar {
             b.set_position(processed.load(Ordering::Relaxed));
         }
+        crate::parallelism::yield_between_batches(impact);
     });
 
     BulkDeleteSummary {

@@ -20,7 +20,7 @@ const WORKER_QUIET_POLLS: usize = 20; // 500 ms after Explorer stops adding path
 const WORKER_MAX_POLLS: usize = 120; // 3 s cap if Explorer keeps launching items
 
 fn main() {
-    zap::parallelism::init_global_pool();
+    // The short-lived Explorer launcher must not construct a Rayon pool.
     let raw_args: Vec<OsString> = std::env::args_os().skip(1).collect();
 
     // If --zapw-worker is present, we ARE the background worker -- do the real work.
@@ -133,6 +133,12 @@ fn worker_main(args: Vec<OsString>, batch_already_written: bool) {
     if options.threads.is_none() {
         options.threads = settings.threads;
     }
+    if options.impact.is_none() {
+        options.impact = Some(settings.impact);
+    }
+    let impact = options.impact.unwrap_or_default();
+    zap::process_priority::apply(impact);
+    zap::parallelism::init_global_pool_for(impact);
 
     let mut batch_run = None;
 
@@ -474,6 +480,7 @@ mod tests {
             dry_run: false,
             needs_confirm: false,
             threads: None,
+            impact: Some(zap::parallelism::Impact::Balanced),
             paths,
             batch: false,
             silent: true,

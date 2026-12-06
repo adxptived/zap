@@ -3,14 +3,18 @@ use super::*;
 
 /// Dispatch a single file/symlink entry to the appropriate delete fn.
 #[inline]
-fn delete_entry(entry: &ScannedEntry, shred: bool) -> io::Result<()> {
+fn delete_entry(
+    entry: &ScannedEntry,
+    shred: bool,
+    impact: crate::parallelism::Impact,
+) -> io::Result<()> {
     match &entry.kind {
         EntryKind::Symlink => delete_symlink(&entry.path),
         EntryKind::File => {
             if shred {
                 crate::shred::shred_file(&entry.path, 3)
             } else {
-                remove_file_with_retry(&entry.path)
+                remove_file_with_retry_impact(&entry.path, impact)
             }
         }
         EntryKind::Dir { .. } => Ok(()),
@@ -29,6 +33,7 @@ fn process_file_batch(
     failures: &Mutex<Vec<DeletionFailure>>,
     bar: Option<&ProgressBar>,
     processed_count: Option<&AtomicU64>,
+    impact: crate::parallelism::Impact,
 ) {
     // Honour pause and Ctrl+C between batches so huge deletions pause/stop
     // promptly. `wait_if_paused` is a single atomic load when not paused.
@@ -37,7 +42,7 @@ fn process_file_batch(
         return;
     }
     for entry in chunk {
-        if let Err(err) = delete_entry(entry, shred) {
+        if let Err(err) = delete_entry(entry, shred, impact) {
             error_count.fetch_add(1, Ordering::Relaxed);
             push_failure(failures, &entry.path, &err);
         }
@@ -198,11 +203,16 @@ fn delete_directory_fast(path: &Path, bar: Option<ProgressBar>, shred: bool) -> 
 // ---------------------------------------------------------------------------
 
 #[cfg_attr(windows, allow(dead_code))]
-fn delete_directory_pipeline(path: &Path, bar: Option<ProgressBar>, shred: bool) -> io::Result<()> {
+fn delete_directory_pipeline(
+    path: &Path,
+    bar: Option<ProgressBar>,
+    shred: bool,
+    impact: crate::parallelism::Impact,
+) -> io::Result<()> {
     // Both queues derive from the common worker budget. This keeps memory
     // bounded even when a machine exposes hundreds of logical CPUs.
     let workers = rayon::current_num_threads().min(crate::parallelism::MAX_WORKERS);
-    let queue_cap = crate::parallelism::queue_capacity(workers);
+    let queue_cap = crate::parallelism::queue_capacity_for(workers, impact);
     let (scan_tx, scan_rx) = crossbeam_channel::bounded::<ScannedEntry>(queue_cap);
 
     // Keep only a small number of ready batches ahead of Rayon. An unbounded
@@ -221,7 +231,7 @@ fn delete_directory_pipeline(path: &Path, bar: Option<ProgressBar>, shred: bool)
 
     // ── thread B: consumer — collects entries and pushes batches ─────────
     // This thread does NO blocking rayon work; it just accumulates and sends.
-    let batch_size = chunk_size(queue_cap * 4).max(256);
+    let batch_size = impact.batch_size().min(queue_cap);
     let consumer_thread = std::thread::spawn(move || {
         let mut batch: Vec<ScannedEntry> = Vec::with_capacity(batch_size);
         for entry in &scan_rx {
@@ -271,7 +281,9 @@ fn delete_directory_pipeline(path: &Path, bar: Option<ProgressBar>, shred: bool)
             &failures,
             None,
             Some(file_done_for_workers.as_ref()),
+            impact,
         );
+        crate::parallelism::yield_between_batches(impact);
     });
     monitor_stop.store(true, Ordering::Release);
     if let Some(handle) = progress_monitor {
@@ -329,6 +341,7 @@ fn delete_directory_filtered(
     bar: Option<ProgressBar>,
     filter: &FilterConfig,
     shred: bool,
+    impact: crate::parallelism::Impact,
 ) -> io::Result<()> {
     let plan = if let Some(ref b) = bar {
         scan_directory_plan_with_bar_for_filter(path, b, filter)?
@@ -354,7 +367,15 @@ fn delete_directory_filtered(
 
     let cs = chunk_size(plan.files_and_links.len().max(1));
     plan.files_and_links.par_chunks(cs).for_each(|chunk| {
-        process_file_batch(chunk, shred, &file_errors, &failures, bar.as_ref(), None);
+        process_file_batch(
+            chunk,
+            shred,
+            &file_errors,
+            &failures,
+            bar.as_ref(),
+            None,
+            impact,
+        );
     });
 
     if let Some(ref b) = bar {
@@ -389,6 +410,7 @@ fn delete_directory_pool_inner(
     external_bar: Option<ProgressBar>,
     filter: &FilterConfig,
     shred: bool,
+    impact: crate::parallelism::Impact,
 ) -> io::Result<()> {
     let bar: Option<ProgressBar> = if silent {
         None
@@ -415,9 +437,9 @@ fn delete_directory_pool_inner(
         #[cfg(windows)]
         return delete_directory_fast(path, bar, shred);
         #[cfg(not(windows))]
-        delete_directory_pipeline(path, bar, shred)
+        delete_directory_pipeline(path, bar, shred, impact)
     } else {
-        delete_directory_filtered(path, bar, filter, shred)
+        delete_directory_filtered(path, bar, filter, shred, impact)
     }
 }
 
@@ -428,9 +450,10 @@ pub(super) fn delete_directory_inner(
     external_bar: Option<ProgressBar>,
     filter: &FilterConfig,
     shred: bool,
+    impact: crate::parallelism::Impact,
 ) -> io::Result<()> {
     if let Some(count) = threads {
-        let total = crate::parallelism::worker_count(Some(count));
+        let total = crate::parallelism::worker_count_for(Some(count), impact);
         // The Windows tree delete scans inside the pool itself; only the
         // portable pipeline runs a separate scanner that needs a share.
         let workers = if cfg!(windows) && filter.is_empty() {
@@ -442,13 +465,22 @@ pub(super) fn delete_directory_inner(
             .num_threads(workers)
             .build()
             .map_err(|err| io::Error::other(err.to_string()))?;
-        return pool
-            .install(|| delete_directory_pool_inner(path, silent, external_bar, filter, shred));
+        return pool.install(|| {
+            delete_directory_pool_inner(path, silent, external_bar, filter, shred, impact)
+        });
     }
-    delete_directory_pool_inner(path, silent, external_bar, filter, shred)
+    delete_directory_pool_inner(path, silent, external_bar, filter, shred, impact)
 }
 
 #[cfg(test)]
 pub fn delete_directory(path: &Path, threads: Option<usize>) -> io::Result<()> {
-    delete_directory_inner(path, threads, false, None, &FilterConfig::default(), false)
+    delete_directory_inner(
+        path,
+        threads,
+        false,
+        None,
+        &FilterConfig::default(),
+        false,
+        crate::parallelism::Impact::Balanced,
+    )
 }

@@ -50,6 +50,35 @@ pub(super) fn render_settings(ui: &mut egui::Ui, app: &mut ZapApp) {
             section(
                 ui,
                 &pal,
+                pick(lang, "Computer load", "Нагрузка на компьютер"),
+            );
+            ui.horizontal(|ui| {
+                ui.label(pick(lang, "Deletion impact", "Профиль удаления"));
+                egui::ComboBox::from_id_salt("impact")
+                    .selected_text(match draft.impact {
+                        zap::parallelism::Impact::Low => pick(lang, "Low", "Щадящий"),
+                        zap::parallelism::Impact::Balanced => {
+                            pick(lang, "Balanced", "Сбалансированный")
+                        }
+                        zap::parallelism::Impact::Fast => pick(lang, "Fast", "Быстрый"),
+                    })
+                    .show_ui(ui, |ui| {
+                        for impact in zap::parallelism::Impact::ALL {
+                            let label = match impact {
+                                zap::parallelism::Impact::Low => pick(lang, "Low", "Щадящий"),
+                                zap::parallelism::Impact::Balanced => {
+                                    pick(lang, "Balanced", "Сбалансированный")
+                                }
+                                zap::parallelism::Impact::Fast => pick(lang, "Fast", "Быстрый"),
+                            };
+                            ui.selectable_value(&mut draft.impact, impact, label);
+                        }
+                    });
+            });
+
+            section(
+                ui,
+                &pal,
                 pick(lang, "Explorer context menu", "Контекстное меню Проводника"),
             );
             ui.checkbox(

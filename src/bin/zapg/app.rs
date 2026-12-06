@@ -117,6 +117,7 @@ pub struct ZapApp {
     pub items: Vec<DeleteItem>,
     pub threads_enabled: bool,
     pub threads_text: String,
+    pub impact: zap::parallelism::Impact,
     pub dry_run: bool,
     pub receiver: Option<Receiver<WorkerEvent>>,
     pub started_at: Option<Instant>,
@@ -195,8 +196,11 @@ impl ZapApp {
             items: paths.into_iter().map(DeleteItem::pending).collect(),
             threads_enabled: threads.is_some(),
             threads_text: threads
-                .unwrap_or_else(|| zap::parallelism::worker_count(None))
+                .unwrap_or_else(|| {
+                    zap::parallelism::worker_count_for(None, zap::parallelism::Impact::Balanced)
+                })
                 .to_string(),
+            impact: zap::parallelism::Impact::Balanced,
             dry_run: false,
             recycle: false,
             shred: false,
@@ -235,6 +239,7 @@ impl ZapApp {
     /// Command-line flags applied afterwards still win.
     pub fn apply_settings(&mut self, settings: Settings) {
         self.lang = settings.language.resolve();
+        self.impact = settings.impact;
         if !self.is_running() && self.started_at.is_none() {
             self.recycle = settings.default_mode == DefaultMode::Recycle;
             self.shred = settings.default_mode == DefaultMode::Shred;
@@ -395,6 +400,7 @@ impl ZapApp {
         self.finalize_batch_session();
         let paths: Vec<PathBuf> = self.items.iter().map(|item| item.path.clone()).collect();
         let threads = self.parsed_threads();
+        let impact = self.impact;
         let dry_run = self.dry_run;
         let recycle = self.recycle;
         let shred = self.shred;
@@ -414,8 +420,14 @@ impl ZapApp {
             let start = Instant::now();
             let mut outcomes: Vec<PathOutcome> = Vec::with_capacity(paths.len());
             if should_bulk_delete_file_roots(&paths, dry_run, recycle) {
-                outcomes =
-                    run_bulk_file_roots_gui(paths, threads, shred, allow_dangerous, sender.clone());
+                outcomes = run_bulk_file_roots_gui(
+                    paths,
+                    threads,
+                    impact,
+                    shred,
+                    allow_dangerous,
+                    sender.clone(),
+                );
             } else {
                 for path in paths {
                     // Stop button: skip everything not yet started. The item
@@ -438,7 +450,15 @@ impl ZapApp {
                             },
                         )
                     } else {
-                        run_delete_path(&path, threads, recycle, shred, allow_dangerous, &sender)
+                        run_delete_path(
+                            &path,
+                            threads,
+                            impact,
+                            recycle,
+                            shred,
+                            allow_dangerous,
+                            &sender,
+                        )
                     };
                     let result = normalize_worker_result(result, dry_run);
                     outcomes.push((path.clone(), result.as_ref().err().cloned()));
@@ -904,6 +924,7 @@ fn should_bulk_delete_file_roots(paths: &[PathBuf], dry_run: bool, recycle: bool
 fn run_bulk_file_roots_gui(
     paths: Vec<PathBuf>,
     threads: Option<usize>,
+    impact: zap::parallelism::Impact,
     shred: bool,
     allow_dangerous: bool,
     sender: Sender<WorkerEvent>,
@@ -928,13 +949,20 @@ fn run_bulk_file_roots_gui(
         send_bulk_progress(&monitor_sender, &monitor_paths, &monitor_bar, total);
     });
 
-    let worker_count = zap::parallelism::worker_count(threads);
+    let worker_count = zap::parallelism::worker_count_for(threads, impact);
     let summary = match rayon::ThreadPoolBuilder::new()
         .num_threads(worker_count)
         .build()
     {
-        Ok(pool) => pool
-            .install(|| delete::delete_file_roots_bulk(&paths, shred, allow_dangerous, Some(&bar))),
+        Ok(pool) => pool.install(|| {
+            delete::delete_file_roots_bulk_with_impact(
+                &paths,
+                shred,
+                allow_dangerous,
+                Some(&bar),
+                impact,
+            )
+        }),
         Err(err) => delete::BulkDeleteSummary {
             deleted: 0,
             errors: paths
@@ -1038,6 +1066,7 @@ fn spawn_size_calculation(
 pub fn run_delete_path(
     path: &Path,
     threads: Option<usize>,
+    impact: zap::parallelism::Impact,
     recycle: bool,
     shred: bool,
     allow_dangerous: bool,
@@ -1056,7 +1085,10 @@ pub fn run_delete_path(
         }
         send_progress(&monitor_sender, &monitor_path, &monitor_bar);
     });
-    let mut opts = DeleteOptions::default().with_threads(threads).with_bar(bar);
+    let mut opts = DeleteOptions::default()
+        .with_threads(threads)
+        .with_impact(impact)
+        .with_bar(bar);
     if allow_dangerous {
         opts = opts.allow_dangerous();
     }

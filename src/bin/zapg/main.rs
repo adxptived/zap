@@ -46,7 +46,6 @@ fn main() -> eframe::Result<()> {
         std::process::exit(if result.is_ok() { 0 } else { 1 });
     }
 
-    zap::parallelism::init_global_pool();
     let settings = zap::settings::Settings::load();
 
     // In batch mode: non-coordinators must exit silently without opening
@@ -55,8 +54,8 @@ fn main() -> eframe::Result<()> {
     // rest from siblings asynchronously so the window appears instantly.
     let (paths, batch_session, batch_rx) = if args.batch {
         let config = format!(
-            "recycle={} shred={} no_journal={} threads={:?}",
-            args.recycle, args.shred, args.no_journal, args.threads
+            "recycle={} shred={} no_journal={} threads={:?} impact={:?}",
+            args.recycle, args.shred, args.no_journal, args.threads, args.impact
         );
         match try_become_coordinator(&batch::batch_scope("zapg", &config), &args.paths) {
             CoordinatorOutcome::NotCoordinator => return Ok(()),
@@ -118,6 +117,9 @@ fn main() -> eframe::Result<()> {
             if let Some(threads) = args.threads {
                 app.threads_enabled = true;
                 app.threads_text = threads.to_string();
+            }
+            if let Some(impact) = args.impact {
+                app.impact = impact;
             }
             if args.settings {
                 app.open_settings();
@@ -206,6 +208,7 @@ struct GuiArgs {
     register_menu: bool,
     unregister_menu: bool,
     threads: Option<usize>,
+    impact: Option<zap::parallelism::Impact>,
     paths: Vec<PathBuf>,
 }
 
@@ -225,6 +228,11 @@ fn parse_args_from(args: impl IntoIterator<Item = std::ffi::OsString>) -> GuiArg
             Some("--settings") => parsed.settings = true,
             Some("--register-menu") => parsed.register_menu = true,
             Some("--unregister-menu") => parsed.unregister_menu = true,
+            Some("--impact") => {
+                parsed.impact = args
+                    .next()
+                    .and_then(|v| v.to_str().and_then(zap::parallelism::Impact::parse));
+            }
             Some("--threads") | Some("-j") => {
                 if let Some(value) = args.next() {
                     parsed.threads = value

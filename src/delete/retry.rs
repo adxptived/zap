@@ -26,12 +26,20 @@ fn retry_after_clearing_readonly(
     path: &Path,
     original: io::Error,
     op: impl Fn(&Path) -> io::Result<()>,
+    impact: crate::parallelism::Impact,
 ) -> io::Result<()> {
-    if original.kind() != io::ErrorKind::PermissionDenied {
+    #[cfg(windows)]
+    let sharing_violation = matches!(original.raw_os_error(), Some(32 | 33));
+    #[cfg(not(windows))]
+    let sharing_violation = false;
+    if !sharing_violation && original.kind() != io::ErrorKind::PermissionDenied {
         return Err(original);
     }
     let meta = std::fs::symlink_metadata(path).ok();
-    if meta.as_ref().is_some_and(|m| m.permissions().readonly()) {
+    if meta
+        .as_ref()
+        .is_some_and(|m| !m.file_type().is_symlink() && m.permissions().readonly())
+    {
         let mut perms = meta.unwrap().permissions();
         #[allow(clippy::permissions_set_readonly_false)]
         perms.set_readonly(false);
@@ -41,7 +49,12 @@ fn retry_after_clearing_readonly(
     }
     // Transient locks (antivirus scanners, indexers) usually clear within
     // milliseconds — retry briefly before the expensive force-delete fallback.
-    for delay_ms in [10u64, 50] {
+    let delays: &[u64] = if impact == crate::parallelism::Impact::Low {
+        &[0]
+    } else {
+        &[10, 50]
+    };
+    for delay_ms in delays.iter().copied() {
         if crate::stop::is_stop_requested() {
             return Err(io::Error::new(
                 io::ErrorKind::Interrupted,
@@ -63,6 +76,13 @@ fn retry_after_clearing_readonly(
 }
 
 pub fn remove_file_with_retry(path: &Path) -> io::Result<()> {
+    remove_file_with_retry_impact(path, crate::parallelism::Impact::Balanced)
+}
+
+pub fn remove_file_with_retry_impact(
+    path: &Path,
+    impact: crate::parallelism::Impact,
+) -> io::Result<()> {
     #[cfg(test)]
     if is_injected_failure(path) {
         return Err(io::Error::new(
@@ -73,14 +93,19 @@ pub fn remove_file_with_retry(path: &Path) -> io::Result<()> {
 
     match std::fs::remove_file(path) {
         Ok(()) => Ok(()),
-        Err(e) => retry_after_clearing_readonly(path, e, |p| std::fs::remove_file(p)),
+        Err(e) => retry_after_clearing_readonly(path, e, |p| std::fs::remove_file(p), impact),
     }
 }
 
 pub fn remove_dir_with_retry(path: &Path) -> io::Result<()> {
     match std::fs::remove_dir(path) {
         Ok(()) => Ok(()),
-        Err(e) => retry_after_clearing_readonly(path, e, |p| std::fs::remove_dir(p)),
+        Err(e) => retry_after_clearing_readonly(
+            path,
+            e,
+            |p| std::fs::remove_dir(p),
+            crate::parallelism::Impact::Balanced,
+        ),
     }
 }
 
@@ -103,6 +128,11 @@ pub fn delete_symlink(path: &Path) -> io::Result<()> {
 
     match remove_either(path) {
         Ok(()) => Ok(()),
-        Err(e) => retry_after_clearing_readonly(path, e, remove_either),
+        Err(e) => retry_after_clearing_readonly(
+            path,
+            e,
+            remove_either,
+            crate::parallelism::Impact::Balanced,
+        ),
     }
 }
