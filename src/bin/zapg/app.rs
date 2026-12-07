@@ -1,6 +1,6 @@
 //! Application state and background-worker logic for the zapg dialog.
 
-use std::fs::{self, File};
+use std::fs::File;
 use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::{
@@ -87,10 +87,21 @@ pub struct StatusCounts {
     pub failed: usize,
 }
 
+#[cfg(test)]
+static DANGER_CHECKS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+fn check_dangerous(path: &Path) -> bool {
+    #[cfg(test)]
+    DANGER_CHECKS.fetch_add(1, Ordering::Relaxed);
+    protect::is_dangerous_target(path)
+}
+
 pub enum WorkerEvent {
-    Started(PathBuf),
-    Progress(PathBuf, ProgressSnapshot),
-    Done(PathBuf, Result<(), String>),
+    Started(usize),
+    BulkStarted(Vec<usize>),
+    Progress(usize, ProgressSnapshot),
+    Done(usize, Result<(), String>),
+    BulkDone(Vec<(usize, Result<(), String>)>),
     /// Preview ("check only") result for one selected item.
     Previewed(size::TreeStats),
     Finished(Duration),
@@ -180,7 +191,7 @@ impl ZapApp {
         threads: Option<usize>,
         batch_session: Option<BatchSession>,
     ) -> Self {
-        let has_dangerous = paths.iter().any(|p| protect::is_dangerous_target(p));
+        let has_dangerous = paths.iter().any(|p| check_dangerous(p));
 
         let total_size = Arc::new(Mutex::new(None));
         let item_sizes: ItemSizes = Arc::new(Mutex::new(None));
@@ -403,7 +414,12 @@ impl ZapApp {
         // deletion competes with it for disk bandwidth.
         self.size_generation.fetch_add(1, Ordering::AcqRel);
         self.total_size_calculating = false;
-        let paths: Vec<PathBuf> = self.items.iter().map(|item| item.path.clone()).collect();
+        let indexed_paths: Vec<(usize, PathBuf)> = self
+            .items
+            .iter()
+            .enumerate()
+            .map(|(i, item)| (i, item.path.clone()))
+            .collect();
         let threads = self.parsed_threads();
         let impact = self.impact;
         let dry_run = self.dry_run;
@@ -423,30 +439,34 @@ impl ZapApp {
         self.preview_total = size::TreeStats::default();
         thread::spawn(move || {
             let start = Instant::now();
-            let mut outcomes: Vec<PathOutcome> = Vec::with_capacity(paths.len());
-            if should_bulk_delete_file_roots(&paths, dry_run, recycle) {
-                outcomes = run_bulk_file_roots_gui(
-                    paths,
+            let mut outcomes: Vec<PathOutcome> = Vec::with_capacity(indexed_paths.len());
+            let handled_bulk = if !dry_run && !recycle && indexed_paths.len() >= 64 {
+                run_mixed_bulk_gui(
+                    &indexed_paths,
                     threads,
                     impact,
                     shred,
                     allow_dangerous,
-                    sender.clone(),
-                );
+                    &sender,
+                )
             } else {
-                for path in paths {
+                None
+            };
+
+            if let Some(bulk_outcomes) = handled_bulk {
+                outcomes = bulk_outcomes;
+            } else {
+                for (idx, path) in indexed_paths {
                     // Stop button: skip everything not yet started. The item
                     // currently being deleted aborts via the same flag inside
                     // delete_path.
                     if stop::is_stop_requested() {
-                        let _ = sender.send(WorkerEvent::Done(
-                            path.clone(),
-                            Err("cancelled by user".to_owned()),
-                        ));
+                        let _ = sender
+                            .send(WorkerEvent::Done(idx, Err("cancelled by user".to_owned())));
                         outcomes.push((path, Some("cancelled by user".to_owned())));
                         continue;
                     }
-                    let _ = sender.send(WorkerEvent::Started(path.clone()));
+                    let _ = sender.send(WorkerEvent::Started(idx));
                     let result = if dry_run {
                         // Same validation as the real run; nothing changes.
                         delete::preview_path(&path, &FilterConfig::default(), allow_dangerous).map(
@@ -456,6 +476,7 @@ impl ZapApp {
                         )
                     } else {
                         run_delete_path(
+                            idx,
                             &path,
                             threads,
                             impact,
@@ -466,8 +487,8 @@ impl ZapApp {
                         )
                     };
                     let result = normalize_worker_result(result, dry_run);
-                    outcomes.push((path.clone(), result.as_ref().err().cloned()));
-                    let _ = sender.send(WorkerEvent::Done(path, result));
+                    outcomes.push((path, result.as_ref().err().cloned()));
+                    let _ = sender.send(WorkerEvent::Done(idx, result));
                 }
             }
             // Record the run in the operation journal (audit trail). A dry
@@ -510,50 +531,45 @@ impl ZapApp {
                 }
             }
         }
-        // Bulk runs deliver thousands of events per frame; a linear scan per
-        // event would be O(items × events). Build the path→index map once
-        // per drain instead.
-        let index: std::collections::HashMap<PathBuf, usize> = if events.is_empty() {
-            std::collections::HashMap::new()
-        } else {
-            self.items
-                .iter()
-                .enumerate()
-                .map(|(i, item)| (item.path.clone(), i))
-                .collect()
-        };
-        let apply = |items: &mut Vec<DeleteItem>,
-                     path: &Path,
-                     state: Option<ItemState>,
-                     progress: Option<Option<ProgressSnapshot>>| {
-            if let Some(&i) = index.get(path) {
-                if let Some(state) = state {
-                    items[i].state = state;
-                }
-                if let Some(progress) = progress {
-                    items[i].progress = progress;
-                }
-            }
-        };
         for event in events {
             match event {
-                WorkerEvent::Started(path) => {
-                    apply(&mut self.items, &path, Some(ItemState::Running), None)
+                WorkerEvent::Started(idx) => {
+                    if let Some(item) = self.items.get_mut(idx) {
+                        item.state = ItemState::Running;
+                    }
                 }
-                WorkerEvent::Progress(path, p) => {
-                    apply(&mut self.items, &path, None, Some(Some(p)))
+                WorkerEvent::BulkStarted(indices) => {
+                    for idx in indices {
+                        if let Some(item) = self.items.get_mut(idx) {
+                            item.state = ItemState::Running;
+                        }
+                    }
+                }
+                WorkerEvent::Progress(idx, p) => {
+                    if let Some(item) = self.items.get_mut(idx) {
+                        item.progress = Some(p);
+                    }
                 }
                 WorkerEvent::Previewed(stats) => self.preview_total += stats,
-                WorkerEvent::Done(path, Ok(())) => {
-                    apply(&mut self.items, &path, Some(ItemState::Done), Some(None));
+                WorkerEvent::Done(idx, res) => {
+                    if let Some(item) = self.items.get_mut(idx) {
+                        item.state = match res {
+                            Ok(()) => ItemState::Done,
+                            Err(err) => ItemState::Failed(err),
+                        };
+                        item.progress = None;
+                    }
                 }
-                WorkerEvent::Done(path, Err(err)) => {
-                    apply(
-                        &mut self.items,
-                        &path,
-                        Some(ItemState::Failed(err)),
-                        Some(None),
-                    );
+                WorkerEvent::BulkDone(batch) => {
+                    for (idx, res) in batch {
+                        if let Some(item) = self.items.get_mut(idx) {
+                            item.state = match res {
+                                Ok(()) => ItemState::Done,
+                                Err(err) => ItemState::Failed(err),
+                            };
+                            item.progress = None;
+                        }
+                    }
                 }
                 WorkerEvent::Finished(duration) => {
                     // Report active time only: pauses are not deletion work.
@@ -681,10 +697,7 @@ impl ZapApp {
         self.finished = None;
         self.finished_at = None;
         self.started_at = None;
-        self.has_dangerous_paths = self
-            .items
-            .iter()
-            .any(|item| protect::is_dangerous_target(&item.path));
+        self.has_dangerous_paths = self.items.iter().any(|item| check_dangerous(&item.path));
         self.recalculate_total_size();
     }
 
@@ -764,18 +777,20 @@ impl ZapApp {
         // Late-arriving batch paths may include protected system paths.
         // Re-arm confirmation so the worker never receives dangerous
         // permission given for an earlier selection — even one that was
-        // already dangerous.
-        if new_paths.iter().any(|p| protect::is_dangerous_target(p)) {
+        // already dangerous. Only check newly added paths so repeated batch
+        // polls stay linear.
+        let mut new_has_dangerous = false;
+        for path in &new_paths {
+            if check_dangerous(path) {
+                new_has_dangerous = true;
+            }
+        }
+        if new_has_dangerous {
             self.danger_confirmed = false;
+            self.has_dangerous_paths = true;
         }
         for path in new_paths {
             self.items.push(DeleteItem::pending(path));
-        }
-        if changed {
-            self.has_dangerous_paths = self
-                .items
-                .iter()
-                .any(|item| protect::is_dangerous_target(&item.path));
         }
         changed
     }
@@ -794,24 +809,25 @@ impl ZapApp {
             .filter(|path| !existing.contains(path.as_path()))
             .collect();
         drop(existing);
-        let mut added = false;
+        if new_paths.is_empty() {
+            return;
+        }
+        let mut new_has_dangerous = false;
+        for path in &new_paths {
+            if check_dangerous(path) {
+                new_has_dangerous = true;
+            }
+        }
+        if new_has_dangerous {
+            self.has_dangerous_paths = true;
+            self.danger_confirmed = false;
+        }
         for path in new_paths {
             self.items.push(DeleteItem::pending(path));
-            added = true;
-        }
-        if !added {
-            return;
         }
         // New selection invalidates the previous result view.
         self.finished = None;
         self.started_at = None;
-        self.has_dangerous_paths = self
-            .items
-            .iter()
-            .any(|item| protect::is_dangerous_target(&item.path));
-        if self.has_dangerous_paths {
-            self.danger_confirmed = false;
-        }
         self.recalculate_total_size();
     }
 
@@ -919,49 +935,60 @@ pub mod elevation {
     }
 }
 
+#[cfg(test)]
 fn should_bulk_delete_file_roots(paths: &[PathBuf], dry_run: bool, recycle: bool) -> bool {
     if dry_run || recycle || paths.len() < 64 {
         return false;
     }
-    paths.iter().all(|path| {
-        fs::symlink_metadata(path)
-            .map(|meta| meta.is_file() || meta.file_type().is_symlink())
-            .unwrap_or(false)
-    })
+    delete::partition_roots(paths).files.len() >= 64
 }
 
-fn run_bulk_file_roots_gui(
-    paths: Vec<PathBuf>,
+fn run_mixed_bulk_gui(
+    indexed_paths: &[(usize, PathBuf)],
     threads: Option<usize>,
     impact: zap::parallelism::Impact,
     shred: bool,
     allow_dangerous: bool,
-    sender: Sender<WorkerEvent>,
-) -> Vec<PathOutcome> {
-    let total = paths.len() as u64;
-    for path in &paths {
-        let _ = sender.send(WorkerEvent::Started(path.clone()));
+    sender: &Sender<WorkerEvent>,
+) -> Option<Vec<PathOutcome>> {
+    let raw_paths: Vec<PathBuf> = indexed_paths.iter().map(|(_, p)| p.clone()).collect();
+    let partition = delete::partition_roots(&raw_paths);
+    if partition.files.len() < 64 {
+        return None;
     }
+
+    let path_to_idx: std::collections::HashMap<&Path, usize> = indexed_paths
+        .iter()
+        .map(|(idx, p)| (p.as_path(), *idx))
+        .collect();
+
+    let file_indices: Vec<usize> = partition
+        .files
+        .iter()
+        .filter_map(|f| path_to_idx.get(f.path.as_path()).copied())
+        .collect();
+    let total = file_indices.len() as u64;
+    let first_idx = file_indices.first().copied().unwrap_or(0);
+    let _ = sender.send(WorkerEvent::BulkStarted(file_indices.clone()));
 
     let bar = indicatif::ProgressBar::hidden();
     bar.set_length(total);
     let monitor_bar = bar.clone();
     let monitor_sender = sender.clone();
-    let monitor_paths = paths.clone();
     let monitor_stop = Arc::new(AtomicBool::new(false));
     let monitor_done = Arc::clone(&monitor_stop);
     let monitor = thread::spawn(move || {
         while !monitor_done.load(Ordering::Relaxed) {
-            send_bulk_progress(&monitor_sender, &monitor_paths, &monitor_bar, total);
+            send_bulk_progress(&monitor_sender, first_idx, &monitor_bar, total);
             thread::park_timeout(PROGRESS_POLL_INTERVAL);
         }
-        send_bulk_progress(&monitor_sender, &monitor_paths, &monitor_bar, total);
+        send_bulk_progress(&monitor_sender, first_idx, &monitor_bar, total);
     });
 
     let summary = match zap::parallelism::deletion_pool(threads, impact) {
         Ok(pool) => pool.install(|| {
-            delete::delete_file_roots_bulk_with_impact(
-                &paths,
+            delete::delete_partitioned_files_bulk(
+                &partition.files,
                 shred,
                 allow_dangerous,
                 Some(&bar),
@@ -970,10 +997,15 @@ fn run_bulk_file_roots_gui(
         }),
         Err(err) => delete::BulkDeleteSummary {
             deleted: 0,
-            errors: paths
+            errors: partition
+                .files
                 .iter()
-                .cloned()
-                .map(|path| (path, format!("failed to configure thread pool: {err}")))
+                .map(|f| {
+                    (
+                        f.path.clone(),
+                        format!("failed to configure thread pool: {err}"),
+                    )
+                })
                 .collect(),
         },
     };
@@ -981,38 +1013,76 @@ fn run_bulk_file_roots_gui(
     monitor.thread().unpark();
     let _ = monitor.join();
 
-    let failed: std::collections::HashMap<PathBuf, String> = summary.errors.into_iter().collect();
-    let mut outcomes: Vec<PathOutcome> = Vec::with_capacity(paths.len());
-    for path in paths {
-        let error = failed.get(&path).cloned();
-        let _ = sender.send(WorkerEvent::Done(
-            path.clone(),
-            error.clone().map_or(Ok(()), Err),
-        ));
-        outcomes.push((path, error));
+    let mut failed: std::collections::HashMap<PathBuf, String> =
+        summary.errors.into_iter().collect();
+    for (p, err) in partition.failed {
+        failed.insert(p, err);
     }
-    outcomes
+
+    let mut bulk_done_events: Vec<(usize, Result<(), String>)> =
+        Vec::with_capacity(partition.files.len());
+    for f in &partition.files {
+        if let Some(&idx) = path_to_idx.get(f.path.as_path()) {
+            let res = failed.get(&f.path).cloned().map_or(Ok(()), Err);
+            bulk_done_events.push((idx, res));
+        }
+    }
+    for chunk in bulk_done_events.chunks(1024) {
+        let _ = sender.send(WorkerEvent::BulkDone(chunk.to_vec()));
+    }
+
+    for dir in &partition.dirs {
+        let Some(&idx) = path_to_idx.get(dir.as_path()) else {
+            continue;
+        };
+        if stop::is_stop_requested() {
+            let msg = "cancelled by user".to_owned();
+            let _ = sender.send(WorkerEvent::Done(idx, Err(msg.clone())));
+            failed.insert(dir.clone(), msg);
+            continue;
+        }
+        let _ = sender.send(WorkerEvent::Started(idx));
+        let res = run_delete_path(
+            idx,
+            dir,
+            threads,
+            impact,
+            false,
+            shred,
+            allow_dangerous,
+            sender,
+        );
+        let res = normalize_worker_result(res, false);
+        if let Err(ref msg) = res {
+            failed.insert(dir.clone(), msg.clone());
+        }
+        let _ = sender.send(WorkerEvent::Done(idx, res));
+    }
+
+    let outcomes = indexed_paths
+        .iter()
+        .map(|(_, path)| (path.clone(), failed.get(path).cloned()))
+        .collect();
+    Some(outcomes)
 }
 
 fn send_bulk_progress(
     sender: &Sender<WorkerEvent>,
-    paths: &[PathBuf],
+    first_idx: usize,
     bar: &indicatif::ProgressBar,
     total: u64,
 ) {
     let position = bar.position();
     let message = format!("Bulk deleting files ({position}/{total})");
-    for path in paths.iter().take(8) {
-        let _ = sender.send(WorkerEvent::Progress(
-            path.clone(),
-            ProgressSnapshot {
-                position,
-                length: Some(total),
-                message: message.clone(),
-                bulk: true,
-            },
-        ));
-    }
+    let _ = sender.send(WorkerEvent::Progress(
+        first_idx,
+        ProgressSnapshot {
+            position,
+            length: Some(total),
+            message,
+            bulk: true,
+        },
+    ));
 }
 
 impl DeleteItem {
@@ -1041,17 +1111,40 @@ fn spawn_size_calculation(
             Ok(pool) => pool,
             Err(_) => return,
         };
-        let per_root: std::collections::HashMap<PathBuf, size::TreeStats> = pool.install(|| {
-            paths
-                .into_par_iter()
-                .map(|p| {
-                    let stats = size::tree_stats_until(&p, &|| {
-                        generation.load(Ordering::Acquire) != expected_generation
-                    });
-                    (p, stats)
-                })
-                .collect()
-        });
+        let partition = delete::partition_roots(&paths);
+        if generation.load(Ordering::Acquire) != expected_generation {
+            return;
+        }
+        let mut per_root: std::collections::HashMap<PathBuf, size::TreeStats> =
+            std::collections::HashMap::with_capacity(paths.len());
+        for file in partition.files {
+            let is_file = file.kind == delete::RootKind::File;
+            per_root.insert(
+                file.path,
+                size::TreeStats {
+                    bytes: file.size,
+                    files: u64::from(is_file),
+                    dirs: 0,
+                    links: u64::from(!is_file),
+                    entries: 1,
+                },
+            );
+        }
+        if !partition.dirs.is_empty() {
+            let dir_stats: Vec<(PathBuf, size::TreeStats)> = pool.install(|| {
+                partition
+                    .dirs
+                    .into_par_iter()
+                    .map(|p| {
+                        let stats = size::tree_stats_until(&p, &|| {
+                            generation.load(Ordering::Acquire) != expected_generation
+                        });
+                        (p, stats)
+                    })
+                    .collect()
+            });
+            per_root.extend(dir_stats);
+        }
         let sum: u64 = per_root.values().map(|s| s.bytes).sum();
         let entries: u64 = per_root.values().map(|s| s.entries).sum();
         if generation.load(Ordering::Acquire) != expected_generation {
@@ -1070,7 +1163,9 @@ fn spawn_size_calculation(
     });
 }
 
+#[allow(clippy::too_many_arguments)]
 pub fn run_delete_path(
+    idx: usize,
     path: &Path,
     threads: Option<usize>,
     impact: zap::parallelism::Impact,
@@ -1081,16 +1176,15 @@ pub fn run_delete_path(
 ) -> io::Result<()> {
     let bar = indicatif::ProgressBar::hidden();
     let monitor_bar = bar.clone();
-    let monitor_path = path.to_path_buf();
     let monitor_sender = sender.clone();
     let stop = Arc::new(AtomicBool::new(false));
     let monitor_stop = Arc::clone(&stop);
     let monitor = thread::spawn(move || {
         while !monitor_stop.load(Ordering::Relaxed) {
-            send_progress(&monitor_sender, &monitor_path, &monitor_bar);
+            send_progress(&monitor_sender, idx, &monitor_bar);
             thread::park_timeout(PROGRESS_POLL_INTERVAL);
         }
-        send_progress(&monitor_sender, &monitor_path, &monitor_bar);
+        send_progress(&monitor_sender, idx, &monitor_bar);
     });
     let mut opts = DeleteOptions::default()
         .with_threads(threads)
@@ -1112,9 +1206,9 @@ pub fn run_delete_path(
     result
 }
 
-fn send_progress(sender: &Sender<WorkerEvent>, path: &Path, bar: &indicatif::ProgressBar) {
+fn send_progress(sender: &Sender<WorkerEvent>, idx: usize, bar: &indicatif::ProgressBar) {
     let _ = sender.send(WorkerEvent::Progress(
-        path.to_path_buf(),
+        idx,
         ProgressSnapshot {
             position: bar.position(),
             length: bar.length(),
@@ -1281,5 +1375,42 @@ mod tests {
         assert!(app.finished.is_some(), "dialog must not spin forever");
         assert!(matches!(app.items[0].state, ItemState::Failed(_)));
         assert!(app.receiver.is_none());
+    }
+
+    #[test]
+    fn add_paths_checks_danger_only_for_new_paths() {
+        let initial: Vec<PathBuf> = (0..1000)
+            .map(|i| PathBuf::from(format!("existing-{i}.txt")))
+            .collect();
+        let mut app = ZapApp::new(initial, None, None);
+
+        DANGER_CHECKS.store(0, Ordering::SeqCst);
+        let extra: Vec<PathBuf> = (0..10)
+            .map(|i| PathBuf::from(format!("new-{i}.txt")))
+            .collect();
+        assert!(app.add_paths(extra));
+        assert_eq!(DANGER_CHECKS.load(Ordering::SeqCst), 10);
+    }
+
+    #[test]
+    fn poll_events_applies_index_events() {
+        let paths: Vec<PathBuf> = (0..10)
+            .map(|i| PathBuf::from(format!("item-{i}.txt")))
+            .collect();
+        let mut app = ZapApp::new(paths, None, None);
+        let (sender, receiver) = mpsc::channel::<WorkerEvent>();
+        app.receiver = Some(receiver);
+        app.started_at = Some(Instant::now());
+
+        sender.send(WorkerEvent::Done(5, Ok(()))).unwrap();
+        sender
+            .send(WorkerEvent::Done(7, Err("locked".to_owned())))
+            .unwrap();
+        app.poll_events();
+
+        assert!(matches!(app.items[5].state, ItemState::Done));
+        assert!(matches!(&app.items[7].state, ItemState::Failed(msg) if msg == "locked"));
+        assert!(matches!(app.items[0].state, ItemState::Pending));
+        assert!(matches!(app.items[6].state, ItemState::Pending));
     }
 }
