@@ -35,6 +35,12 @@ fn main() {
         return;
     }
 
+    #[cfg(windows)]
+    if let Some(kind) = parse_com_server_arg(&raw_args) {
+        com_main(kind);
+        return;
+    }
+
     // Otherwise we are the Explorer-launched process. For batched Explorer
     // invokes, write this path before spawning the leader worker; this prevents
     // the worker from deleting early paths before Explorer has launched all verbs.
@@ -118,6 +124,87 @@ fn worker_main(args: Vec<OsString>, batch_already_written: bool) {
 
     // Before the adjustments below: must match the launcher's scope.
     let scope = options.batch_scope("zapw");
+    let mut batch_run = None;
+
+    if options.batch {
+        let run = if batch_already_written {
+            collect_existing_batch_paths(&scope)
+        } else {
+            collect_batch_paths(&scope, &options.paths)
+        };
+        match run {
+            Some(mut run) => {
+                options.paths = std::mem::take(&mut run.paths);
+                options.batch = false;
+                batch_run = Some(run);
+            }
+            None => return, // follower -- another worker is the leader
+        }
+    }
+
+    run_worker_with_batch(options, batch_run);
+}
+
+#[cfg(windows)]
+fn parse_com_server_arg(args: &[OsString]) -> Option<zap::shell_verb::VerbKind> {
+    let mut iter = args.iter();
+    while let Some(arg) = iter.next() {
+        if arg == zap::shell_verb::COM_SERVER_FLAG {
+            return iter
+                .next()
+                .and_then(|v| v.to_str())
+                .and_then(zap::shell_verb::VerbKind::from_arg);
+        }
+    }
+    None
+}
+
+#[cfg(windows)]
+fn com_options(kind: zap::shell_verb::VerbKind, paths: Vec<PathBuf>) -> Option<cli::CliOptions> {
+    use zap::shell_verb::VerbKind;
+    let recycle = match kind {
+        VerbKind::Delete => false,
+        VerbKind::Recycle => true,
+        VerbKind::Dialog => return None,
+    };
+    Some(cli::CliOptions {
+        dry_run: false,
+        needs_confirm: false,
+        threads: None,
+        impact: None,
+        paths,
+        batch: false,
+        silent: true,
+        filter: zap::filter::FilterConfig::default(),
+        shred: false,
+        only_empty: false,
+        recycle,
+        no_size_preview: true,
+        no_journal: false,
+        newer_than_spec: None,
+        older_than_spec: None,
+    })
+}
+
+#[cfg(windows)]
+fn com_main(kind: zap::shell_verb::VerbKind) {
+    let Ok(paths) = zap::shell_verb::serve_once(kind, Duration::from_secs(60)) else {
+        return;
+    };
+    if paths.is_empty() {
+        return;
+    }
+    if let Some(options) = com_options(kind, paths) {
+        run_worker(options);
+    }
+}
+
+#[cfg_attr(not(windows), allow(dead_code))]
+fn run_worker(options: cli::CliOptions) {
+    run_worker_with_batch(options, None);
+}
+
+fn run_worker_with_batch(mut options: cli::CliOptions, batch_run: Option<BatchRun>) {
     options.silent = true;
 
     // A windowless worker cannot show a confirmation prompt. Without an
@@ -135,23 +222,6 @@ fn worker_main(args: Vec<OsString>, batch_already_written: bool) {
     }
     if options.impact.is_none() {
         options.impact = Some(settings.impact);
-    }
-    let mut batch_run = None;
-
-    if options.batch {
-        let run = if batch_already_written {
-            collect_existing_batch_paths(&scope)
-        } else {
-            collect_batch_paths(&scope, &options.paths)
-        };
-        match run {
-            Some(mut run) => {
-                options.paths = std::mem::take(&mut run.paths);
-                options.batch = false;
-                batch_run = Some(run);
-            }
-            None => return, // follower -- another worker is the leader
-        }
     }
 
     // Only the elected worker may create a Rayon pool.
@@ -675,5 +745,27 @@ mod tests {
         assert!(!lock_file.exists());
 
         let _ = fs::remove_dir_all(&root);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn com_options_for_kind() {
+        use zap::shell_verb::VerbKind;
+        let sample = vec![PathBuf::from("a.txt")];
+
+        let del = com_options(VerbKind::Delete, sample.clone()).expect("delete options");
+        assert!(!del.recycle);
+        assert!(!del.needs_confirm);
+        assert!(!del.batch);
+        assert!(del.silent);
+        assert_eq!(del.paths, sample);
+
+        let rec = com_options(VerbKind::Recycle, sample.clone()).expect("recycle options");
+        assert!(rec.recycle);
+        assert!(!rec.needs_confirm);
+        assert!(!rec.batch);
+        assert!(rec.silent);
+
+        assert!(com_options(VerbKind::Dialog, sample).is_none());
     }
 }

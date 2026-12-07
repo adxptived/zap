@@ -164,6 +164,11 @@ pub fn parse_args(args: impl IntoIterator<Item = OsString>) -> io::Result<CliAct
         }
         match arg.to_str() {
             Some("--") => flags_done = true,
+            Some(s)
+                if s.eq_ignore_ascii_case("-Embedding") || s.eq_ignore_ascii_case("/Embedding") =>
+            {
+                continue;
+            }
             Some("--dry-run") => dry_run = true,
             Some("--batch") => batch = true,
             Some("--silent") => silent = true,
@@ -842,6 +847,32 @@ mod tests {
         match result {
             CliAction::Run(options) => assert_eq!(options.threads, Some(MAX_THREADS)),
             _ => panic!("expected run action"),
+        }
+    }
+
+    #[test]
+    fn embedding_flag_is_ignored() {
+        let with_dash = parse_args([
+            OsString::from("-Embedding"),
+            OsString::from("--yes"),
+            OsString::from("a"),
+        ])
+        .unwrap();
+        let with_slash = parse_args([
+            OsString::from("/Embedding"),
+            OsString::from("--yes"),
+            OsString::from("a"),
+        ])
+        .unwrap();
+        let plain = parse_args([OsString::from("--yes"), OsString::from("a")]).unwrap();
+        match (with_dash, with_slash, plain) {
+            (CliAction::Run(a), CliAction::Run(b), CliAction::Run(c)) => {
+                assert_eq!(a.paths, c.paths);
+                assert_eq!(b.paths, c.paths);
+                assert_eq!(a.needs_confirm, c.needs_confirm);
+                assert_eq!(b.needs_confirm, c.needs_confirm);
+            }
+            _ => panic!("expected run actions"),
         }
     }
 }

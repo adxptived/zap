@@ -58,7 +58,26 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     // a window. Only the process that wins the lock shows the GUI. The
     // coordinator writes its own paths immediately, then collects the
     // rest from siblings asynchronously so the window appears instantly.
-    let (paths, batch_session, batch_rx) = if args.batch {
+    #[cfg(windows)]
+    let com_paths = if args.com_server == Some(zap::shell_verb::VerbKind::Dialog) {
+        let paths = zap::shell_verb::serve_once(
+            zap::shell_verb::VerbKind::Dialog,
+            Duration::from_secs(60),
+        )?;
+        if paths.is_empty() {
+            return Ok(());
+        }
+        allow_foreground();
+        Some(paths)
+    } else {
+        None
+    };
+    #[cfg(not(windows))]
+    let com_paths: Option<Vec<PathBuf>> = None;
+
+    let (paths, batch_session, batch_rx) = if let Some(paths) = com_paths {
+        (paths, None, None)
+    } else if args.batch {
         let config = format!(
             "recycle={} shred={} no_journal={} threads={:?} impact={:?}",
             args.recycle, args.shred, args.no_journal, args.threads, args.impact
@@ -225,6 +244,8 @@ struct GuiArgs {
     settings: bool,
     register_menu: bool,
     unregister_menu: bool,
+    #[cfg(windows)]
+    com_server: Option<zap::shell_verb::VerbKind>,
     threads: Option<usize>,
     impact: Option<zap::parallelism::Impact>,
     paths: Vec<PathBuf>,
@@ -246,6 +267,17 @@ fn parse_args_from(args: impl IntoIterator<Item = std::ffi::OsString>) -> GuiArg
             Some("--settings") => parsed.settings = true,
             Some("--register-menu") => parsed.register_menu = true,
             Some("--unregister-menu") => parsed.unregister_menu = true,
+            #[cfg(windows)]
+            Some(zap::shell_verb::COM_SERVER_FLAG) => {
+                parsed.com_server = args
+                    .next()
+                    .and_then(|v| v.to_str().and_then(zap::shell_verb::VerbKind::from_arg));
+            }
+            Some(s)
+                if s.eq_ignore_ascii_case("-Embedding") || s.eq_ignore_ascii_case("/Embedding") =>
+            {
+                continue;
+            }
             Some("--impact") => {
                 parsed.impact = args
                     .next()
@@ -275,6 +307,19 @@ fn parse_args_from(args: impl IntoIterator<Item = std::ffi::OsString>) -> GuiArg
     }
     path_utils::dedup_paths(&mut parsed.paths);
     parsed
+}
+
+#[cfg(windows)]
+fn allow_foreground() {
+    #[link(name = "user32")]
+    extern "system" {
+        fn AllowSetForegroundWindow(dw_process_id: u32) -> i32;
+    }
+    const ASFW_ANY: u32 = u32::MAX;
+    // SAFETY: allows our newly created window to take foreground after COM activation.
+    unsafe {
+        let _ = AllowSetForegroundWindow(ASFW_ANY);
+    }
 }
 
 #[cfg(all(windows, not(feature = "gpui")))]
