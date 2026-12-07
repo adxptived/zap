@@ -13,6 +13,8 @@ pub mod protect;
 pub mod recycle;
 pub mod scan;
 pub mod settings;
+#[cfg(windows)]
+pub mod shell_verb;
 pub mod shred;
 pub mod size;
 pub mod stop;
