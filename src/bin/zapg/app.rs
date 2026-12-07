@@ -191,18 +191,41 @@ impl ZapApp {
         threads: Option<usize>,
         batch_session: Option<BatchSession>,
     ) -> Self {
-        let has_dangerous = paths.iter().any(|p| check_dangerous(p));
+        let has_dangerous = if paths.len() > 64 {
+            let mut parent_cache: std::collections::HashMap<&Path, Option<PathBuf>> =
+                std::collections::HashMap::new();
+            paths.iter().any(|p| {
+                if let (Some(parent), Some(name)) = (p.parent(), p.file_name()) {
+                    if std::fs::symlink_metadata(p)
+                        .is_ok_and(|m| !m.file_type().is_symlink() && m.is_file())
+                    {
+                        let canon = parent_cache
+                            .entry(parent)
+                            .or_insert_with(|| protect::sanitize_path(parent).ok());
+                        if let Some(ref cp) = canon {
+                            return protect::is_protected_path(&cp.join(name));
+                        }
+                    }
+                }
+                check_dangerous(p)
+            })
+        } else {
+            paths.iter().any(|p| check_dangerous(p))
+        };
 
         let total_size = Arc::new(Mutex::new(None));
         let item_sizes: ItemSizes = Arc::new(Mutex::new(None));
         let size_generation = Arc::new(std::sync::atomic::AtomicU64::new(1));
-        spawn_size_calculation(
-            Arc::clone(&total_size),
-            Arc::clone(&item_sizes),
-            Arc::clone(&size_generation),
-            1,
-            paths.clone(),
-        );
+        let calculating = !paths.is_empty();
+        if calculating {
+            spawn_size_calculation(
+                Arc::clone(&total_size),
+                Arc::clone(&item_sizes),
+                Arc::clone(&size_generation),
+                1,
+                paths.clone(),
+            );
+        }
 
         Self {
             items: paths.into_iter().map(DeleteItem::pending).collect(),
@@ -225,7 +248,7 @@ impl ZapApp {
             started_at: None,
             finished: None,
             finished_at: None,
-            total_size_calculating: true,
+            total_size_calculating: calculating,
             total_size,
             size_generation,
             item_sizes,

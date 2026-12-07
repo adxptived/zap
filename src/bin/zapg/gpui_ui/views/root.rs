@@ -64,9 +64,20 @@ impl ZapRootView {
         });
 
         cx.spawn_in(window, async |view, cx| loop {
-            cx.background_executor()
-                .timer(Duration::from_millis(40))
-                .await;
+            let active = view
+                .update(cx, |this, _| {
+                    this.app.is_running()
+                        || this.app.total_size_calculating
+                        || this.app.batch_collecting.is_some()
+                        || this.app.batch_session.is_some()
+                })
+                .unwrap_or(false);
+            let delay = if active {
+                Duration::from_millis(40)
+            } else {
+                Duration::from_millis(250)
+            };
+            cx.background_executor().timer(delay).await;
             if !view
                 .update_in(cx, |this: &mut Self, window, cx| this.poll(window, cx))
                 .unwrap_or(false)
@@ -440,7 +451,6 @@ impl Render for ZapRootView {
         div()
             .id("zap-root")
             .key_context("ZapRoot")
-            .track_focus(&self.focus)
             .size_full()
             .flex()
             .flex_col()
@@ -479,6 +489,8 @@ impl Render for ZapRootView {
             .child(render_titlebar(&theme))
             .child(
                 div()
+                    .id("zap-body")
+                    .track_focus(&self.focus)
                     .key_context(key_ctx)
                     .flex_1()
                     .min_h_0()
