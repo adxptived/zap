@@ -11,7 +11,22 @@ pwsh -File .\benchmarks\run.ps1 -ZapExe .\target\release\zap.exe -Files 7400 -Ru
 pwsh -File .\benchmarks\run.ps1 -ZapExe .\target\release\zap.exe -Files 100000 -Runs 3
 pwsh -File .\benchmarks\run.ps1 -ZapExe .\target\release\zap.exe -Files 7400 -Directories 1000 -BytesPerFile 4096 -Runs 3
 pwsh -File .\benchmarks\run.ps1 -ZapExe .\target\release\zap.exe -Files 7400 -DryRun
+pwsh -File .\benchmarks\run.ps1 -ZapExe .\target\release\zap.exe -Scenario explorer-files -Count 4000
 ```
+
+## Explorer 4000-file manual checklist
+
+1. Create a disposable folder with 4000 files + 10 subfolders.
+2. Select all 4010 items in Windows Explorer → right-click → Zap → **Quick delete**.
+3. While running / immediately after, check process count: `(Get-Process zapw -ErrorAction SilentlyContinue | Measure-Object).Count`.
+4. Verify remaining entries in the folder (`0` expected).
+5. Repeat for **Move to Recycle Bin** and **Delete with confirmation…** (1 `zapg` window, 4010 items listed).
+
+### Recorded baseline vs. DropTarget + handle-relative bulk
+
+- **Baseline (pre-DropTarget / pre-handle-relative bulk):**
+  - `explorer-files` (`Count=4000`, 10 subdirs, `--impact balanced`, batches of 250): `wall_ms=18566.8` (~18.6 s).
+  - Explorer manual: multiple `zapw` processes, Explorer hang, partial/lost items when `MultiSelectModel=Document` or hidden menu when `MultiSelectModel=Single`.
 
 Keep results outside version control (e.g. run the script from `target`). CSV
 contains Zap version and executable hash, the checkout revision, Windows version,

@@ -1,5 +1,7 @@
 param(
     [Parameter(Mandatory=$true)][string]$ZapExe,
+    [ValidateSet('tree','explorer-files')][string]$Scenario = 'tree',
+    [ValidateRange(1, 1000000)][int]$Count = 4000,
     [ValidateRange(1, 1000000)][int]$Files = 7400,
     [ValidateRange(1, 100)][int]$Runs = 3,
     [ValidateRange(0, 10485760)][int]$BytesPerFile = 0,
@@ -14,6 +16,48 @@ $commit = git -C $repo rev-parse --short HEAD
 $version = & $exe --version | Out-String
 $hash = (Get-FileHash -LiteralPath $exe).Hash
 $build = [Environment]::OSVersion.Version.ToString()
+
+if ($Scenario -eq 'explorer-files') {
+  $root = Join-Path ([IO.Path]::GetTempPath()) ('zap-bench-' + [Guid]::NewGuid().ToString('N'))
+  New-Item -ItemType Directory -Path $root | Out-Null
+  try {
+    $rng = [Random]::new(42)
+    $allPaths = New-Object System.Collections.Generic.List[string] ($Count + 10)
+    for ($d = 0; $d -lt 10; $d++) {
+      $sub = [IO.Directory]::CreateDirectory((Join-Path $root "sub$d")).FullName
+      $allPaths.Add($sub)
+    }
+    for ($i = 0; $i -lt $Count; $i++) {
+      $size = $rng.Next(1024, 10241)
+      $buf = New-Object byte[] $size
+      $rng.NextBytes($buf)
+      $filePath = Join-Path $root "f$i.bin"
+      [IO.File]::WriteAllBytes($filePath, $buf)
+      $allPaths.Add($filePath)
+    }
+    $sw = [Diagnostics.Stopwatch]::StartNew()
+    $batchSize = 250
+    for ($offset = 0; $offset -lt $allPaths.Count; $offset += $batchSize) {
+      $take = [math]::Min($batchSize, $allPaths.Count - $offset)
+      $batch = $allPaths.GetRange($offset, $take)
+      $argList = @('--yes', '--no-journal', '--no-size-preview', '--impact', 'balanced', '--') + $batch
+      & $exe @argList
+      if ($LASTEXITCODE -ne 0) {
+        throw "zap exited with code $LASTEXITCODE at offset $offset"
+      }
+    }
+    $sw.Stop()
+    $remaining = @(Get-ChildItem -LiteralPath $root -Force).Count
+    if ($remaining -ne 0) {
+      throw "Expected 0 remaining entries in $root, found $remaining"
+    }
+    Write-Output ("explorer-files: count={0} subdirs=10 wall_ms={1:F1}" -f $Count, $sw.Elapsed.TotalMilliseconds)
+  } finally {
+    if (Test-Path -LiteralPath $root) { Remove-Item -LiteralPath $root -Recurse -Force }
+  }
+  return
+}
+
 $out = Join-Path (Get-Location) ('zap-benchmark-' + [Guid]::NewGuid().ToString('N') + '.csv')
 $payload = New-Object byte[] $BytesPerFile
 [Random]::new(42).NextBytes($payload)
