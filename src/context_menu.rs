@@ -18,6 +18,11 @@ const EXPLORER_KEY: &str = r"Software\Microsoft\Windows\CurrentVersion\Explorer"
 /// `ECF_SEPARATORBEFORE`: draw a separator above the entry.
 const SEPARATOR_BEFORE: u32 = 0x20;
 
+const CLSID_DIALOG: &str = "{2A7821B3-9307-4DBB-9AF0-F2716E22B637}";
+const CLSID_RECYCLE: &str = "{B677B570-29D2-4BD8-91F6-4895E54DAAB8}";
+const CLSID_DELETE: &str = "{8BBF7D6E-160A-4099-B3A3-9A74277386F7}";
+const COM_SERVER_FLAG: &str = "--com-server";
+
 /// Every key Zap (or its predecessor turbo-delete) may have created,
 /// relative to `HKCU\Software\Classes`.
 #[cfg_attr(not(windows), allow(dead_code))]
@@ -33,6 +38,9 @@ const ALL_KNOWN_KEYS: &[&str] = &[
     r"Directory\Background\shell\turbo-delete",
     r"*\shell\turbo-delete",
     r"AllFilesystemObjects\shell\turbo-delete",
+    r"CLSID\{2A7821B3-9307-4DBB-9AF0-F2716E22B637}",
+    r"CLSID\{B677B570-29D2-4BD8-91F6-4895E54DAAB8}",
+    r"CLSID\{8BBF7D6E-160A-4099-B3A3-9A74277386F7}",
 ];
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -142,13 +150,14 @@ pub fn plan(settings: &Settings, targets: &MenuTargets) -> Vec<KeySpec> {
     let zapg = quoted(&targets.zapg);
     let zapw = quoted(&targets.zapw);
 
-    // (key suffix, label, command, separator before)
-    let mut actions: Vec<(&str, &str, String, bool)> = Vec::new();
+    // (key suffix, label, clsid, LocalServer32 command, separator before)
+    let mut actions: Vec<(&str, &str, &str, String, bool)> = Vec::new();
     if menu.show_dialog {
         actions.push((
             "1-dialog",
             text.dialog,
-            format!("{zapg} --batch \"%1\""),
+            CLSID_DIALOG,
+            format!("{zapg} {COM_SERVER_FLAG} dialog"),
             false,
         ));
     }
@@ -156,7 +165,8 @@ pub fn plan(settings: &Settings, targets: &MenuTargets) -> Vec<KeySpec> {
         actions.push((
             "2-recycle",
             text.recycle,
-            format!("{zapw} --batch --silent --yes --recycle \"%1\""),
+            CLSID_RECYCLE,
+            format!("{zapw} {COM_SERVER_FLAG} recycle"),
             false,
         ));
     }
@@ -166,7 +176,8 @@ pub fn plan(settings: &Settings, targets: &MenuTargets) -> Vec<KeySpec> {
         actions.push((
             "3-delete",
             text.quick,
-            format!("{zapw} --batch --silent --yes \"%1\""),
+            CLSID_DELETE,
+            format!("{zapw} {COM_SERVER_FLAG} delete"),
             separate,
         ));
     }
@@ -175,9 +186,9 @@ pub fn plan(settings: &Settings, targets: &MenuTargets) -> Vec<KeySpec> {
         if let Some(icon) = &icon {
             key = key.str("Icon", icon.clone());
         }
-        // Never let Explorer fan out a command over thousands of selected
-        // objects. Bulk selection is handled by zapg's native picker/drop zone.
-        key = key.str("MultiSelectModel", "Single");
+        // "Player" lets Explorer show the verb for any selection size and
+        // deliver the whole selection in one IDropTarget::Drop call.
+        key = key.str("MultiSelectModel", "Player");
         if top_level && menu.shift_only {
             key = key.str("Extended", "");
         }
@@ -193,24 +204,32 @@ pub fn plan(settings: &Settings, targets: &MenuTargets) -> Vec<KeySpec> {
                     .str("SubCommands", "")
                     .str("Position", "Bottom");
                 keys.push(decorate(parent, true));
-                for (suffix, label, command, separator) in actions {
+                for (suffix, label, clsid, server_cmd, separator) in actions {
                     let item_path = format!(r"{root}\shell\{suffix}");
                     let mut item = KeySpec::new(item_path.clone()).str("MUIVerb", label);
                     if separator {
                         item = item.dword("CommandFlags", SEPARATOR_BEFORE);
                     }
                     keys.push(decorate(item, false));
-                    keys.push(KeySpec::new(format!(r"{item_path}\command")).str("", command));
+                    keys.push(KeySpec::new(format!(r"{item_path}\DropTarget")).str("Clsid", clsid));
+                    keys.push(
+                        KeySpec::new(format!(r"{CLASSES}\CLSID\{clsid}\LocalServer32"))
+                            .str("", server_cmd),
+                    );
                 }
             }
             MenuLayout::Flat => {
-                for (suffix, label, command, _) in actions {
+                for (suffix, label, clsid, server_cmd, _) in actions {
                     let item_path = format!(r"{CLASSES}\{OBJECT_SHELL}\zap-{suffix}");
                     let item = KeySpec::new(item_path.clone())
                         .str("MUIVerb", label)
                         .str("Position", "Bottom");
                     keys.push(decorate(item, true));
-                    keys.push(KeySpec::new(format!(r"{item_path}\command")).str("", command));
+                    keys.push(KeySpec::new(format!(r"{item_path}\DropTarget")).str("Clsid", clsid));
+                    keys.push(
+                        KeySpec::new(format!(r"{CLASSES}\CLSID\{clsid}\LocalServer32"))
+                            .str("", server_cmd),
+                    );
                 }
             }
         }
@@ -252,7 +271,11 @@ pub fn preview(settings: &Settings) -> Vec<PreviewEntry> {
     let object_root = format!(r"{CLASSES}\{OBJECT_SHELL}\");
     plan(settings, &targets)
         .into_iter()
-        .filter(|key| key.path.starts_with(&object_root) && !key.path.ends_with(r"\command"))
+        .filter(|key| {
+            key.path.starts_with(&object_root)
+                && !key.path.ends_with(r"\command")
+                && !key.path.ends_with(r"\DropTarget")
+        })
         .filter_map(|key| {
             let label = key.values.iter().find_map(|(name, value)| match value {
                 RegValue::Str(text) if name == "MUIVerb" => Some(text.clone()),
@@ -619,5 +642,80 @@ mod tests {
             value(dialog, "MUIVerb"),
             Some(&RegValue::Str("Удалить с подтверждением…".into()))
         );
+    }
+
+    #[test]
+    fn plan_uses_drop_target_not_command() {
+        let keys = plan(&english(MenuSettings::default()), &targets());
+        for (suffix, clsid) in [
+            ("1-dialog", CLSID_DIALOG),
+            ("2-recycle", CLSID_RECYCLE),
+            ("3-delete", CLSID_DELETE),
+        ] {
+            let item = find(&keys, &format!(r"zap\shell\{suffix}")).unwrap();
+            assert_eq!(
+                value(item, "MultiSelectModel"),
+                Some(&RegValue::Str("Player".into()))
+            );
+            let drop_target = find(&keys, &format!(r"zap\shell\{suffix}\DropTarget")).unwrap();
+            assert_eq!(
+                value(drop_target, "Clsid"),
+                Some(&RegValue::Str(clsid.into()))
+            );
+            assert!(
+                find(&keys, &format!(r"zap\shell\{suffix}\command")).is_none(),
+                "{suffix} must not have a static command subkey"
+            );
+        }
+    }
+
+    #[test]
+    fn plan_registers_local_servers() {
+        let keys = plan(&english(MenuSettings::default()), &targets());
+        let expected = [
+            (CLSID_DIALOG, r#""C:\Zap\bin\zapg.exe" --com-server dialog"#),
+            (
+                CLSID_RECYCLE,
+                r#""C:\Zap\bin\zapw.exe" --com-server recycle"#,
+            ),
+            (CLSID_DELETE, r#""C:\Zap\bin\zapw.exe" --com-server delete"#),
+        ];
+        for (clsid, cmd) in expected {
+            let server = find(&keys, &format!(r"CLSID\{clsid}\LocalServer32")).unwrap();
+            assert_eq!(value(server, ""), Some(&RegValue::Str(cmd.into())));
+        }
+    }
+
+    #[test]
+    fn background_entry_unchanged() {
+        let keys = plan(&english(MenuSettings::default()), &targets());
+        let bg = find(&keys, r"Directory\Background\shell\zap").unwrap();
+        assert!(value(bg, "MultiSelectModel").is_none());
+        let command = find(&keys, r"Directory\Background\shell\zap\command").unwrap();
+        assert_eq!(
+            value(command, ""),
+            Some(&RegValue::Str(r#""C:\Zap\bin\zapg.exe" "%V""#.into()))
+        );
+    }
+
+    #[test]
+    fn unregister_covers_clsids() {
+        for clsid in [CLSID_DIALOG, CLSID_RECYCLE, CLSID_DELETE] {
+            let expected = format!(r"CLSID\{clsid}");
+            assert!(
+                ALL_KNOWN_KEYS.contains(&expected.as_str()),
+                "missing {expected} in ALL_KNOWN_KEYS"
+            );
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn clsid_constants_match_shell_verb() {
+        use crate::shell_verb::VerbKind;
+        assert_eq!(CLSID_DIALOG, VerbKind::Dialog.clsid_str());
+        assert_eq!(CLSID_RECYCLE, VerbKind::Recycle.clsid_str());
+        assert_eq!(CLSID_DELETE, VerbKind::Delete.clsid_str());
+        assert_eq!(COM_SERVER_FLAG, crate::shell_verb::COM_SERVER_FLAG);
     }
 }
