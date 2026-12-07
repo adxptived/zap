@@ -36,11 +36,10 @@ use crate::winapi::{
     FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_REPARSE_POINT,
 };
 
-/// One child from a directory listing: its full path (for error reports
-/// and progress), its name (to open it relative to the parent's handle)
-/// and the attributes the listing reported.
+/// One child from a directory listing: its bare UTF-16 name (to open it
+/// relative to the parent's handle) and the attributes the listing reported.
+/// The full `PathBuf` is constructed lazily only on error or subdirectory descent.
 struct Entry {
-    path: PathBuf,
     name: Vec<u16>,
     attributes: u32,
 }
@@ -211,34 +210,47 @@ impl<'a> TreeDeleter<'a> {
         }
         let capacity =
             crate::parallelism::queue_capacity_for(rayon::current_num_threads(), self.impact);
-        let mut batch = Vec::new();
+        let mut files = Vec::new();
+        let mut subdirs = Vec::new();
         let mut clean = true;
-        let mut flush = |batch: &mut Vec<Entry>| {
+        let mut flush = |files: &mut Vec<Entry>, subdirs: &mut Vec<Entry>| {
             crate::stop::wait_if_paused();
             if crate::stop::is_stop_requested() {
                 clean = false;
+                files.clear();
+                subdirs.clear();
                 return;
             }
             let chunk_size = file_chunk_size(self.impact);
-            let process = |entries: &[Entry]| {
-                entries.iter().fold(true, |ok, entry| {
-                    let removed = if entry.is_dir() && !entry.is_link() {
-                        self.clear_subdir(handle, entry, depth + 1)
-                    } else {
-                        self.remove(handle, entry)
-                    };
-                    ok & removed
-                })
-            };
-            clean &= if batch.len() >= chunk_size * 2 {
-                batch
-                    .par_chunks(chunk_size)
-                    .map(process)
-                    .reduce(|| true, |a, b| a & b)
+            if files.len() >= 32 {
+                let threads = rayon::current_num_threads().max(1);
+                let cs = (files.len() / threads).clamp(16, chunk_size);
+                clean &= files
+                    .par_chunks(cs)
+                    .map(|chunk| {
+                        chunk
+                            .iter()
+                            .fold(true, |ok, entry| ok & self.remove(handle, dir, entry))
+                    })
+                    .reduce(|| true, |a, b| a & b);
             } else {
-                process(batch)
-            };
-            batch.clear();
+                for entry in files.iter() {
+                    clean &= self.remove(handle, dir, entry);
+                }
+            }
+            files.clear();
+
+            if subdirs.len() >= 2 {
+                clean &= subdirs
+                    .par_iter()
+                    .map(|sub| self.clear_subdir(handle, dir, sub, depth + 1))
+                    .reduce(|| true, |a, b| a & b);
+            } else {
+                for sub in subdirs.iter() {
+                    clean &= self.clear_subdir(handle, dir, sub, depth + 1);
+                }
+            }
+            subdirs.clear();
         };
         crate::stop::wait_if_paused();
         if crate::stop::is_stop_requested() {
@@ -248,13 +260,17 @@ impl<'a> TreeDeleter<'a> {
             if crate::stop::is_stop_requested() {
                 return false;
             }
-            batch.push(Entry {
-                path: winapi::join_wide(dir, raw.name),
+            let entry = Entry {
                 name: raw.name.to_vec(),
                 attributes: raw.attributes,
-            });
-            if batch.len() == capacity {
-                flush(&mut batch);
+            };
+            if entry.is_dir() && !entry.is_link() {
+                subdirs.push(entry);
+            } else {
+                files.push(entry);
+            }
+            if files.len() + subdirs.len() == capacity {
+                flush(&mut files, &mut subdirs);
                 crate::parallelism::yield_between_batches(self.impact);
             }
             true
@@ -265,39 +281,46 @@ impl<'a> TreeDeleter<'a> {
                 return false;
             }
         }
-        if !batch.is_empty() {
-            flush(&mut batch);
+        if !files.is_empty() || !subdirs.is_empty() {
+            flush(&mut files, &mut subdirs);
         }
         clean && !crate::stop::is_stop_requested()
     }
 
     /// Open `sub` relative to its parent's handle, empty it, then remove it.
-    fn clear_subdir(&self, parent: &DirHandle, sub: &Entry, depth: usize) -> bool {
+    fn clear_subdir(
+        &self,
+        parent: &DirHandle,
+        parent_dir: &Path,
+        sub: &Entry,
+        depth: usize,
+    ) -> bool {
         crate::stop::wait_if_paused();
         if crate::stop::is_stop_requested() {
             return false;
         }
+        let sub_path = winapi::join_wide(parent_dir, &sub.name);
         let cleared = match parent.open_child(&sub.name) {
             Ok(handle) => {
-                let cleared = self.clear_dir(&handle, &sub.path, depth);
+                let cleared = self.clear_dir(&handle, &sub_path, depth);
                 // Close before removing the directory itself.
                 drop(handle);
                 cleared
             }
             Err(err) if err.kind() == io::ErrorKind::NotFound => return true,
             Err(err) => {
-                self.sink.record(&sub.path, &err);
+                self.sink.record(&sub_path, &err);
                 return false;
             }
         };
-        cleared && self.remove(parent, sub)
+        cleared && self.remove(parent, parent_dir, sub)
     }
 
     /// Stack-based post-order traversal beyond the Rayon recursion limit.
     /// Each ancestor keeps only its cursor and one small kernel page.
     fn clear_dir_iterative(&self, root_handle: &DirHandle, root: &Path) -> bool {
         struct Frame {
-            child: Option<(Entry, DirHandle)>,
+            child: Option<(Entry, PathBuf, DirHandle)>,
             listing: DirListing,
             clean: bool,
         }
@@ -317,27 +340,27 @@ impl<'a> TreeDeleter<'a> {
             let (dir, handle) = top
                 .child
                 .as_ref()
-                .map_or((root, root_handle), |(entry, handle)| {
-                    (entry.path.as_path(), handle)
+                .map_or((root, root_handle), |(_, path, handle)| {
+                    (path.as_path(), handle)
                 });
             match top.listing.next(handle) {
                 Ok(Some(raw)) => {
                     let next = Entry {
-                        path: winapi::join_wide(dir, raw.name),
                         name: raw.name.to_vec(),
                         attributes: raw.attributes,
                     };
                     if next.is_dir() && !next.is_link() {
+                        let next_path = winapi::join_wide(dir, &next.name);
                         match handle.open_child(&next.name) {
-                            Ok(child) => stack.push(frame(Some((next, child)))),
+                            Ok(child) => stack.push(frame(Some((next, next_path, child)))),
                             Err(err) if err.kind() == io::ErrorKind::NotFound => {}
                             Err(err) => {
-                                self.sink.record(&next.path, &err);
+                                self.sink.record(&next_path, &err);
                                 top.clean = false;
                             }
                         }
                     } else {
-                        top.clean &= self.remove(handle, &next);
+                        top.clean &= self.remove(handle, dir, &next);
                     }
                     processed += 1;
                     if processed == self.impact.batch_size() {
@@ -354,26 +377,28 @@ impl<'a> TreeDeleter<'a> {
                 }
             }
             let done = stack.pop().expect("listing frame exists");
-            let Some((entry, handle)) = done.child else {
+            let Some((entry, _path, handle)) = done.child else {
                 return done.clean;
             };
             drop(handle);
             let parent = stack.last_mut().expect("child has a parent");
-            let parent_handle = parent
+            let (parent_dir, parent_handle) = parent
                 .child
                 .as_ref()
-                .map_or(root_handle, |(_, handle)| handle);
-            parent.clean &= done.clean && self.remove(parent_handle, &entry);
+                .map_or((root, root_handle), |(_, path, handle)| {
+                    (path.as_path(), handle)
+                });
+            parent.clean &= done.clean && self.remove(parent_handle, parent_dir, &entry);
         }
     }
 
     /// Remove one entry of `parent`, recording any failure. Returns `true`
     /// on success.
-    fn remove(&self, parent: &DirHandle, entry: &Entry) -> bool {
+    fn remove(&self, parent: &DirHandle, parent_dir: &Path, entry: &Entry) -> bool {
         if crate::stop::is_stop_requested() {
             return false;
         }
-        match self.remove_entry(parent, entry) {
+        match self.remove_entry(parent, parent_dir, entry) {
             Ok(()) => {
                 let n = self.removed.fetch_add(1, Ordering::Relaxed) + 1;
                 if let Some(cb) = self.on_progress {
@@ -391,20 +416,22 @@ impl<'a> TreeDeleter<'a> {
                 false
             }
             Err(err) => {
-                self.sink.record(&entry.path, &err);
+                let path = winapi::join_wide(parent_dir, &entry.name);
+                self.sink.record(&path, &err);
                 false
             }
         }
     }
 
-    fn remove_entry(&self, parent: &DirHandle, entry: &Entry) -> io::Result<()> {
+    fn remove_entry(&self, parent: &DirHandle, parent_dir: &Path, entry: &Entry) -> io::Result<()> {
         #[cfg(test)]
-        if crate::delete::is_injected_failure(&entry.path) {
+        if crate::delete::is_injected_failure(&winapi::join_wide(parent_dir, &entry.name)) {
             return Err(io::Error::new(
                 io::ErrorKind::PermissionDenied,
                 "injected remove_file failure",
             ));
         }
+        let _ = parent_dir;
 
         self.remover
             .remove(parent, &entry.name, entry.is_dir(), entry.is_link())

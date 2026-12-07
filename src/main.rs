@@ -539,7 +539,14 @@ fn run_bulk_file_roots(
     summary
         .errors
         .into_iter()
-        .map(|(path, message)| (path, io::Error::other(message)))
+        .map(|(path, message)| {
+            let err = if message == "cancelled by user" {
+                io::Error::new(io::ErrorKind::Interrupted, message)
+            } else {
+                io::Error::other(message)
+            };
+            (path, err)
+        })
         .collect()
 }
 
@@ -548,6 +555,18 @@ fn run_delete_parallel(
     allow_dangerous: bool,
     custom_pool: bool,
 ) -> Vec<(PathBuf, io::Error)> {
+    if stop::is_stop_requested() {
+        return options
+            .paths
+            .iter()
+            .map(|p| {
+                (
+                    p.clone(),
+                    io::Error::new(io::ErrorKind::Interrupted, "cancelled by user"),
+                )
+            })
+            .collect();
+    }
     let impact = options.impact.unwrap_or_default();
     if !options.dry_run
         && !options.recycle
@@ -559,35 +578,62 @@ fn run_delete_parallel(
             zap::parallelism::init_global_pool_for(impact);
         }
         let partition = delete::partition_roots(&options.paths);
-        if partition.files.len() >= 2 {
-            if !custom_pool && (!partition.dirs.is_empty() || partition.files.len() >= 64) {
-                zap::parallelism::init_global_pool_for(impact);
-            }
-            let mut errors = run_bulk_file_roots(options, &partition.files, allow_dangerous);
-            for (path, msg) in partition.failed {
-                let err = io::Error::other(msg);
-                if !options.silent {
-                    report_error(&path, &err);
-                }
-                errors.push((path, err));
-            }
-            for dir in &partition.dirs {
-                if stop::is_stop_requested() {
-                    let err = io::Error::new(io::ErrorKind::Interrupted, "cancelled by user");
-                    errors.push((dir.clone(), err));
-                    continue;
-                }
-                if let Err(err) =
-                    delete::delete_path(dir, options.to_delete_options(true, allow_dangerous))
-                {
-                    if !options.silent {
-                        report_error(dir, &err);
-                    }
-                    errors.push((dir.clone(), err));
-                }
-            }
-            return errors;
+        if !custom_pool && (!partition.dirs.is_empty() || partition.files.len() >= 64) {
+            zap::parallelism::init_global_pool_for(impact);
         }
+        let mut errors = if partition.files.is_empty() {
+            Vec::new()
+        } else {
+            run_bulk_file_roots(options, &partition.files, allow_dangerous)
+        };
+        for (path, msg) in partition.failed {
+            let err = io::Error::other(msg);
+            if !options.silent {
+                report_error(&path, &err);
+            }
+            errors.push((path, err));
+        }
+        if partition.dirs.len() >= 2 {
+            use rayon::prelude::*;
+            let dir_errors: Vec<(PathBuf, io::Error)> = partition
+                .dirs
+                .par_iter()
+                .filter_map(|dir| {
+                    if stop::is_stop_requested() {
+                        return Some((
+                            dir.clone(),
+                            io::Error::new(io::ErrorKind::Interrupted, "cancelled by user"),
+                        ));
+                    }
+                    match delete::delete_path(dir, options.to_delete_options(true, allow_dangerous))
+                    {
+                        Ok(()) => None,
+                        Err(err) => {
+                            if !options.silent {
+                                report_error(dir, &err);
+                            }
+                            Some((dir.clone(), err))
+                        }
+                    }
+                })
+                .collect();
+            errors.extend(dir_errors);
+        } else if let Some(dir) = partition.dirs.first() {
+            if stop::is_stop_requested() {
+                errors.push((
+                    dir.clone(),
+                    io::Error::new(io::ErrorKind::Interrupted, "cancelled by user"),
+                ));
+            } else if let Err(err) =
+                delete::delete_path(dir, options.to_delete_options(true, allow_dangerous))
+            {
+                if !options.silent {
+                    report_error(dir, &err);
+                }
+                errors.push((dir.clone(), err));
+            }
+        }
+        return errors;
     }
 
     if !custom_pool && !options.recycle {

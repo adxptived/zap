@@ -375,33 +375,47 @@ fn run_silent_delete_outcomes(options: &cli::CliOptions) -> Vec<PathOutcome> {
                 zap::parallelism::init_global_pool_for(impact);
             }
             let partition = delete::partition_roots(&options.paths);
-            if partition.files.len() < 2 {
-                return Vec::new();
-            }
             if !use_current_pool && (!partition.dirs.is_empty() || partition.files.len() >= 64) {
                 zap::parallelism::init_global_pool_for(impact);
             }
-            let summary = delete::delete_partitioned_files_bulk(
-                &partition.files,
-                options.shred,
-                false,
-                None,
-                impact,
-            );
             let mut failures: std::collections::HashMap<PathBuf, String> =
-                summary.errors.into_iter().collect();
+                if partition.files.is_empty() {
+                    std::collections::HashMap::new()
+                } else {
+                    delete::delete_partitioned_files_bulk(
+                        &partition.files,
+                        options.shred,
+                        false,
+                        None,
+                        impact,
+                    )
+                    .errors
+                    .into_iter()
+                    .collect()
+                };
             for (path, err) in partition.failed {
                 failures.insert(path, err);
             }
-            for dir in &partition.dirs {
+            if partition.dirs.len() >= 2 {
+                let dir_failures: Vec<(PathBuf, String)> = partition
+                    .dirs
+                    .par_iter()
+                    .filter_map(|dir| {
+                        if zap::stop::is_stop_requested() {
+                            return Some((dir.clone(), "cancelled by user".to_owned()));
+                        }
+                        delete::delete_path(dir, options.to_delete_options(true, false).silent())
+                            .err()
+                            .map(|err| (dir.clone(), err.to_string()))
+                    })
+                    .collect();
+                failures.extend(dir_failures);
+            } else if let Some(dir) = partition.dirs.first() {
                 if zap::stop::is_stop_requested() {
                     failures.insert(dir.clone(), "cancelled by user".to_owned());
-                    continue;
-                }
-                if let Err(err) = delete::delete_path(
-                    dir,
-                    options.to_delete_options(use_current_pool, false).silent(),
-                ) {
+                } else if let Err(err) =
+                    delete::delete_path(dir, options.to_delete_options(true, false).silent())
+                {
                     failures.insert(dir.clone(), err.to_string());
                 }
             }
