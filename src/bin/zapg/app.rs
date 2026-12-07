@@ -534,7 +534,7 @@ impl ZapApp {
         thread::spawn(move || {
             let start = Instant::now();
             let mut outcomes: Vec<PathOutcome> = Vec::with_capacity(indexed_paths.len());
-            let handled_bulk = if !dry_run && !recycle && indexed_paths.len() >= 64 {
+            let handled_bulk = if !dry_run && !recycle && indexed_paths.len() >= 2 {
                 run_mixed_bulk_gui(
                     &indexed_paths,
                     threads,
@@ -1031,10 +1031,10 @@ pub mod elevation {
 
 #[cfg(test)]
 fn should_bulk_delete_file_roots(paths: &[PathBuf], dry_run: bool, recycle: bool) -> bool {
-    if dry_run || recycle || paths.len() < 64 {
+    if dry_run || recycle || paths.len() < 2 {
         return false;
     }
-    delete::partition_roots(paths).files.len() >= 64
+    delete::partition_roots(paths).files.len() >= 2
 }
 
 fn run_mixed_bulk_gui(
@@ -1047,7 +1047,7 @@ fn run_mixed_bulk_gui(
 ) -> Option<Vec<PathOutcome>> {
     let raw_paths: Vec<PathBuf> = indexed_paths.iter().map(|(_, p)| p.clone()).collect();
     let partition = delete::partition_roots(&raw_paths);
-    if partition.files.len() < 64 {
+    if partition.files.len() < 2 {
         return None;
     }
 
@@ -1065,47 +1065,58 @@ fn run_mixed_bulk_gui(
     let first_idx = file_indices.first().copied().unwrap_or(0);
     let _ = sender.send(WorkerEvent::BulkStarted(file_indices.clone()));
 
-    let bar = indicatif::ProgressBar::hidden();
-    bar.set_length(total);
-    let monitor_bar = bar.clone();
-    let monitor_sender = sender.clone();
-    let monitor_stop = Arc::new(AtomicBool::new(false));
-    let monitor_done = Arc::clone(&monitor_stop);
-    let monitor = thread::spawn(move || {
-        while !monitor_done.load(Ordering::Relaxed) {
+    let summary = if partition.files.len() < 64 {
+        delete::delete_partitioned_files_bulk(
+            &partition.files,
+            shred,
+            allow_dangerous,
+            None,
+            impact,
+        )
+    } else {
+        let bar = indicatif::ProgressBar::hidden();
+        bar.set_length(total);
+        let monitor_bar = bar.clone();
+        let monitor_sender = sender.clone();
+        let monitor_stop = Arc::new(AtomicBool::new(false));
+        let monitor_done = Arc::clone(&monitor_stop);
+        let monitor = thread::spawn(move || {
+            while !monitor_done.load(Ordering::Relaxed) {
+                send_bulk_progress(&monitor_sender, first_idx, &monitor_bar, total);
+                thread::park_timeout(PROGRESS_POLL_INTERVAL);
+            }
             send_bulk_progress(&monitor_sender, first_idx, &monitor_bar, total);
-            thread::park_timeout(PROGRESS_POLL_INTERVAL);
-        }
-        send_bulk_progress(&monitor_sender, first_idx, &monitor_bar, total);
-    });
+        });
 
-    let summary = match zap::parallelism::deletion_pool(threads, impact) {
-        Ok(pool) => pool.install(|| {
-            delete::delete_partitioned_files_bulk(
-                &partition.files,
-                shred,
-                allow_dangerous,
-                Some(&bar),
-                impact,
-            )
-        }),
-        Err(err) => delete::BulkDeleteSummary {
-            deleted: 0,
-            errors: partition
-                .files
-                .iter()
-                .map(|f| {
-                    (
-                        f.path.clone(),
-                        format!("failed to configure thread pool: {err}"),
-                    )
-                })
-                .collect(),
-        },
+        let summary = match zap::parallelism::deletion_pool(threads, impact) {
+            Ok(pool) => pool.install(|| {
+                delete::delete_partitioned_files_bulk(
+                    &partition.files,
+                    shred,
+                    allow_dangerous,
+                    Some(&bar),
+                    impact,
+                )
+            }),
+            Err(err) => delete::BulkDeleteSummary {
+                deleted: 0,
+                errors: partition
+                    .files
+                    .iter()
+                    .map(|f| {
+                        (
+                            f.path.clone(),
+                            format!("failed to configure thread pool: {err}"),
+                        )
+                    })
+                    .collect(),
+            },
+        };
+        monitor_stop.store(true, Ordering::Relaxed);
+        monitor.thread().unpark();
+        let _ = monitor.join();
+        summary
     };
-    monitor_stop.store(true, Ordering::Relaxed);
-    monitor.thread().unpark();
-    let _ = monitor.join();
 
     let mut failed: std::collections::HashMap<PathBuf, String> =
         summary.errors.into_iter().collect();
@@ -1201,10 +1212,6 @@ fn spawn_size_calculation(
         // One pass computes both the per-root sizes (byte-weighted ETA) and
         // their sum (size badge). A private bounded pool prevents this optional
         // preview from competing with deletion through Rayon's global pool.
-        let pool = match zap::parallelism::deletion_pool(None, zap::parallelism::Impact::Low) {
-            Ok(pool) => pool,
-            Err(_) => return,
-        };
         let partition = delete::partition_roots(&paths);
         if generation.load(Ordering::Acquire) != expected_generation {
             return;
@@ -1225,6 +1232,10 @@ fn spawn_size_calculation(
             );
         }
         if !partition.dirs.is_empty() {
+            let Ok(pool) = zap::parallelism::deletion_pool(None, zap::parallelism::Impact::Low)
+            else {
+                return;
+            };
             let dir_stats: Vec<(PathBuf, size::TreeStats)> = pool.install(|| {
                 partition
                     .dirs
@@ -1337,28 +1348,26 @@ mod tests {
     #[test]
     fn bulk_file_roots_requires_many_plain_files() {
         let dir = std::env::temp_dir().join(format!("zapg-bulk-test-{}", std::process::id()));
-        let _ = fs::remove_dir_all(&dir);
-        fs::create_dir_all(&dir).unwrap();
-        let few: Vec<PathBuf> = (0..4)
-            .map(|i| {
-                let path = dir.join(format!("file-{i}.txt"));
-                fs::write(&path, b"x").unwrap();
-                path
-            })
-            .collect();
-        assert!(!should_bulk_delete_file_roots(&few, false, false));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let single = {
+            let path = dir.join("single.txt");
+            std::fs::write(&path, b"x").unwrap();
+            vec![path]
+        };
+        assert!(!should_bulk_delete_file_roots(&single, false, false));
 
-        let many: Vec<PathBuf> = (0..64)
+        let many: Vec<PathBuf> = (0..4)
             .map(|i| {
                 let path = dir.join(format!("many-{i}.txt"));
-                fs::write(&path, b"x").unwrap();
+                std::fs::write(&path, b"x").unwrap();
                 path
             })
             .collect();
         assert!(should_bulk_delete_file_roots(&many, false, false));
         assert!(!should_bulk_delete_file_roots(&many, true, false));
         assert!(!should_bulk_delete_file_roots(&many, false, true));
-        let _ = fs::remove_dir_all(&dir);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

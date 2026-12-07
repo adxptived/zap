@@ -38,60 +38,64 @@ pub fn partition_roots(paths: &[std::path::PathBuf]) -> RootPartition {
         Failed(std::path::PathBuf, String),
     }
 
-    let items: Vec<Classified> = paths
-        .par_iter()
-        .map(|path| match std::fs::symlink_metadata(path) {
-            Ok(meta) => {
-                #[cfg(windows)]
-                {
-                    use std::os::windows::fs::MetadataExt;
-                    let attrs = meta.file_attributes();
-                    let is_link = meta.file_type().is_symlink()
-                        || (attrs & crate::winapi::FILE_ATTRIBUTE_REPARSE_POINT != 0);
-                    let is_dir_attr = attrs & crate::winapi::FILE_ATTRIBUTE_DIRECTORY != 0;
-                    if is_link {
-                        let kind = if is_dir_attr {
-                            RootKind::DirLink
-                        } else {
-                            RootKind::FileLink
-                        };
-                        Classified::File(FileRoot {
-                            path: path.clone(),
-                            kind,
-                            size: meta.len(),
-                        })
-                    } else if meta.is_dir() {
-                        Classified::Dir(path.clone())
+    let classify = |path: &std::path::PathBuf| match std::fs::symlink_metadata(path) {
+        Ok(meta) => {
+            #[cfg(windows)]
+            {
+                use std::os::windows::fs::MetadataExt;
+                let attrs = meta.file_attributes();
+                let is_link = meta.file_type().is_symlink()
+                    || (attrs & crate::winapi::FILE_ATTRIBUTE_REPARSE_POINT != 0);
+                let is_dir_attr = attrs & crate::winapi::FILE_ATTRIBUTE_DIRECTORY != 0;
+                if is_link {
+                    let kind = if is_dir_attr {
+                        RootKind::DirLink
                     } else {
-                        Classified::File(FileRoot {
-                            path: path.clone(),
-                            kind: RootKind::File,
-                            size: meta.len(),
-                        })
-                    }
-                }
-                #[cfg(not(windows))]
-                {
-                    if meta.file_type().is_symlink() {
-                        Classified::File(FileRoot {
-                            path: path.clone(),
-                            kind: RootKind::FileLink,
-                            size: meta.len(),
-                        })
-                    } else if meta.is_dir() {
-                        Classified::Dir(path.clone())
-                    } else {
-                        Classified::File(FileRoot {
-                            path: path.clone(),
-                            kind: RootKind::File,
-                            size: meta.len(),
-                        })
-                    }
+                        RootKind::FileLink
+                    };
+                    Classified::File(FileRoot {
+                        path: path.clone(),
+                        kind,
+                        size: meta.len(),
+                    })
+                } else if meta.is_dir() {
+                    Classified::Dir(path.clone())
+                } else {
+                    Classified::File(FileRoot {
+                        path: path.clone(),
+                        kind: RootKind::File,
+                        size: meta.len(),
+                    })
                 }
             }
-            Err(err) => Classified::Failed(path.clone(), err.to_string()),
-        })
-        .collect();
+            #[cfg(not(windows))]
+            {
+                if meta.file_type().is_symlink() {
+                    Classified::File(FileRoot {
+                        path: path.clone(),
+                        kind: RootKind::FileLink,
+                        size: meta.len(),
+                    })
+                } else if meta.is_dir() {
+                    Classified::Dir(path.clone())
+                } else {
+                    Classified::File(FileRoot {
+                        path: path.clone(),
+                        kind: RootKind::File,
+                        size: meta.len(),
+                    })
+                }
+            }
+        }
+        Err(err) => Classified::Failed(path.clone(), err.to_string()),
+    };
+
+    // Avoid waking or initializing a Rayon pool for small batches.
+    let items: Vec<Classified> = if paths.len() < 64 {
+        paths.iter().map(classify).collect()
+    } else {
+        paths.par_iter().map(classify).collect()
+    };
 
     let mut out = RootPartition::default();
     for item in items {
@@ -222,6 +226,54 @@ fn delete_partitioned_files_windows(
             continue;
         };
 
+        let delete_one = |item: &FileRoot| -> io::Result<()> {
+            #[cfg(test)]
+            if crate::delete::is_injected_failure(&item.path) {
+                return Err(io::Error::new(
+                    io::ErrorKind::PermissionDenied,
+                    "injected remove_file failure",
+                ));
+            }
+            let Some(name) = item.path.file_name() else {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    format!("path has no file name: {}", item.path.display()),
+                ));
+            };
+            let is_link = item.kind != RootKind::File;
+            let is_dir = item.kind == RootKind::DirLink;
+            if !is_link {
+                crate::protect::check_child(&canonical_parent, name, allow_dangerous)?;
+            }
+            let name_w: Vec<u16> = name.encode_wide().collect();
+            remover.remove(&dir_handle, &name_w, is_dir, is_link)
+        };
+
+        if group.len() < 64 {
+            for (i, item) in group.iter().enumerate() {
+                crate::stop::wait_if_paused();
+                if crate::stop::is_stop_requested() {
+                    mark_cancelled(&group[i..]);
+                    break;
+                }
+                match delete_one(item) {
+                    Ok(()) => {
+                        deleted.fetch_add(1, Ordering::Relaxed);
+                    }
+                    Err(err) => {
+                        if let Ok(mut guard) = errors.lock() {
+                            guard.push((item.path.clone(), err.to_string()));
+                        }
+                    }
+                }
+                let p = processed.fetch_add(1, Ordering::Relaxed) + 1;
+                if let Some(b) = bar {
+                    b.set_position(p);
+                }
+            }
+            continue;
+        }
+
         group.par_chunks(cs).for_each(|chunk| {
             if crate::stop::is_stop_requested() {
                 mark_cancelled(chunk);
@@ -233,29 +285,7 @@ fn delete_partitioned_files_windows(
                     mark_cancelled(&chunk[i..]);
                     break;
                 }
-                let result = (|| -> io::Result<()> {
-                    #[cfg(test)]
-                    if crate::delete::is_injected_failure(&item.path) {
-                        return Err(io::Error::new(
-                            io::ErrorKind::PermissionDenied,
-                            "injected remove_file failure",
-                        ));
-                    }
-                    let Some(name) = item.path.file_name() else {
-                        return Err(io::Error::new(
-                            io::ErrorKind::InvalidInput,
-                            format!("path has no file name: {}", item.path.display()),
-                        ));
-                    };
-                    let is_link = item.kind != RootKind::File;
-                    let is_dir = item.kind == RootKind::DirLink;
-                    if !is_link {
-                        crate::protect::check_child(&canonical_parent, name, allow_dangerous)?;
-                    }
-                    let name_w: Vec<u16> = name.encode_wide().collect();
-                    remover.remove(&dir_handle, &name_w, is_dir, is_link)
-                })();
-                match result {
+                match delete_one(item) {
                     Ok(()) => {
                         deleted.fetch_add(1, Ordering::Relaxed);
                     }
@@ -300,7 +330,7 @@ fn delete_paths_legacy(
         }
     };
 
-    paths.par_chunks(cs).for_each(|chunk| {
+    let process_chunk = |chunk: &[std::path::PathBuf]| {
         if crate::stop::is_stop_requested() {
             mark_cancelled(chunk);
             return;
@@ -343,8 +373,16 @@ fn delete_paths_legacy(
         if let Some(b) = bar {
             b.set_position(processed.load(Ordering::Relaxed));
         }
-        crate::parallelism::yield_between_batches(impact);
-    });
+    };
+
+    if paths.len() < 64 {
+        process_chunk(paths);
+    } else {
+        paths.par_chunks(cs).for_each(|chunk| {
+            process_chunk(chunk);
+            crate::parallelism::yield_between_batches(impact);
+        });
+    }
 
     BulkDeleteSummary {
         deleted: deleted.load(Ordering::Relaxed),

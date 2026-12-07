@@ -264,18 +264,37 @@ fn confirm_interactive(
 }
 
 fn guard_self_deletion(options: &cli::CliOptions) -> io::Result<()> {
-    let exe = std::env::current_exe()
-        .ok()
-        .and_then(|p| protect::sanitize_path(&p).ok());
+    let exe = std::env::current_exe().ok();
+    let exe_name = exe.as_ref().and_then(|p| p.file_name());
+    let mut exe_canon: Option<PathBuf> = None;
+
     for path in &options.paths {
-        if let Ok(canon) = protect::sanitize_path(path) {
-            if let Some(ref exe_path) = exe {
-                if canon == *exe_path {
-                    return Err(io::Error::new(
-                        io::ErrorKind::InvalidInput,
-                        "refusing to delete the running executable",
-                    ));
+        let name_matches = match (exe_name, path.file_name()) {
+            (Some(a), Some(b)) => {
+                #[cfg(windows)]
+                {
+                    a.to_string_lossy()
+                        .eq_ignore_ascii_case(&b.to_string_lossy())
                 }
+                #[cfg(not(windows))]
+                {
+                    a == b
+                }
+            }
+            _ => false,
+        };
+        if !name_matches {
+            continue;
+        }
+        if exe_canon.is_none() {
+            exe_canon = exe.as_ref().and_then(|p| protect::sanitize_path(p).ok());
+        }
+        if let (Ok(canon), Some(ref exe_path)) = (protect::sanitize_path(path), &exe_canon) {
+            if canon == *exe_path {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "refusing to delete the running executable",
+                ));
             }
         }
     }
@@ -284,6 +303,7 @@ fn guard_self_deletion(options: &cli::CliOptions) -> io::Result<()> {
 
 fn collect_dangerous_paths(paths: &[PathBuf]) -> Vec<PathBuf> {
     let mut dangerous = Vec::new();
+    let mut parent_cache: HashMap<&Path, Option<PathBuf>> = HashMap::new();
     for path in paths {
         let metadata = match fs::symlink_metadata(path) {
             Ok(m) => m,
@@ -292,9 +312,26 @@ fn collect_dangerous_paths(paths: &[PathBuf]) -> Vec<PathBuf> {
         if metadata.file_type().is_symlink() {
             continue;
         }
-        let canonical = match protect::sanitize_path(path) {
-            Ok(c) => c,
-            Err(_) => continue,
+        let canonical = if metadata.is_file() {
+            if let (Some(parent), Some(name)) = (path.parent(), path.file_name()) {
+                let canon_parent = parent_cache
+                    .entry(parent)
+                    .or_insert_with(|| protect::sanitize_path(parent).ok());
+                match canon_parent {
+                    Some(cp) => cp.join(name),
+                    None => continue,
+                }
+            } else {
+                match protect::sanitize_path(path) {
+                    Ok(c) => c,
+                    Err(_) => continue,
+                }
+            }
+        } else {
+            match protect::sanitize_path(path) {
+                Ok(c) => c,
+                Err(_) => continue,
+            }
         };
         if canonical.parent().is_none() {
             continue;
@@ -396,10 +433,9 @@ fn run_delete(options: &cli::CliOptions, start: Instant) -> bool {
                 return false;
             }
         };
-        pool.install(|| run_delete_parallel(options, allow_dangerous))
+        pool.install(|| run_delete_parallel(options, allow_dangerous, true))
     } else {
-        zap::parallelism::init_global_pool_for(impact);
-        run_delete_parallel(options, allow_dangerous)
+        run_delete_parallel(options, allow_dangerous, false)
     };
 
     record_journal(options, &errors);
@@ -510,15 +546,23 @@ fn run_bulk_file_roots(
 fn run_delete_parallel(
     options: &cli::CliOptions,
     allow_dangerous: bool,
+    custom_pool: bool,
 ) -> Vec<(PathBuf, io::Error)> {
+    let impact = options.impact.unwrap_or_default();
     if !options.dry_run
         && !options.recycle
         && !options.only_empty
         && options.filter.is_empty()
-        && options.paths.len() >= 64
+        && options.paths.len() >= 2
     {
+        if !custom_pool && options.paths.len() >= 64 {
+            zap::parallelism::init_global_pool_for(impact);
+        }
         let partition = delete::partition_roots(&options.paths);
-        if partition.files.len() >= 64 {
+        if partition.files.len() >= 2 {
+            if !custom_pool && (!partition.dirs.is_empty() || partition.files.len() >= 64) {
+                zap::parallelism::init_global_pool_for(impact);
+            }
             let mut errors = run_bulk_file_roots(options, &partition.files, allow_dangerous);
             for (path, msg) in partition.failed {
                 let err = io::Error::other(msg);
@@ -544,6 +588,10 @@ fn run_delete_parallel(
             }
             return errors;
         }
+    }
+
+    if !custom_pool && !options.recycle {
+        zap::parallelism::init_global_pool_for(impact);
     }
 
     // Recycle mode: one SHFileOperationW call for the whole selection — a
@@ -701,7 +749,7 @@ mod tests {
             panic!("expected a run");
         };
         stop::request_stop();
-        let errors = run_delete_parallel(&options, false);
+        let errors = run_delete_parallel(&options, false, false);
         stop::reset();
         assert_eq!(errors.len(), 2);
         assert!(errors

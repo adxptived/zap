@@ -224,9 +224,7 @@ fn run_worker_with_batch(mut options: cli::CliOptions, batch_run: Option<BatchRu
         options.impact = Some(settings.impact);
     }
 
-    // Only the elected worker may create a Rayon pool.
-    let impact = options.impact.unwrap_or_default();
-    zap::parallelism::init_global_pool_for(impact);
+    // Only the elected worker may create a Rayon pool, and only when needed.
     let mut failures = run_silent_delete_collect(&options);
 
     if let Some(run) = batch_run {
@@ -365,7 +363,7 @@ fn run_silent_delete_outcomes(options: &cli::CliOptions) -> Vec<PathOutcome> {
             .collect();
     }
 
-    if options.paths.len() >= 64
+    if options.paths.len() >= 2
         && !options.dry_run
         && !options.recycle
         && !options.only_empty
@@ -373,9 +371,15 @@ fn run_silent_delete_outcomes(options: &cli::CliOptions) -> Vec<PathOutcome> {
     {
         let impact = options.impact.unwrap_or_default();
         let run_mixed = |use_current_pool: bool| -> Vec<PathOutcome> {
+            if !use_current_pool && options.paths.len() >= 64 {
+                zap::parallelism::init_global_pool_for(impact);
+            }
             let partition = delete::partition_roots(&options.paths);
-            if partition.files.len() < 64 {
+            if partition.files.len() < 2 {
                 return Vec::new();
+            }
+            if !use_current_pool && (!partition.dirs.is_empty() || partition.files.len() >= 64) {
+                zap::parallelism::init_global_pool_for(impact);
             }
             let summary = delete::delete_partitioned_files_bulk(
                 &partition.files,
@@ -425,6 +429,10 @@ fn run_silent_delete_outcomes(options: &cli::CliOptions) -> Vec<PathOutcome> {
         if !outcomes.is_empty() {
             return outcomes;
         }
+    }
+
+    if !options.dry_run && !options.recycle {
+        zap::parallelism::init_global_pool_for(options.impact.unwrap_or_default());
     }
 
     let delete_one = |path: &Path| -> PathOutcome {
