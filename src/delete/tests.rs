@@ -643,3 +643,160 @@ fn test_top_level_file_deleted_when_filter_matches() {
     assert!(!file.exists(), "file matching --min-size must be deleted");
     let _ = fs::remove_dir_all(&temp);
 }
+
+#[test]
+fn bulk_mixed_selection_reports_every_root() {
+    let temp = create_test_dir();
+    let mut all = Vec::with_capacity(203);
+    for i in 0..200 {
+        let p = temp.join(format!("f_{i}.txt"));
+        fs::write(&p, b"data").unwrap();
+        all.push(p);
+    }
+    for d in 0..3 {
+        let dir = temp.join(format!("dir_{d}"));
+        fs::create_dir(&dir).unwrap();
+        fs::write(dir.join("inner.txt"), b"inner").unwrap();
+        all.push(dir);
+    }
+
+    let partition = partition_roots(&all);
+    assert_eq!(partition.files.len(), 200);
+    assert_eq!(partition.dirs.len(), 3);
+    assert!(partition.failed.is_empty());
+
+    let summary = delete_partitioned_files_bulk(
+        &partition.files,
+        false,
+        false,
+        None,
+        crate::parallelism::Impact::Balanced,
+    );
+    assert_eq!(summary.deleted, 200);
+    assert!(summary.errors.is_empty());
+
+    for dir in &partition.dirs {
+        delete_path(dir, DeleteOptions::default().silent()).unwrap();
+    }
+    assert_eq!(fs::read_dir(&temp).unwrap().count(), 0);
+    let _ = fs::remove_dir_all(&temp);
+}
+
+#[cfg(windows)]
+#[test]
+fn bulk_readonly_and_locked() {
+    use std::os::windows::fs::OpenOptionsExt;
+
+    let temp = create_test_dir();
+    let mut files = Vec::with_capacity(100);
+    for i in 0..100 {
+        let p = temp.join(format!("item_{i}.txt"));
+        fs::write(&p, b"data").unwrap();
+        files.push(p);
+    }
+
+    // 1 read-only file
+    let ro_path = &files[0];
+    let mut perms = fs::metadata(ro_path).unwrap().permissions();
+    perms.set_readonly(true);
+    fs::set_permissions(ro_path, perms).unwrap();
+
+    // 1 locked file (no FILE_SHARE_DELETE)
+    let locked_path = files[1].clone();
+    let _lock = fs::OpenOptions::new()
+        .read(true)
+        .share_mode(0)
+        .open(&locked_path)
+        .unwrap();
+
+    let summary = delete_file_roots_bulk_with_impact(
+        &files,
+        false,
+        false,
+        None,
+        crate::parallelism::Impact::Balanced,
+    );
+    assert_eq!(summary.deleted, 99, "errors: {:?}", summary.errors);
+    assert_eq!(summary.errors.len(), 1);
+    assert_eq!(summary.errors[0].0, locked_path);
+    assert!(!ro_path.exists());
+    assert!(locked_path.exists());
+
+    drop(_lock);
+    let _ = fs::remove_dir_all(&temp);
+}
+
+#[cfg(windows)]
+#[test]
+fn bulk_file_swapped_for_junction_is_not_followed() {
+    let temp = create_test_dir();
+    let victim = temp.join("victim");
+    fs::write(&victim, b"original").unwrap();
+
+    let outside = temp.join("outside");
+    fs::create_dir(&outside).unwrap();
+    let marker = outside.join("marker.txt");
+    fs::write(&marker, b"keep").unwrap();
+
+    let partition = partition_roots(std::slice::from_ref(&victim));
+    assert_eq!(partition.files.len(), 1);
+
+    // Swap the regular file for a junction pointing at `outside`.
+    fs::remove_file(&victim).unwrap();
+    let status = std::process::Command::new("cmd")
+        .args([
+            "/c",
+            "mklink",
+            "/J",
+            victim.to_str().unwrap(),
+            outside.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert!(status.status.success());
+
+    let summary = delete_partitioned_files_bulk(
+        &partition.files,
+        false,
+        false,
+        None,
+        crate::parallelism::Impact::Balanced,
+    );
+    assert!(marker.exists(), "junction target contents must stay intact");
+    assert_eq!(summary.deleted, 0);
+    assert_eq!(summary.errors.len(), 1);
+
+    let _ = fs::remove_dir(&victim);
+    let _ = fs::remove_dir_all(&temp);
+}
+
+#[test]
+fn bulk_protected_parent_refused() {
+    struct ResetGuard;
+    impl Drop for ResetGuard {
+        fn drop(&mut self) {
+            crate::protect::set_test_protected_prefix(None);
+        }
+    }
+
+    let temp = create_test_dir();
+    let file = temp.join("protected.txt");
+    fs::write(&file, b"keep").unwrap();
+    let canonical = crate::protect::sanitize_path(&temp).unwrap();
+    crate::protect::set_test_protected_prefix(Some(canonical));
+    let _guard = ResetGuard;
+
+    let summary = delete_file_roots_bulk_with_impact(
+        std::slice::from_ref(&file),
+        false,
+        false,
+        None,
+        crate::parallelism::Impact::Balanced,
+    );
+    assert_eq!(summary.deleted, 0);
+    assert_eq!(summary.errors.len(), 1);
+    assert!(file.exists(), "protected file must not be deleted");
+
+    drop(_guard);
+    let _ = fs::remove_dir_all(&temp);
+}

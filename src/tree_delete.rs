@@ -71,14 +71,108 @@ pub(crate) trait FailureSink: Sync {
     fn record(&self, path: &Path, err: &io::Error);
 }
 
-pub(crate) struct TreeDeleter<'a> {
+pub(crate) struct EntryRemover {
+    impact: Impact,
     shred: bool,
+    posix_supported: AtomicBool,
+}
+
+impl EntryRemover {
+    pub(crate) fn new(impact: Impact, shred: bool) -> Self {
+        Self {
+            impact,
+            shred,
+            posix_supported: AtomicBool::new(true),
+        }
+    }
+
+    /// Remove `name` from `parent`. Reparse points (`is_link == true`) are
+    /// always unlinked, never shredded or traversed.
+    pub(crate) fn remove(
+        &self,
+        parent: &DirHandle,
+        name: &[u16],
+        is_dir: bool,
+        is_link: bool,
+    ) -> io::Result<()> {
+        if self.shred && !is_dir && !is_link {
+            return self.shred_entry(parent, name);
+        }
+        crate::delete::retry::retry_transient(self.impact, || self.unlink(parent, name, is_dir))
+    }
+
+    /// Delete the entry `name` of `parent` (a link is removed as a link).
+    fn unlink(&self, parent: &DirHandle, name: &[u16], is_dir: bool) -> io::Result<()> {
+        let handle = parent.open_entry(name, ACCESS_DELETE, is_dir)?;
+        match self.delete_open(&handle) {
+            Err(err) if err.kind() == io::ErrorKind::PermissionDenied => {
+                drop(handle);
+                // A read-only entry on a volume without POSIX delete: the
+                // attribute has to go first, which needs a handle with
+                // FILE_WRITE_ATTRIBUTES.
+                let Ok(handle) =
+                    parent.open_entry(name, ACCESS_DELETE | ACCESS_WRITE_ATTRIBUTES, is_dir)
+                else {
+                    return Err(err);
+                };
+                if !winapi::clear_readonly(&handle).unwrap_or(false) {
+                    return Err(err);
+                }
+                self.delete_open(&handle)
+            }
+            other => other,
+        }
+    }
+
+    /// Overwrite and delete the file `name` of `parent` through a single
+    /// handle opened relative to it.
+    fn shred_entry(&self, parent: &DirHandle, name: &[u16]) -> io::Result<()> {
+        let access = ACCESS_DELETE | ACCESS_WRITE_DATA;
+        let handle = match parent.open_entry(name, access, false) {
+            // Read-only files refuse write access: clear the attribute first.
+            Err(err) if err.kind() == io::ErrorKind::PermissionDenied => {
+                let attrs = parent.open_entry(name, ACCESS_WRITE_ATTRIBUTES, false)?;
+                if !winapi::clear_readonly(&attrs)? {
+                    return Err(err);
+                }
+                drop(attrs);
+                parent.open_entry(name, access, false)?
+            }
+            other => other?,
+        };
+        let mut file = std::fs::File::from(handle);
+        let outcome = crate::shred::overwrite(&mut file, 3)?;
+        let handle = OwnedHandle::from(file);
+        if matches!(outcome, crate::shred::Overwrite::Done) {
+            // Best effort: the deleted entry must not reveal the old name.
+            let scrubbed: Vec<u16> = crate::shred::random_name().encode_utf16().collect();
+            let _ = winapi::rename_in_place(&handle, &scrubbed);
+        }
+        self.delete_open(&handle)
+    }
+
+    /// Delete an open entry: POSIX semantics where the volume supports
+    /// them, the classic disposition otherwise.
+    fn delete_open(&self, handle: &OwnedHandle) -> io::Result<()> {
+        if self.posix_supported.load(Ordering::Relaxed) {
+            match winapi::delete_posix(handle) {
+                Err(err) if winapi::is_posix_delete_unsupported(&err) => {
+                    self.posix_supported.store(false, Ordering::Relaxed);
+                }
+                other => return other,
+            }
+        }
+        winapi::delete_legacy(handle)
+    }
+}
+
+pub(crate) struct TreeDeleter<'a> {
     impact: Impact,
     sink: &'a dyn FailureSink,
     /// Entries removed so far (files, links and directories).
     pub removed: AtomicU64,
     on_progress: Option<&'a (dyn Fn(u64) + Sync)>,
-    posix_supported: AtomicBool,
+    remover: EntryRemover,
 }
 
 impl<'a> TreeDeleter<'a> {
@@ -89,12 +183,11 @@ impl<'a> TreeDeleter<'a> {
         on_progress: Option<&'a (dyn Fn(u64) + Sync)>,
     ) -> Self {
         Self {
-            shred,
             impact,
             sink,
             removed: AtomicU64::new(0),
             on_progress,
-            posix_supported: AtomicBool::new(true),
+            remover: EntryRemover::new(impact, shred),
         }
     }
 
@@ -313,75 +406,7 @@ impl<'a> TreeDeleter<'a> {
             ));
         }
 
-        if self.shred && !entry.is_dir() && !entry.is_link() {
-            return self.shred_entry(parent, &entry.name);
-        }
-        crate::delete::retry::retry_transient(self.impact, || {
-            self.unlink(parent, &entry.name, entry.is_dir())
-        })
-    }
-
-    /// Delete the entry `name` of `parent` (a link is removed as a link).
-    fn unlink(&self, parent: &DirHandle, name: &[u16], is_dir: bool) -> io::Result<()> {
-        let handle = parent.open_entry(name, ACCESS_DELETE, is_dir)?;
-        match self.delete_open(&handle) {
-            Err(err) if err.kind() == io::ErrorKind::PermissionDenied => {
-                drop(handle);
-                // A read-only entry on a volume without POSIX delete: the
-                // attribute has to go first, which needs a handle with
-                // FILE_WRITE_ATTRIBUTES.
-                let Ok(handle) =
-                    parent.open_entry(name, ACCESS_DELETE | ACCESS_WRITE_ATTRIBUTES, is_dir)
-                else {
-                    return Err(err);
-                };
-                if !winapi::clear_readonly(&handle).unwrap_or(false) {
-                    return Err(err);
-                }
-                self.delete_open(&handle)
-            }
-            other => other,
-        }
-    }
-
-    /// Overwrite and delete the file `name` of `parent` through a single
-    /// handle opened relative to it.
-    fn shred_entry(&self, parent: &DirHandle, name: &[u16]) -> io::Result<()> {
-        let access = ACCESS_DELETE | ACCESS_WRITE_DATA;
-        let handle = match parent.open_entry(name, access, false) {
-            // Read-only files refuse write access: clear the attribute first.
-            Err(err) if err.kind() == io::ErrorKind::PermissionDenied => {
-                let attrs = parent.open_entry(name, ACCESS_WRITE_ATTRIBUTES, false)?;
-                if !winapi::clear_readonly(&attrs)? {
-                    return Err(err);
-                }
-                drop(attrs);
-                parent.open_entry(name, access, false)?
-            }
-            other => other?,
-        };
-        let mut file = std::fs::File::from(handle);
-        let outcome = crate::shred::overwrite(&mut file, 3)?;
-        let handle = OwnedHandle::from(file);
-        if matches!(outcome, crate::shred::Overwrite::Done) {
-            // Best effort: the deleted entry must not reveal the old name.
-            let scrubbed: Vec<u16> = crate::shred::random_name().encode_utf16().collect();
-            let _ = winapi::rename_in_place(&handle, &scrubbed);
-        }
-        self.delete_open(&handle)
-    }
-
-    /// Delete an open entry: POSIX semantics where the volume supports
-    /// them, the classic disposition otherwise.
-    fn delete_open(&self, handle: &OwnedHandle) -> io::Result<()> {
-        if self.posix_supported.load(Ordering::Relaxed) {
-            match winapi::delete_posix(handle) {
-                Err(err) if winapi::is_posix_delete_unsupported(&err) => {
-                    self.posix_supported.store(false, Ordering::Relaxed);
-                }
-                other => return other,
-            }
-        }
-        winapi::delete_legacy(handle)
+        self.remover
+            .remove(parent, &entry.name, entry.is_dir(), entry.is_link())
     }
 }

@@ -86,6 +86,44 @@ pub fn validate_delete_target(
     })
 }
 
+/// Canonicalize a parent directory once before handle-relative child checks.
+pub fn validate_parent_dir(parent: &Path, _allow_dangerous: bool) -> io::Result<PathBuf> {
+    sanitize_path(parent)
+}
+
+/// Check a single child name under an already-canonicalized parent directory.
+pub fn check_child(
+    canonical_parent: &Path,
+    name: &std::ffi::OsStr,
+    allow_dangerous: bool,
+) -> io::Result<()> {
+    let full = canonical_parent.join(name);
+    if full.parent().is_none() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("refusing to delete filesystem root: {}", full.display()),
+        ));
+    }
+    if is_protected_path(&full) && !allow_dangerous {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            format!(
+                "refusing to delete dangerous path without extra confirmation: {}",
+                full.display()
+            ),
+        ));
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+static TEST_PROTECTED_PREFIX: std::sync::Mutex<Option<PathBuf>> = std::sync::Mutex::new(None);
+
+#[cfg(test)]
+pub(crate) fn set_test_protected_prefix(path: Option<PathBuf>) {
+    *TEST_PROTECTED_PREFIX.lock().unwrap() = path;
+}
+
 /// Resolve whether a target needs the explicit dangerous-path confirmation.
 /// Missing/unreadable targets are not classified here; destructive APIs still
 /// return their concrete validation error when the operation starts.
@@ -362,6 +400,18 @@ fn components_ci_eq(a: &[u8], b: &[u8]) -> bool {
 
 #[cfg(windows)]
 pub fn is_protected_path(path: &Path) -> bool {
+    #[cfg(test)]
+    if let Some(ref prefix) = *TEST_PROTECTED_PREFIX.lock().unwrap() {
+        let p = path.to_string_lossy();
+        let pref = prefix.to_string_lossy();
+        if ascii_ci_eq(p.as_bytes(), pref.as_bytes())
+            || (p.len() > pref.len()
+                && ascii_ci_starts_with(p.as_bytes(), pref.as_bytes())
+                && p.as_bytes()[pref.len()] == b'\\')
+        {
+            return true;
+        }
+    }
     is_protected_with(protected_config(), path)
 }
 
@@ -429,6 +479,12 @@ fn is_protected_with(cfg: &ProtectedConfig, path: &Path) -> bool {
 
 #[cfg(not(windows))]
 pub fn is_protected_path(path: &Path) -> bool {
+    #[cfg(test)]
+    if let Some(ref prefix) = *TEST_PROTECTED_PREFIX.lock().unwrap() {
+        if path.starts_with(prefix) {
+            return true;
+        }
+    }
     let home = std::env::var_os("HOME").map(PathBuf::from);
     is_protected_unix(path, home.as_deref())
 }

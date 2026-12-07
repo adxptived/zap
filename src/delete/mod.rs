@@ -39,7 +39,10 @@ use retry::{delete_symlink_for, remove_dir_with_retry_impact};
 #[cfg(test)]
 mod tests;
 
-pub use bulk::{delete_file_roots_bulk, delete_file_roots_bulk_with_impact, BulkDeleteSummary};
+pub use bulk::{
+    delete_file_roots_bulk, delete_file_roots_bulk_with_impact, delete_partitioned_files_bulk,
+    partition_roots, BulkDeleteSummary, FileRoot, RootKind, RootPartition,
+};
 #[cfg(test)]
 pub use directory::delete_directory;
 use directory::delete_directory_inner;

@@ -27,6 +27,8 @@ pwsh -File .\benchmarks\run.ps1 -ZapExe .\target\release\zap.exe -Scenario explo
 - **Baseline (pre-DropTarget / pre-handle-relative bulk):**
   - `explorer-files` (`Count=4000`, 10 subdirs, `--impact balanced`, batches of 250): `wall_ms=18566.8` (~18.6 s).
   - Explorer manual: multiple `zapw` processes, Explorer hang, partial/lost items when `MultiSelectModel=Document` or hidden menu when `MultiSelectModel=Single`.
+- **After handle-relative bulk (`partition_roots` + parent-grouped `EntryRemover`):**
+  - `explorer-files` (`Count=4000`, 10 subdirs, `--impact balanced`, batches of 250): `wall_ms=5345.0` (~5.35 s, **3.47× faster** than baseline).
 
 Keep results outside version control (e.g. run the script from `target`). CSV
 contains Zap version and executable hash, the checkout revision, Windows version,

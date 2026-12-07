@@ -370,24 +370,47 @@ fn run_silent_delete_outcomes(options: &cli::CliOptions) -> Vec<PathOutcome> {
         && !options.recycle
         && !options.only_empty
         && options.filter.is_empty()
-        && options.paths.iter().all(|path| {
-            fs::symlink_metadata(path)
-                .is_ok_and(|meta| meta.is_file() || meta.file_type().is_symlink())
-        })
     {
         let impact = options.impact.unwrap_or_default();
-        let bulk = || {
-            delete::delete_file_roots_bulk_with_impact(
-                &options.paths,
+        let run_mixed = |use_current_pool: bool| -> Vec<PathOutcome> {
+            let partition = delete::partition_roots(&options.paths);
+            if partition.files.len() < 64 {
+                return Vec::new();
+            }
+            let summary = delete::delete_partitioned_files_bulk(
+                &partition.files,
                 options.shred,
                 false,
                 None,
                 impact,
-            )
+            );
+            let mut failures: std::collections::HashMap<PathBuf, String> =
+                summary.errors.into_iter().collect();
+            for (path, err) in partition.failed {
+                failures.insert(path, err);
+            }
+            for dir in &partition.dirs {
+                if zap::stop::is_stop_requested() {
+                    failures.insert(dir.clone(), "cancelled by user".to_owned());
+                    continue;
+                }
+                if let Err(err) = delete::delete_path(
+                    dir,
+                    options.to_delete_options(use_current_pool, false).silent(),
+                ) {
+                    failures.insert(dir.clone(), err.to_string());
+                }
+            }
+            options
+                .paths
+                .iter()
+                .map(|path| (path.clone(), failures.get(path).cloned()))
+                .collect()
         };
-        let summary = if let Some(workers) = options.threads {
+
+        let outcomes = if let Some(workers) = options.threads {
             match zap::parallelism::deletion_pool(Some(workers), impact) {
-                Ok(pool) => pool.install(bulk),
+                Ok(pool) => pool.install(|| run_mixed(true)),
                 Err(err) => {
                     return options
                         .paths
@@ -397,14 +420,11 @@ fn run_silent_delete_outcomes(options: &cli::CliOptions) -> Vec<PathOutcome> {
                 }
             }
         } else {
-            bulk()
+            run_mixed(false)
         };
-        let failures: std::collections::HashMap<_, _> = summary.errors.into_iter().collect();
-        return options
-            .paths
-            .iter()
-            .map(|path| (path.clone(), failures.get(path).cloned()))
-            .collect();
+        if !outcomes.is_empty() {
+            return outcomes;
+        }
     }
 
     let delete_one = |path: &Path| -> PathOutcome {

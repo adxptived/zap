@@ -461,33 +461,9 @@ fn record_journal(options: &cli::CliOptions, errors: &[(PathBuf, std::io::Error)
     };
 }
 
-fn bulk_file_roots_candidate(
-    options: &cli::CliOptions,
-    allow_dangerous: bool,
-) -> Option<Vec<PathBuf>> {
-    if options.dry_run || options.recycle || options.only_empty || !options.filter.is_empty() {
-        return None;
-    }
-    let mut files = Vec::with_capacity(options.paths.len());
-    for path in &options.paths {
-        let metadata = fs::symlink_metadata(path).ok()?;
-        if !(metadata.is_file() || metadata.file_type().is_symlink()) {
-            return None;
-        }
-        if !metadata.file_type().is_symlink() {
-            let canonical = protect::sanitize_path(path).ok()?;
-            if protect::is_protected_path(&canonical) && !allow_dangerous {
-                return None;
-            }
-        }
-        files.push(path.clone());
-    }
-    (files.len() >= 64).then_some(files)
-}
-
 fn run_bulk_file_roots(
     options: &cli::CliOptions,
-    files: &[PathBuf],
+    files: &[delete::FileRoot],
     allow_dangerous: bool,
 ) -> Vec<(PathBuf, std::io::Error)> {
     let impact = options.impact.unwrap_or_default();
@@ -505,7 +481,7 @@ fn run_bulk_file_roots(
         Some(bar)
     };
 
-    let summary = delete::delete_file_roots_bulk_with_impact(
+    let summary = delete::delete_partitioned_files_bulk(
         files,
         options.shred,
         allow_dangerous,
@@ -535,8 +511,39 @@ fn run_delete_parallel(
     options: &cli::CliOptions,
     allow_dangerous: bool,
 ) -> Vec<(PathBuf, io::Error)> {
-    if let Some(files) = bulk_file_roots_candidate(options, allow_dangerous) {
-        return run_bulk_file_roots(options, &files, allow_dangerous);
+    if !options.dry_run
+        && !options.recycle
+        && !options.only_empty
+        && options.filter.is_empty()
+        && options.paths.len() >= 64
+    {
+        let partition = delete::partition_roots(&options.paths);
+        if partition.files.len() >= 64 {
+            let mut errors = run_bulk_file_roots(options, &partition.files, allow_dangerous);
+            for (path, msg) in partition.failed {
+                let err = io::Error::other(msg);
+                if !options.silent {
+                    report_error(&path, &err);
+                }
+                errors.push((path, err));
+            }
+            for dir in &partition.dirs {
+                if stop::is_stop_requested() {
+                    let err = io::Error::new(io::ErrorKind::Interrupted, "cancelled by user");
+                    errors.push((dir.clone(), err));
+                    continue;
+                }
+                if let Err(err) =
+                    delete::delete_path(dir, options.to_delete_options(true, allow_dangerous))
+                {
+                    if !options.silent {
+                        report_error(dir, &err);
+                    }
+                    errors.push((dir.clone(), err));
+                }
+            }
+            return errors;
+        }
     }
 
     // Recycle mode: one SHFileOperationW call for the whole selection — a
