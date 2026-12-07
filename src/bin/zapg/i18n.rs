@@ -14,6 +14,32 @@ pub fn pick(lang: Language, en: &'static str, ru: &'static str) -> &'static str 
 }
 
 pub use zap::messages::{localize as localize_error, plural};
+use zap::parallelism::Impact;
+use zap::settings::DefaultMode;
+
+pub fn language_label(setting: Language, ui_lang: Language) -> &'static str {
+    match setting {
+        Language::Auto => pick(ui_lang, "Auto (System)", "Авто (система)"),
+        Language::English => "English",
+        Language::Russian => "Русский",
+    }
+}
+
+pub fn impact_label(impact: Impact, ui_lang: Language) -> &'static str {
+    match impact {
+        Impact::Low => pick(ui_lang, "Low", "Низкая"),
+        Impact::Balanced => pick(ui_lang, "Balanced", "Баланс"),
+        Impact::Fast => pick(ui_lang, "Max", "Макс"),
+    }
+}
+
+pub fn mode_label(mode: DefaultMode, ui_lang: Language) -> &'static str {
+    match mode {
+        DefaultMode::Delete => pick(ui_lang, "Quick delete", "Быстрое удаление"),
+        DefaultMode::Recycle => pick(ui_lang, "Recycle Bin", "В корзину"),
+        DefaultMode::Shred => pick(ui_lang, "Shred", "Затирание"),
+    }
+}
 
 /// "item"/"items" in English; "элемент"/"элемента"/"элементов" in Russian.
 pub fn items_word(lang: Language, n: u64) -> &'static str {

@@ -8,7 +8,7 @@
 
 mod app;
 #[cfg(all(windows, feature = "gpui"))]
-mod gpui_view;
+mod gpui_ui;
 mod i18n;
 mod taskbar;
 #[cfg(not(all(windows, feature = "gpui")))]
@@ -127,7 +127,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
 #[cfg(all(windows, feature = "gpui"))]
 fn launch_ui(app: ZapApp) -> Result<(), Box<dyn std::error::Error>> {
-    gpui_view::run(app);
+    gpui_ui::run(app);
     Ok(())
 }
 

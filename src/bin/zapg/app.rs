@@ -272,14 +272,28 @@ impl ZapApp {
     }
 
     /// Persist the draft and re-register the Explorer menu to match it.
+    #[cfg_attr(all(windows, feature = "gpui"), allow(dead_code))]
     pub fn save_settings(&mut self) {
+        self.save_settings_immediate(true);
+    }
+
+    /// Persist the draft immediately (used by auto-saving settings UI).
+    /// Only re-registers Explorer menu keys when `update_menu` is true.
+    pub fn save_settings_immediate(&mut self, update_menu: bool) {
         let draft = self.settings_draft.clone();
         let saved = draft.save();
         #[cfg(windows)]
-        let menu = zap::context_menu::MenuTargets::beside_current_exe()
-            .and_then(|targets| zap::context_menu::apply(&draft, &targets));
+        let menu = if update_menu {
+            zap::context_menu::MenuTargets::beside_current_exe()
+                .and_then(|targets| zap::context_menu::apply(&draft, &targets))
+        } else {
+            Ok(())
+        };
         #[cfg(not(windows))]
-        let menu: io::Result<()> = Ok(());
+        let menu: io::Result<()> = {
+            let _ = update_menu;
+            Ok(())
+        };
         let lang = draft.language.resolve();
         self.settings_status = Some(match (saved, menu) {
             (Ok(()), Ok(())) => (
@@ -289,6 +303,60 @@ impl ZapApp {
             (Err(err), _) | (_, Err(err)) => (err.to_string(), true),
         });
         self.apply_settings(draft);
+    }
+
+    /// Cycle deletion mode: Quick delete -> Recycle Bin -> Shred -> Quick delete.
+    pub fn cycle_mode(&mut self) {
+        if self.is_running() {
+            return;
+        }
+        if !self.recycle && !self.shred {
+            self.recycle = true;
+            self.shred = false;
+        } else if self.recycle {
+            self.recycle = false;
+            self.shred = true;
+        } else {
+            self.recycle = false;
+            self.shred = false;
+        }
+    }
+
+    /// Clear all queued/finished items when idle.
+    pub fn clear_items(&mut self) {
+        if self.is_running() {
+            return;
+        }
+        self.size_generation.fetch_add(1, Ordering::AcqRel);
+        self.total_size_calculating = false;
+        self.items.clear();
+        self.finished = None;
+        self.finished_at = None;
+        self.started_at = None;
+        self.has_dangerous_paths = false;
+        self.danger_confirmed = false;
+        self.preview_total = size::TreeStats::default();
+        if let Ok(mut total) = self.total_size.lock() {
+            *total = None;
+        }
+        if let Ok(mut sizes) = self.item_sizes.lock() {
+            *sizes = None;
+        }
+    }
+
+    /// Keep only failed paths (excluding user-cancelled) and re-run them.
+    pub fn retry_failed_in_place(&mut self) {
+        if self.is_running() {
+            return;
+        }
+        let failed = self.failed_paths();
+        if failed.is_empty() {
+            return;
+        }
+        self.items = failed.into_iter().map(DeleteItem::pending).collect();
+        self.has_dangerous_paths = self.items.iter().any(|item| check_dangerous(&item.path));
+        self.recalculate_total_size();
+        self.start();
     }
 
     /// Open the operation journal in the default text viewer. Reports in
