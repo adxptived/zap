@@ -306,6 +306,7 @@ impl ZapApp {
     }
 
     /// Cycle deletion mode: Quick delete -> Recycle Bin -> Shred -> Quick delete.
+    #[cfg_attr(not(all(windows, feature = "gpui")), allow(dead_code))]
     pub fn cycle_mode(&mut self) {
         if self.is_running() {
             return;
@@ -323,6 +324,7 @@ impl ZapApp {
     }
 
     /// Clear all queued/finished items when idle.
+    #[cfg_attr(not(all(windows, feature = "gpui")), allow(dead_code))]
     pub fn clear_items(&mut self) {
         if self.is_running() {
             return;
@@ -345,6 +347,7 @@ impl ZapApp {
     }
 
     /// Keep only failed paths (excluding user-cancelled) and re-run them.
+    #[cfg_attr(not(all(windows, feature = "gpui")), allow(dead_code))]
     pub fn retry_failed_in_place(&mut self) {
         if self.is_running() {
             return;

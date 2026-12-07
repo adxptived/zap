@@ -17,6 +17,7 @@ pub use zap::messages::{localize as localize_error, plural};
 use zap::parallelism::Impact;
 use zap::settings::DefaultMode;
 
+#[cfg_attr(not(all(windows, feature = "gpui")), allow(dead_code))]
 pub fn language_label(setting: Language, ui_lang: Language) -> &'static str {
     match setting {
         Language::Auto => pick(ui_lang, "Auto (System)", "Авто (система)"),
@@ -25,6 +26,7 @@ pub fn language_label(setting: Language, ui_lang: Language) -> &'static str {
     }
 }
 
+#[cfg_attr(not(all(windows, feature = "gpui")), allow(dead_code))]
 pub fn impact_label(impact: Impact, ui_lang: Language) -> &'static str {
     match impact {
         Impact::Low => pick(ui_lang, "Low", "Низкая"),
@@ -33,6 +35,7 @@ pub fn impact_label(impact: Impact, ui_lang: Language) -> &'static str {
     }
 }
 
+#[cfg_attr(not(all(windows, feature = "gpui")), allow(dead_code))]
 pub fn mode_label(mode: DefaultMode, ui_lang: Language) -> &'static str {
     match mode {
         DefaultMode::Delete => pick(ui_lang, "Quick delete", "Быстрое удаление"),

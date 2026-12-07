@@ -14,6 +14,7 @@ use std::path::{Path, PathBuf};
 pub const CLASSES: &str = r"Software\Classes";
 const OBJECT_SHELL: &str = r"AllFilesystemObjects\shell";
 const BACKGROUND_SHELL: &str = r"Directory\Background\shell";
+#[cfg_attr(not(windows), allow(dead_code))]
 const EXPLORER_KEY: &str = r"Software\Microsoft\Windows\CurrentVersion\Explorer";
 /// `ECF_SEPARATORBEFORE`: draw a separator above the entry.
 const SEPARATOR_BEFORE: u32 = 0x20;
