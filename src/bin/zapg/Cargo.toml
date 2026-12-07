@@ -1,0 +1,33 @@
+[package]
+name = "zapg"
+version = "1.4.0"
+edition = "2021"
+license = "Apache-2.0"
+publish = false
+
+[[bin]]
+name = "zapg"
+path = "main.rs"
+
+[features]
+default = ["gpui"]
+gpui = ["dep:gpui"]
+
+[[example]]
+name = "gpui-prototype"
+path = "../../../benchmarks/gpui_prototype.rs"
+required-features = ["gpui"]
+
+[target.'cfg(windows)'.dependencies]
+gpui = { version = "=0.2.2", default-features = false, features = ["windows-manifest"], optional = true }
+
+[dependencies]
+zap = { path = "../../.." }
+indicatif = "0.17"
+rayon = "1.10"
+eframe = "0.31"
+egui = "0.31"
+image = { version = "0.25.9", features = ["png"] }
+
+[build-dependencies]
+embed-resource = "3.0.9"

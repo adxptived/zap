@@ -172,6 +172,8 @@ pub fn settings_path() -> PathBuf {
 }
 
 impl Settings {
+    const FORMAT_VERSION: u32 = 1;
+
     /// Load settings, falling back to defaults when the file is missing or
     /// unreadable. Never fails: a broken settings file must not block a
     /// deletion started from Explorer.
@@ -186,10 +188,21 @@ impl Settings {
         if let Some(dir) = path.parent() {
             std::fs::create_dir_all(dir)?;
         }
-        // Write-then-rename so a crash never leaves a truncated file.
-        let tmp = path.with_extension("ini.tmp");
-        std::fs::write(&tmp, self.to_text())?;
-        std::fs::rename(&tmp, &path)
+        // Exclusive creation keeps simultaneous settings windows from
+        // truncating each other's staging file.
+        use std::io::Write as _;
+        let tmp = path.with_extension(format!("ini.{:016x}.tmp", rand::random::<u64>()));
+        let mut file = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&tmp)?;
+        let written = file.write_all(self.to_text().as_bytes());
+        drop(file);
+        let result = written.and_then(|()| std::fs::rename(&tmp, &path));
+        if result.is_err() {
+            let _ = std::fs::remove_file(&tmp);
+        }
+        result
     }
 
     pub fn parse(text: &str) -> Self {
@@ -244,7 +257,10 @@ impl Settings {
     }
 
     pub fn to_text(&self) -> String {
-        let mut out = String::from("# Zap settings. Edit in the Zap settings window or by hand.\n");
+        let mut out = format!(
+            "# Zap settings. Edit in the Zap settings window or by hand.\nversion = {}\n",
+            Self::FORMAT_VERSION
+        );
         let mut kv = |k: &str, v: &str| {
             let _ = writeln!(out, "{k} = {v}");
         };

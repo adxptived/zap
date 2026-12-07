@@ -1,5 +1,6 @@
 [package]
 name = "zap"
+autobins = false
 version = "1.4.0"
 edition = "2021"
 rust-version = "1.87"
@@ -28,18 +29,16 @@ path = "src/main.rs"
 name = "zapw"
 path = "src/bin/zapw.rs"
 
-[[bin]]
-name = "zapg"
-path = "src/bin/zapg/main.rs"
+[workspace]
+members = ["src/bin/zapg"]
+default-members = [".", "src/bin/zapg"]
+resolver = "2"
 
 [dependencies]
 jwalk = "0.8"
 indicatif = "0.17"
 owo-colors = "4"
 rayon = "1.10"
-eframe = "0.31"
-egui = "0.31"
-image = { version = "0.25.9", features = ["png"] }
 ctrlc = "3"
 glob = "0.3"
 humantime = "2"

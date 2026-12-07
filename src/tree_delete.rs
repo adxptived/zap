@@ -30,8 +30,9 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use rayon::prelude::*;
 
+use crate::parallelism::Impact;
 use crate::winapi::{
-    self, DirHandle, ACCESS_DELETE, ACCESS_WRITE_ATTRIBUTES, ACCESS_WRITE_DATA,
+    self, DirHandle, DirListing, ACCESS_DELETE, ACCESS_WRITE_ATTRIBUTES, ACCESS_WRITE_DATA,
     FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_REPARSE_POINT,
 };
 
@@ -54,10 +55,10 @@ impl Entry {
     }
 }
 
-/// Below this many files a directory is cleared by the visiting worker
-/// alone; above it, its files are split across the pool.
-const PARALLEL_FILES_THRESHOLD: usize = 256;
-const FILE_CHUNK: usize = 128;
+/// Profile-controlled leaf batches keep wide-directory memory bounded.
+fn file_chunk_size(impact: Impact) -> usize {
+    impact.batch_size()
+}
 
 /// Parallel recursion depth after which a subtree is finished iteratively.
 /// Rayon frames are deep; this keeps pathological trees (thousands of
@@ -72,6 +73,7 @@ pub(crate) trait FailureSink: Sync {
 
 pub(crate) struct TreeDeleter<'a> {
     shred: bool,
+    impact: Impact,
     sink: &'a dyn FailureSink,
     /// Entries removed so far (files, links and directories).
     pub removed: AtomicU64,
@@ -82,11 +84,13 @@ pub(crate) struct TreeDeleter<'a> {
 impl<'a> TreeDeleter<'a> {
     pub fn new(
         shred: bool,
+        impact: Impact,
         sink: &'a dyn FailureSink,
         on_progress: Option<&'a (dyn Fn(u64) + Sync)>,
     ) -> Self {
         Self {
             shred,
+            impact,
             sink,
             removed: AtomicU64::new(0),
             on_progress,
@@ -112,20 +116,74 @@ impl<'a> TreeDeleter<'a> {
         if depth >= MAX_PARALLEL_DEPTH {
             return self.clear_dir_iterative(handle, dir);
         }
-        let Some((subdirs, mut clean)) = self.list_and_remove_leaves(handle, dir) else {
-            return false;
+        let capacity =
+            crate::parallelism::queue_capacity_for(rayon::current_num_threads(), self.impact);
+        let mut batch = Vec::new();
+        let mut clean = true;
+        let mut flush = |batch: &mut Vec<Entry>| {
+            crate::stop::wait_if_paused();
+            if crate::stop::is_stop_requested() {
+                clean = false;
+                return;
+            }
+            let chunk_size = file_chunk_size(self.impact);
+            let process = |entries: &[Entry]| {
+                entries.iter().fold(true, |ok, entry| {
+                    let removed = if entry.is_dir() && !entry.is_link() {
+                        self.clear_subdir(handle, entry, depth + 1)
+                    } else {
+                        self.remove(handle, entry)
+                    };
+                    ok & removed
+                })
+            };
+            clean &= if batch.len() >= chunk_size * 2 {
+                batch
+                    .par_chunks(chunk_size)
+                    .map(process)
+                    .reduce(|| true, |a, b| a & b)
+            } else {
+                process(batch)
+            };
+            batch.clear();
         };
-
-        let failed_subdirs = subdirs
-            .par_iter()
-            .filter(|sub| !self.clear_subdir(handle, sub, depth + 1))
-            .count();
-        clean &= failed_subdirs == 0;
+        crate::stop::wait_if_paused();
+        if crate::stop::is_stop_requested() {
+            return false;
+        }
+        let listed = handle.for_each_entry_while(|raw| {
+            if crate::stop::is_stop_requested() {
+                return false;
+            }
+            batch.push(Entry {
+                path: winapi::join_wide(dir, raw.name),
+                name: raw.name.to_vec(),
+                attributes: raw.attributes,
+            });
+            if batch.len() == capacity {
+                flush(&mut batch);
+                crate::parallelism::yield_between_batches(self.impact);
+            }
+            true
+        });
+        if let Err(err) = listed {
+            if err.kind() != io::ErrorKind::NotFound {
+                self.sink.record(dir, &err);
+                return false;
+            }
+        }
+        if !batch.is_empty() {
+            flush(&mut batch);
+        }
         clean && !crate::stop::is_stop_requested()
     }
 
     /// Open `sub` relative to its parent's handle, empty it, then remove it.
     fn clear_subdir(&self, parent: &DirHandle, sub: &Entry, depth: usize) -> bool {
+        crate::stop::wait_if_paused();
+        if crate::stop::is_stop_requested() {
+            return false;
+        }
         let cleared = match parent.open_child(&sub.name) {
             Ok(handle) => {
                 let cleared = self.clear_dir(&handle, &sub.path, depth);
@@ -142,135 +200,86 @@ impl<'a> TreeDeleter<'a> {
         cleared && self.remove(parent, sub)
     }
 
-    /// Stack-based post-order traversal for very deep subtrees.
+    /// Stack-based post-order traversal beyond the Rayon recursion limit.
+    /// Each ancestor keeps only its cursor and one small kernel page.
     fn clear_dir_iterative(&self, root_handle: &DirHandle, root: &Path) -> bool {
         struct Frame {
-            /// `None` for the root frame: the caller owns and removes it.
-            entry: Option<Entry>,
-            /// `None` for the root frame, whose handle the caller owns.
-            handle: Option<DirHandle>,
-            pending: Vec<Entry>,
+            child: Option<(Entry, DirHandle)>,
+            listing: DirListing,
             clean: bool,
         }
-        let list = |handle: &DirHandle, path: &Path| {
-            self.list_and_remove_leaves(handle, path)
-                .unwrap_or((Vec::new(), false))
+        let frame = |child| Frame {
+            child,
+            listing: DirListing::default(),
+            clean: true,
         };
-
-        let (pending, clean) = list(root_handle, root);
-        let mut stack = vec![Frame {
-            entry: None,
-            handle: None,
-            pending,
-            clean,
-        }];
+        let mut stack = vec![frame(None)];
+        let mut processed = 0;
         loop {
-            let top = stack.last_mut().expect("stack holds the root until return");
-            if let Some(next) = top.pending.pop() {
-                if crate::stop::is_stop_requested() {
-                    top.clean = false;
-                    top.pending.clear();
+            crate::stop::wait_if_paused();
+            if crate::stop::is_stop_requested() {
+                return false;
+            }
+            let top = stack.last_mut().expect("root frame remains until return");
+            let (dir, handle) = top
+                .child
+                .as_ref()
+                .map_or((root, root_handle), |(entry, handle)| {
+                    (entry.path.as_path(), handle)
+                });
+            match top.listing.next(handle) {
+                Ok(Some(raw)) => {
+                    let next = Entry {
+                        path: winapi::join_wide(dir, raw.name),
+                        name: raw.name.to_vec(),
+                        attributes: raw.attributes,
+                    };
+                    if next.is_dir() && !next.is_link() {
+                        match handle.open_child(&next.name) {
+                            Ok(child) => stack.push(frame(Some((next, child)))),
+                            Err(err) if err.kind() == io::ErrorKind::NotFound => {}
+                            Err(err) => {
+                                self.sink.record(&next.path, &err);
+                                top.clean = false;
+                            }
+                        }
+                    } else {
+                        top.clean &= self.remove(handle, &next);
+                    }
+                    processed += 1;
+                    if processed == self.impact.batch_size() {
+                        crate::parallelism::yield_between_batches(self.impact);
+                        processed = 0;
+                    }
                     continue;
                 }
-                let parent = top.handle.as_ref().unwrap_or(root_handle);
-                match parent.open_child(&next.name) {
-                    Ok(handle) => {
-                        let (pending, clean) = list(&handle, &next.path);
-                        stack.push(Frame {
-                            entry: Some(next),
-                            handle: Some(handle),
-                            pending,
-                            clean,
-                        });
-                    }
-                    Err(err) if err.kind() == io::ErrorKind::NotFound => {}
-                    Err(err) => {
-                        self.sink.record(&next.path, &err);
-                        top.clean = false;
-                    }
-                }
-                continue;
-            }
-            let done = stack.pop().expect("non-empty");
-            match stack.last_mut() {
-                None => return done.clean,
-                Some(parent) => {
-                    let Frame {
-                        entry,
-                        handle,
-                        clean,
-                        ..
-                    } = done;
-                    // Close before removing the directory itself.
-                    drop(handle);
-                    let entry = entry.expect("only the root frame has no entry");
-                    let ok = {
-                        let parent_handle = parent.handle.as_ref().unwrap_or(root_handle);
-                        clean && self.remove(parent_handle, &entry)
-                    };
-                    parent.clean &= ok;
+                Ok(None) => {}
+                Err(err) if err.kind() == io::ErrorKind::NotFound => {}
+                Err(err) => {
+                    self.sink.record(dir, &err);
+                    top.clean = false;
                 }
             }
-        }
-    }
-
-    /// List `dir` through its handle, delete its files and links, and
-    /// return the real subdirectories still to visit. `None` when the
-    /// listing failed.
-    fn list_and_remove_leaves(&self, handle: &DirHandle, dir: &Path) -> Option<(Vec<Entry>, bool)> {
-        crate::stop::wait_if_paused();
-        if crate::stop::is_stop_requested() {
-            return None;
-        }
-
-        let mut leaves: Vec<Entry> = Vec::new();
-        let mut subdirs: Vec<Entry> = Vec::new();
-        let listed = handle.for_each_entry(|raw| {
-            let entry = Entry {
-                path: winapi::join_wide(dir, raw.name),
-                name: raw.name.to_vec(),
-                attributes: raw.attributes,
+            let done = stack.pop().expect("listing frame exists");
+            let Some((entry, handle)) = done.child else {
+                return done.clean;
             };
-            if raw.is_dir() && !raw.is_reparse_point() {
-                subdirs.push(entry);
-            } else {
-                leaves.push(entry);
-            }
-        });
-        if let Err(err) = listed {
-            // A directory that vanished meanwhile is already in the goal state.
-            if err.kind() == io::ErrorKind::NotFound {
-                return Some((Vec::new(), true));
-            }
-            self.sink.record(dir, &err);
-            return None;
+            drop(handle);
+            let parent = stack.last_mut().expect("child has a parent");
+            let parent_handle = parent
+                .child
+                .as_ref()
+                .map_or(root_handle, |(_, handle)| handle);
+            parent.clean &= done.clean && self.remove(parent_handle, &entry);
         }
-
-        let failed = if leaves.len() >= PARALLEL_FILES_THRESHOLD {
-            leaves
-                .par_chunks(FILE_CHUNK)
-                .map(|chunk| self.remove_leaves(handle, chunk))
-                .sum()
-        } else {
-            self.remove_leaves(handle, &leaves)
-        };
-        Some((subdirs, failed == 0))
-    }
-
-    fn remove_leaves(&self, parent: &DirHandle, chunk: &[Entry]) -> usize {
-        crate::stop::wait_if_paused();
-        if crate::stop::is_stop_requested() {
-            return chunk.len();
-        }
-        chunk
-            .iter()
-            .filter(|entry| !self.remove(parent, entry))
-            .count()
     }
 
     /// Remove one entry of `parent`, recording any failure. Returns `true`
     /// on success.
     fn remove(&self, parent: &DirHandle, entry: &Entry) -> bool {
+        if crate::stop::is_stop_requested() {
+            return false;
+        }
         match self.remove_entry(parent, entry) {
             Ok(()) => {
                 let n = self.removed.fetch_add(1, Ordering::Relaxed) + 1;
@@ -283,6 +292,11 @@ impl<'a> TreeDeleter<'a> {
                 true
             }
             Err(err) if err.kind() == io::ErrorKind::NotFound => true,
+            Err(err)
+                if err.kind() == io::ErrorKind::Interrupted && crate::stop::is_stop_requested() =>
+            {
+                false
+            }
             Err(err) => {
                 self.sink.record(&entry.path, &err);
                 false
@@ -300,9 +314,11 @@ impl<'a> TreeDeleter<'a> {
         }
 
         if self.shred && !entry.is_dir() && !entry.is_link() {
-            return with_retries(|| self.shred_entry(parent, &entry.name));
+            return self.shred_entry(parent, &entry.name);
         }
-        with_retries(|| self.unlink(parent, &entry.name, entry.is_dir()))
+        crate::delete::retry::retry_transient(self.impact, || {
+            self.unlink(parent, &entry.name, entry.is_dir())
+        })
     }
 
     /// Delete the entry `name` of `parent` (a link is removed as a link).
@@ -368,30 +384,4 @@ impl<'a> TreeDeleter<'a> {
         }
         winapi::delete_legacy(handle)
     }
-}
-
-/// Retry `op` briefly on transient failures: antivirus scanners and
-/// indexers usually release a file within milliseconds.
-fn with_retries(op: impl Fn() -> io::Result<()>) -> io::Result<()> {
-    const ERROR_SHARING_VIOLATION: i32 = 32;
-    let is_transient = |err: &io::Error| {
-        err.kind() == io::ErrorKind::PermissionDenied
-            || err.raw_os_error() == Some(ERROR_SHARING_VIOLATION)
-    };
-    let mut result = op();
-    for delay_ms in [10u64, 50] {
-        match &result {
-            Err(err) if is_transient(err) => {}
-            _ => return result,
-        }
-        if crate::stop::is_stop_requested() {
-            return Err(io::Error::new(
-                io::ErrorKind::Interrupted,
-                "deletion cancelled",
-            ));
-        }
-        std::thread::park_timeout(std::time::Duration::from_millis(delay_ms));
-        result = op();
-    }
-    result
 }

@@ -229,6 +229,16 @@ impl RawDirEntry<'_> {
 /// attributes and sizes come straight from the directory query, so callers
 /// need no per-entry metadata syscall.
 pub fn for_each_dir_entry(dir: &Path, mut f: impl FnMut(RawDirEntry<'_>)) -> io::Result<()> {
+    for_each_dir_entry_while(dir, |entry| {
+        f(entry);
+        true
+    })
+}
+
+pub(crate) fn for_each_dir_entry_while(
+    dir: &Path,
+    mut f: impl FnMut(RawDirEntry<'_>) -> bool,
+) -> io::Result<()> {
     let mut pattern = wide_path(dir);
     if pattern.last() != Some(&(b'\\' as u16)) {
         pattern.push(b'\\' as u16);
@@ -265,12 +275,14 @@ pub fn for_each_dir_entry(dir: &Path, mut f: impl FnMut(RawDirEntry<'_>)) -> io:
             .position(|&c| c == 0)
             .unwrap_or(data.cFileName.len());
         let name = &data.cFileName[..len];
-        if !is_dot_entry(name) {
-            f(RawDirEntry {
+        if !is_dot_entry(name)
+            && !f(RawDirEntry {
                 name,
                 attributes: data.dwFileAttributes,
                 size: (u64::from(data.nFileSizeHigh) << 32) | u64::from(data.nFileSizeLow),
-            });
+            })
+        {
+            break Ok(());
         }
         // SAFETY: `handle` is a live find handle and `data` a valid buffer.
         if unsafe { FindNextFileW(handle, &mut data as *mut _ as *mut c_void) } == 0 {
@@ -625,69 +637,103 @@ impl DirHandle {
     /// handle. Attributes and sizes come with the listing, as with
     /// [`for_each_dir_entry`].
     pub fn for_each_entry(&self, mut f: impl FnMut(RawDirEntry<'_>)) -> io::Result<()> {
-        // 64 KiB, 8-byte aligned as FILE_FULL_DIR_INFO records require.
-        let mut buf = vec![0u64; 8 * 1024];
-        let buf_bytes = buf.len() * 8;
-        loop {
-            // SAFETY: `buf` is a writable buffer of `buf_bytes` bytes.
-            let ok = unsafe {
-                GetFileInformationByHandleEx(
-                    self.0,
-                    FILE_FULL_DIRECTORY_INFO_CLASS,
-                    buf.as_mut_ptr() as *mut c_void,
-                    buf_bytes as u32,
-                )
-            };
-            if ok == 0 {
-                let err = io::Error::last_os_error();
-                return match err.raw_os_error() {
-                    Some(ERROR_NO_MORE_FILES | ERROR_FILE_NOT_FOUND) => Ok(()),
-                    _ => Err(err),
-                };
+        self.for_each_entry_while(|entry| {
+            f(entry);
+            true
+        })
+    }
+
+    /// Like `for_each_entry`, but stops enumeration when the visitor returns false.
+    pub(crate) fn for_each_entry_while(
+        &self,
+        mut f: impl FnMut(RawDirEntry<'_>) -> bool,
+    ) -> io::Result<()> {
+        let mut listing = DirListing::default();
+        while let Some(entry) = listing.next(self)? {
+            if !f(entry) {
+                break;
             }
-            let base = buf.as_ptr() as *const u8;
-            let mut offset = 0usize;
-            loop {
-                if offset + FULL_DIR_INFO_NAME > buf_bytes {
-                    break;
-                }
-                // SAFETY: the kernel filled `buf` with a chain of
-                // FILE_FULL_DIR_INFO records; every read is bounds-checked
-                // against the buffer and records are 8-byte aligned, so the
-                // name (at offset 68) is suitably aligned for u16.
-                let (next, entry) = unsafe {
-                    let record = base.add(offset);
-                    let read_u32 =
-                        |at: usize| std::ptr::read_unaligned(record.add(at) as *const u32);
-                    let next = read_u32(0) as usize;
-                    let attributes = read_u32(FULL_DIR_INFO_ATTRIBUTES);
-                    let name_len = read_u32(FULL_DIR_INFO_NAME_LENGTH) as usize / 2;
-                    let size = std::ptr::read_unaligned(
-                        record.add(FULL_DIR_INFO_END_OF_FILE) as *const i64
-                    ) as u64;
-                    if offset + FULL_DIR_INFO_NAME + name_len * 2 > buf_bytes {
-                        break;
-                    }
-                    let name = std::slice::from_raw_parts(
-                        record.add(FULL_DIR_INFO_NAME) as *const u16,
-                        name_len,
-                    );
-                    (
-                        next,
-                        RawDirEntry {
-                            name,
-                            attributes,
-                            size,
-                        },
+        }
+        Ok(())
+    }
+}
+
+/// Resumable directory listing. Its caller owns the handle supplying the
+/// kernel cursor, and must use the same handle throughout the listing.
+#[derive(Default)]
+pub(crate) struct DirListing {
+    buf: Vec<u64>,
+    offset: Option<usize>,
+}
+
+impl DirListing {
+    pub(crate) fn next(&mut self, dir: &DirHandle) -> io::Result<Option<RawDirEntry<'_>>> {
+        // 64 KiB, 8-byte aligned as FILE_FULL_DIR_INFO records require.
+        if self.buf.is_empty() {
+            self.buf.resize(8 * 1024, 0);
+        }
+        let buf_bytes = self.buf.len() * 8;
+        loop {
+            if self.offset.is_none() {
+                // SAFETY: the buffer is writable and aligned for the result.
+                let ok = unsafe {
+                    GetFileInformationByHandleEx(
+                        dir.0,
+                        FILE_FULL_DIRECTORY_INFO_CLASS,
+                        self.buf.as_mut_ptr().cast(),
+                        buf_bytes as u32,
                     )
                 };
-                if !is_dot_entry(entry.name) {
-                    f(entry);
+                if ok == 0 {
+                    let err = io::Error::last_os_error();
+                    return match err.raw_os_error() {
+                        Some(ERROR_NO_MORE_FILES | ERROR_FILE_NOT_FOUND) => Ok(None),
+                        _ => Err(err),
+                    };
                 }
-                if next == 0 {
-                    break;
-                }
-                offset += next;
+            }
+            let offset = self.offset.unwrap_or(0);
+            if offset > buf_bytes - FULL_DIR_INFO_NAME || !offset.is_multiple_of(8) {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "invalid directory record",
+                ));
+            }
+            // SAFETY: the fixed header fits; its UTF-16 tail is checked below.
+            let (next, attributes, name_bytes, size, name_ptr) = unsafe {
+                let record = self.buf.as_ptr().cast::<u8>().add(offset);
+                let read_u32 = |at: usize| record.add(at).cast::<u32>().read_unaligned();
+                (
+                    read_u32(0) as usize,
+                    read_u32(FULL_DIR_INFO_ATTRIBUTES),
+                    read_u32(FULL_DIR_INFO_NAME_LENGTH) as usize,
+                    record
+                        .add(FULL_DIR_INFO_END_OF_FILE)
+                        .cast::<i64>()
+                        .read_unaligned() as u64,
+                    record.add(FULL_DIR_INFO_NAME).cast::<u16>(),
+                )
+            };
+            if name_bytes % 2 != 0
+                || name_bytes > buf_bytes - offset - FULL_DIR_INFO_NAME
+                || next > buf_bytes - offset
+                || (next != 0 && next < FULL_DIR_INFO_NAME + name_bytes)
+            {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "invalid directory record length",
+                ));
+            }
+            self.offset = (next != 0).then_some(offset + next);
+            // SAFETY: the aligned name lies in the buffer, which remains
+            // borrowed until the caller is done using the entry.
+            let name = unsafe { std::slice::from_raw_parts(name_ptr, name_bytes / 2) };
+            if !is_dot_entry(name) {
+                return Ok(Some(RawDirEntry {
+                    name,
+                    attributes,
+                    size,
+                }));
             }
         }
     }

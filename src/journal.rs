@@ -76,6 +76,33 @@ pub fn record(action: JournalAction, outcomes: &[PathOutcome]) -> io::Result<()>
     record_to(&journal_path(), action, outcomes)
 }
 
+/// Record one human-sized summary for a large batch. Successful item paths are
+/// intentionally omitted; failures remain individually auditable. This keeps
+/// Explorer/GUI runs from turning the journal into thousands of duplicate rows.
+pub fn record_compact(action: JournalAction, outcomes: &[PathOutcome]) -> io::Result<()> {
+    if outcomes.is_empty() {
+        return Ok(());
+    }
+    let ok = outcomes.iter().filter(|(_, error)| error.is_none()).count();
+    let failures: Vec<_> = outcomes
+        .iter()
+        .filter(|(_, error)| error.is_some())
+        .collect();
+    let mut summary = format!("batch: {ok} succeeded, {} failed", failures.len());
+    for (path, error) in failures.iter().take(20) {
+        summary.push_str(&format!(
+            "; {}: {}",
+            path.display(),
+            error.as_deref().unwrap_or("error")
+        ));
+    }
+    record_to(
+        &journal_path(),
+        action,
+        &[(PathBuf::from("<batch>"), Some(summary))],
+    )
+}
+
 /// Testable core: append `outcomes` to the journal at `path`, rotating first
 /// if the file is over the size cap.
 pub fn record_to(path: &Path, action: JournalAction, outcomes: &[PathOutcome]) -> io::Result<()> {

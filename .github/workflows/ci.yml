@@ -47,6 +47,8 @@ jobs:
       - uses: Swatinem/rust-cache@v2
       - name: Build release binaries
         run: cargo build --release
+      - name: Compile GPUI frontend
+        run: cargo check --bin zapg --features gpui
       - name: Upload binaries
         uses: actions/upload-artifact@v4
         with:

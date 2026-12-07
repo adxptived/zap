@@ -454,7 +454,11 @@ fn record_journal(options: &cli::CliOptions, errors: &[(PathBuf, std::io::Error)
         .iter()
         .map(|path| (path.clone(), error_index.get(path.as_path()).cloned()))
         .collect();
-    let _ = journal::record(action, &outcomes);
+    let _ = if outcomes.len() >= 64 {
+        journal::record_compact(action, &outcomes)
+    } else {
+        journal::record(action, &outcomes)
+    };
 }
 
 fn bulk_file_roots_candidate(

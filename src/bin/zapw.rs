@@ -136,10 +136,6 @@ fn worker_main(args: Vec<OsString>, batch_already_written: bool) {
     if options.impact.is_none() {
         options.impact = Some(settings.impact);
     }
-    let impact = options.impact.unwrap_or_default();
-    zap::process_priority::apply(impact);
-    zap::parallelism::init_global_pool_for(impact);
-
     let mut batch_run = None;
 
     if options.batch {
@@ -158,6 +154,9 @@ fn worker_main(args: Vec<OsString>, batch_already_written: bool) {
         }
     }
 
+    // Only the elected worker may create a Rayon pool.
+    let impact = options.impact.unwrap_or_default();
+    zap::parallelism::init_global_pool_for(impact);
     let mut failures = run_silent_delete_collect(&options);
 
     if let Some(run) = batch_run {
@@ -296,6 +295,48 @@ fn run_silent_delete_outcomes(options: &cli::CliOptions) -> Vec<PathOutcome> {
             .collect();
     }
 
+    if options.paths.len() >= 64
+        && !options.dry_run
+        && !options.recycle
+        && !options.only_empty
+        && options.filter.is_empty()
+        && options.paths.iter().all(|path| {
+            fs::symlink_metadata(path)
+                .is_ok_and(|meta| meta.is_file() || meta.file_type().is_symlink())
+        })
+    {
+        let impact = options.impact.unwrap_or_default();
+        let bulk = || {
+            delete::delete_file_roots_bulk_with_impact(
+                &options.paths,
+                options.shred,
+                false,
+                None,
+                impact,
+            )
+        };
+        let summary = if let Some(workers) = options.threads {
+            match zap::parallelism::deletion_pool(Some(workers), impact) {
+                Ok(pool) => pool.install(bulk),
+                Err(err) => {
+                    return options
+                        .paths
+                        .iter()
+                        .map(|path| (path.clone(), Some(err.to_string())))
+                        .collect();
+                }
+            }
+        } else {
+            bulk()
+        };
+        let failures: std::collections::HashMap<_, _> = summary.errors.into_iter().collect();
+        return options
+            .paths
+            .iter()
+            .map(|path| (path.clone(), failures.get(path).cloned()))
+            .collect();
+    }
+
     let delete_one = |path: &Path| -> PathOutcome {
         let result = if options.dry_run {
             delete::preview_path(path, &options.filter, false).map(|_| ())
@@ -329,7 +370,11 @@ fn record_journal(options: &cli::CliOptions, outcomes: &[PathOutcome]) {
     } else {
         JournalAction::Delete
     };
-    let _ = journal::record(action, outcomes);
+    let _ = if outcomes.len() >= 64 {
+        journal::record_compact(action, outcomes)
+    } else {
+        journal::record(action, outcomes)
+    };
 }
 
 struct BatchRun {

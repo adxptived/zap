@@ -95,16 +95,17 @@ pub fn deletion_pool(
     requested: Option<usize>,
     impact: Impact,
 ) -> Result<rayon::ThreadPool, rayon::ThreadPoolBuildError> {
+    pool_builder(requested, impact).build()
+}
+
+fn pool_builder(requested: Option<usize>, impact: Impact) -> rayon::ThreadPoolBuilder {
     rayon::ThreadPoolBuilder::new()
         .num_threads(worker_count_for(requested, impact))
         .start_handler(move |_| crate::process_priority::apply(impact))
-        .build()
 }
 
 pub fn init_global_pool_for(impact: Impact) {
-    let _ = rayon::ThreadPoolBuilder::new()
-        .num_threads(worker_count_for(None, impact))
-        .build_global();
+    let _ = pool_builder(None, impact).build_global();
 }
 
 pub fn init_global_pool() {

@@ -36,7 +36,7 @@ pub fn delete_file_roots_bulk_with_impact(
     let deleted = AtomicU64::new(0);
     let processed = AtomicU64::new(0);
     let errors = Mutex::new(Vec::<(std::path::PathBuf, String)>::new());
-    let cs = chunk_size(paths.len().max(1));
+    let cs = impact.batch_size();
 
     // Record a "cancelled" error for every path skipped after a stop
     // request. Silence here would let callers (GUI items, the operation
@@ -66,7 +66,7 @@ pub fn delete_file_roots_bulk_with_impact(
             // the caller selected the bulk file fast path (TOCTOU hardening).
             let result = validate_delete_target(path, allow_dangerous).and_then(|target| {
                 if target.metadata.file_type().is_symlink() {
-                    delete_symlink(path)
+                    delete_symlink_for(path, impact)
                 } else if !target.metadata.is_file() {
                     Err(io::Error::new(
                         io::ErrorKind::InvalidInput,
@@ -78,7 +78,7 @@ pub fn delete_file_roots_bulk_with_impact(
                 } else if shred {
                     crate::shred::shred_file(path, 3)
                 } else {
-                    remove_file_with_retry(path)
+                    remove_file_with_retry_impact(path, impact)
                 }
             });
             match result {

@@ -34,7 +34,8 @@ mod bulk;
 mod directory;
 mod preview;
 mod report;
-mod retry;
+pub(crate) mod retry;
+use retry::{delete_symlink_for, remove_dir_with_retry_impact};
 #[cfg(test)]
 mod tests;
 
@@ -193,7 +194,7 @@ pub fn delete_path(path: &Path, opts: DeleteOptions) -> io::Result<()> {
     if opts.recycle {
         let target = validate_delete_target(path, opts.allow_dangerous)?;
         if target.metadata.file_type().is_symlink() {
-            return delete_symlink(path);
+            return delete_symlink_for(path, opts.impact);
         }
         let bar = opts.bar.clone();
         let progress = move |done: u64, total: u64| {
@@ -213,7 +214,7 @@ fn delete_path_inner(path: &Path, opts: DeleteOptions) -> io::Result<()> {
     let metadata = target.metadata;
 
     if metadata.file_type().is_symlink() {
-        return delete_symlink(path);
+        return delete_symlink_for(path, opts.impact);
     }
 
     if metadata.is_dir() {
@@ -221,7 +222,7 @@ fn delete_path_inner(path: &Path, opts: DeleteOptions) -> io::Result<()> {
             // Use `remove_dir` semantics: it only succeeds on empty
             // directories, atomically. Checking emptiness separately and
             // then deleting would race with concurrent file creation.
-            return match remove_dir_with_retry(path) {
+            return match remove_dir_with_retry_impact(path, opts.impact) {
                 Ok(()) => {
                     if let Some(ref b) = opts.bar {
                         b.finish_with_message("Deleted");
@@ -272,7 +273,7 @@ fn delete_path_inner(path: &Path, opts: DeleteOptions) -> io::Result<()> {
         if opts.shred {
             crate::shred::shred_file(path, 3)
         } else {
-            remove_file_with_retry(path)
+            remove_file_with_retry_impact(path, opts.impact)
         }
     } else {
         Err(io::Error::new(

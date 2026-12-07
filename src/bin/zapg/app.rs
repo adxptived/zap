@@ -104,6 +104,7 @@ pub enum WorkerEvent {
 /// The map and total are built once by the size thread so the per-frame
 /// progress code does O(1) lookups instead of rebuilding an index and
 /// re-summing thousands of entries on every repaint.
+#[cfg_attr(all(windows, feature = "gpui"), allow(dead_code))]
 pub struct SizeSnapshot {
     pub by_path: std::collections::HashMap<PathBuf, size::TreeStats>,
     pub total: u64,
@@ -398,6 +399,10 @@ impl ZapApp {
         self.paused_at = None;
         self.paused_total = Duration::ZERO;
         self.finalize_batch_session();
+        // Cancel the optional size estimate before an explicit preview or
+        // deletion competes with it for disk bandwidth.
+        self.size_generation.fetch_add(1, Ordering::AcqRel);
+        self.total_size_calculating = false;
         let paths: Vec<PathBuf> = self.items.iter().map(|item| item.path.clone()).collect();
         let threads = self.parsed_threads();
         let impact = self.impact;
@@ -475,7 +480,11 @@ impl ZapApp {
                 } else {
                     JournalAction::Delete
                 };
-                let _ = journal::record(action, &outcomes);
+                let _ = if outcomes.len() >= 64 {
+                    journal::record_compact(action, &outcomes)
+                } else {
+                    journal::record(action, &outcomes)
+                };
             }
             let _ = sender.send(WorkerEvent::Finished(start.elapsed()));
         });
@@ -944,16 +953,12 @@ fn run_bulk_file_roots_gui(
     let monitor = thread::spawn(move || {
         while !monitor_done.load(Ordering::Relaxed) {
             send_bulk_progress(&monitor_sender, &monitor_paths, &monitor_bar, total);
-            thread::sleep(PROGRESS_POLL_INTERVAL);
+            thread::park_timeout(PROGRESS_POLL_INTERVAL);
         }
         send_bulk_progress(&monitor_sender, &monitor_paths, &monitor_bar, total);
     });
 
-    let worker_count = zap::parallelism::worker_count_for(threads, impact);
-    let summary = match rayon::ThreadPoolBuilder::new()
-        .num_threads(worker_count)
-        .build()
-    {
+    let summary = match zap::parallelism::deletion_pool(threads, impact) {
         Ok(pool) => pool.install(|| {
             delete::delete_file_roots_bulk_with_impact(
                 &paths,
@@ -973,6 +978,7 @@ fn run_bulk_file_roots_gui(
         },
     };
     monitor_stop.store(true, Ordering::Relaxed);
+    monitor.thread().unpark();
     let _ = monitor.join();
 
     let failed: std::collections::HashMap<PathBuf, String> = summary.errors.into_iter().collect();
@@ -1031,8 +1037,7 @@ fn spawn_size_calculation(
         // One pass computes both the per-root sizes (byte-weighted ETA) and
         // their sum (size badge). A private bounded pool prevents this optional
         // preview from competing with deletion through Rayon's global pool.
-        let workers = zap::parallelism::worker_count(None);
-        let pool = match rayon::ThreadPoolBuilder::new().num_threads(workers).build() {
+        let pool = match zap::parallelism::deletion_pool(None, zap::parallelism::Impact::Low) {
             Ok(pool) => pool,
             Err(_) => return,
         };
@@ -1040,7 +1045,9 @@ fn spawn_size_calculation(
             paths
                 .into_par_iter()
                 .map(|p| {
-                    let stats = size::tree_stats(&p);
+                    let stats = size::tree_stats_until(&p, &|| {
+                        generation.load(Ordering::Acquire) != expected_generation
+                    });
                     (p, stats)
                 })
                 .collect()
@@ -1081,7 +1088,7 @@ pub fn run_delete_path(
     let monitor = thread::spawn(move || {
         while !monitor_stop.load(Ordering::Relaxed) {
             send_progress(&monitor_sender, &monitor_path, &monitor_bar);
-            thread::sleep(PROGRESS_POLL_INTERVAL);
+            thread::park_timeout(PROGRESS_POLL_INTERVAL);
         }
         send_progress(&monitor_sender, &monitor_path, &monitor_bar);
     });
@@ -1100,6 +1107,7 @@ pub fn run_delete_path(
     }
     let result = delete::delete_path(path, opts);
     stop.store(true, Ordering::Relaxed);
+    monitor.thread().unpark();
     let _ = monitor.join();
     result
 }

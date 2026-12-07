@@ -12,10 +12,7 @@ static PAUSE_SIGNAL: LazyLock<(Mutex<()>, Condvar)> =
     LazyLock::new(|| (Mutex::new(()), Condvar::new()));
 
 pub fn install_handler() {
-    let _ = ctrlc::set_handler(|| {
-        STOP_REQUESTED.store(true, Ordering::SeqCst);
-        PAUSE_SIGNAL.1.notify_all();
-    });
+    let _ = ctrlc::set_handler(request_stop);
 }
 
 #[inline]
@@ -25,8 +22,10 @@ pub fn is_stop_requested() -> bool {
 
 /// Request a graceful stop programmatically (used by the GUI Stop button).
 pub fn request_stop() {
+    let (lock, signal) = &*PAUSE_SIGNAL;
+    let _guard = lock.lock().unwrap_or_else(|p| p.into_inner());
     STOP_REQUESTED.store(true, Ordering::SeqCst);
-    PAUSE_SIGNAL.1.notify_all();
+    signal.notify_all();
 }
 
 /// Pause all deletion loops at their next checkpoint (GUI Pause button).

@@ -15,8 +15,6 @@ pub const CLASSES: &str = r"Software\Classes";
 const OBJECT_SHELL: &str = r"AllFilesystemObjects\shell";
 const BACKGROUND_SHELL: &str = r"Directory\Background\shell";
 const EXPLORER_KEY: &str = r"Software\Microsoft\Windows\CurrentVersion\Explorer";
-/// Explorer refuses multi-item invokes above this many items (default 15).
-const MAX_CONTEXT_MENU_SELECTIONS: u32 = 10_000;
 /// `ECF_SEPARATORBEFORE`: draw a separator above the entry.
 const SEPARATOR_BEFORE: u32 = 0x20;
 
@@ -177,9 +175,9 @@ pub fn plan(settings: &Settings, targets: &MenuTargets) -> Vec<KeySpec> {
         if let Some(icon) = &icon {
             key = key.str("Icon", icon.clone());
         }
-        // MultiSelectModel=Document: one verb instance per selected item;
-        // zapg/zapw coordinate the instances through the batch lock.
-        key = key.str("MultiSelectModel", "Document");
+        // Never let Explorer fan out a command over thousands of selected
+        // objects. Bulk selection is handled by zapg's native picker/drop zone.
+        key = key.str("MultiSelectModel", "Single");
         if top_level && menu.shift_only {
             key = key.str("Extended", "");
         }
@@ -230,12 +228,6 @@ pub fn plan(settings: &Settings, targets: &MenuTargets) -> Vec<KeySpec> {
         keys.push(KeySpec::new(format!(r"{path}\command")).str("", format!("{zapg} \"%V\"")));
     }
 
-    if !keys.is_empty() {
-        keys.push(
-            KeySpec::new(EXPLORER_KEY.to_owned())
-                .dword("MultipleInvokePromptMinimum", MAX_CONTEXT_MENU_SELECTIONS),
-        );
-    }
     keys
 }
 
@@ -296,11 +288,7 @@ pub fn unregister() -> std::io::Result<()> {
     for key in ALL_KNOWN_KEYS {
         registry::delete_tree(&format!(r"{CLASSES}\{key}"))?;
     }
-    registry::delete_dword_if(
-        EXPLORER_KEY,
-        "MultipleInvokePromptMinimum",
-        MAX_CONTEXT_MENU_SELECTIONS,
-    )
+    registry::delete_dword_if(EXPLORER_KEY, "MultipleInvokePromptMinimum", 10_000)
 }
 
 /// Whether any Zap entry is currently registered for files/folders.
@@ -543,7 +531,7 @@ mod tests {
             value(quick, "CommandFlags"),
             Some(&RegValue::Dword(SEPARATOR_BEFORE))
         );
-        assert!(keys.iter().any(|k| k.path == EXPLORER_KEY));
+        assert!(!keys.iter().any(|k| k.path == EXPLORER_KEY));
     }
 
     #[test]

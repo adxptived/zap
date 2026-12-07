@@ -66,6 +66,15 @@ impl std::ops::AddAssign for TreeStats {
 /// listing itself, so no file is opened — `metadata()` per file costs about
 /// as much kernel time as deleting it.
 pub fn tree_stats(path: &Path) -> TreeStats {
+    tree_stats_until(path, &|| false)
+}
+
+/// For optional background estimates. The caller discards partial results
+/// when `cancelled` becomes true. Explicit previews use `tree_stats` instead.
+pub fn tree_stats_until(path: &Path, cancelled: &(impl Fn() -> bool + Sync)) -> TreeStats {
+    if cancelled() {
+        return TreeStats::default();
+    }
     let Ok(meta) = std::fs::symlink_metadata(path) else {
         return TreeStats::default();
     };
@@ -77,7 +86,7 @@ pub fn tree_stats(path: &Path) -> TreeStats {
     }
     #[cfg(windows)]
     {
-        tree_stats_dir(path, 0)
+        tree_stats_dir(path, 0, cancelled)
     }
     #[cfg(not(windows))]
     {
@@ -87,6 +96,7 @@ pub fn tree_stats(path: &Path) -> TreeStats {
             .skip_hidden(false)
             .sort(false)
             .into_iter()
+            .take_while(|_| !cancelled())
             .filter_map(|e| e.ok())
         {
             let ft = entry.file_type();
@@ -113,41 +123,58 @@ fn leaf_stats(entry: &crate::winapi::RawDirEntry<'_>) -> TreeStats {
 }
 
 #[cfg(windows)]
-fn tree_stats_dir(dir: &Path, depth: usize) -> TreeStats {
+fn tree_stats_dir(dir: &Path, depth: usize, cancelled: &(impl Fn() -> bool + Sync)) -> TreeStats {
+    if cancelled() {
+        return TreeStats::default();
+    }
     use rayon::prelude::*;
     let mut stats = TreeStats::dir();
     let mut subdirs = Vec::new();
-    let _ = crate::winapi::for_each_dir_entry(dir, |entry| {
+    let _ = crate::winapi::for_each_dir_entry_while(dir, |entry| {
+        if cancelled() {
+            return false;
+        }
         if entry.is_dir() && !entry.is_reparse_point() {
             subdirs.push(crate::winapi::join_wide(dir, entry.name));
         } else {
             stats += leaf_stats(&entry);
         }
+        true
     });
     // Same depth guard as tree_delete: past it, recurse sequentially on
     // this worker instead of stacking more Rayon frames.
     let children = if depth < 48 {
         subdirs
             .par_iter()
-            .map(|sub| tree_stats_dir(sub, depth + 1))
+            .map(|sub| tree_stats_dir(sub, depth + 1, cancelled))
             .reduce(TreeStats::default, |a, b| a + b)
     } else {
-        tree_stats_iterative(subdirs)
+        tree_stats_iterative(subdirs, cancelled)
     };
     stats + children
 }
 
 #[cfg(windows)]
-fn tree_stats_iterative(mut pending: Vec<std::path::PathBuf>) -> TreeStats {
+fn tree_stats_iterative(
+    mut pending: Vec<std::path::PathBuf>,
+    cancelled: &(impl Fn() -> bool + Sync),
+) -> TreeStats {
     let mut stats = TreeStats::default();
     while let Some(dir) = pending.pop() {
+        if cancelled() {
+            break;
+        }
         stats += TreeStats::dir();
-        let _ = crate::winapi::for_each_dir_entry(&dir, |entry| {
+        let _ = crate::winapi::for_each_dir_entry_while(&dir, |entry| {
+            if cancelled() {
+                return false;
+            }
             if entry.is_dir() && !entry.is_reparse_point() {
                 pending.push(crate::winapi::join_wide(&dir, entry.name));
             } else {
                 stats += leaf_stats(&entry);
             }
+            true
         });
     }
     stats

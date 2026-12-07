@@ -9,7 +9,7 @@ fn delete_entry(
     impact: crate::parallelism::Impact,
 ) -> io::Result<()> {
     match &entry.kind {
-        EntryKind::Symlink => delete_symlink(&entry.path),
+        EntryKind::Symlink => delete_symlink_for(&entry.path, impact),
         EntryKind::File => {
             if shred {
                 crate::shred::shred_file(&entry.path, 3)
@@ -42,7 +42,13 @@ fn process_file_batch(
         return;
     }
     for entry in chunk {
+        if crate::stop::is_stop_requested() {
+            return;
+        }
         if let Err(err) = delete_entry(entry, shred, impact) {
+            if crate::stop::is_stop_requested() {
+                return;
+            }
             error_count.fetch_add(1, Ordering::Relaxed);
             push_failure(failures, &entry.path, &err);
         }
@@ -64,6 +70,7 @@ fn delete_dir_batches(
     failures: &Mutex<Vec<DeletionFailure>>,
     bar: Option<&ProgressBar>,
     keep_non_empty: bool,
+    impact: crate::parallelism::Impact,
 ) {
     for batch in batches {
         if crate::stop::is_stop_requested() {
@@ -76,10 +83,11 @@ fn delete_dir_batches(
                 return;
             }
             for entry in chunk {
-                match remove_dir_with_retry(&entry.path) {
+                match remove_dir_with_retry_impact(&entry.path, impact) {
                     Ok(()) => {}
                     Err(err)
                         if keep_non_empty && err.kind() == io::ErrorKind::DirectoryNotEmpty => {}
+                    Err(_) if crate::stop::is_stop_requested() => return,
                     Err(err) => {
                         error_count.fetch_add(1, Ordering::Relaxed);
                         push_failure(failures, &entry.path, &err);
@@ -101,6 +109,7 @@ fn finalize(
     failures: &Mutex<Vec<DeletionFailure>>,
     bar: Option<ProgressBar>,
     keep_non_empty_root: bool,
+    impact: crate::parallelism::Impact,
 ) -> io::Result<()> {
     if total_errors > 0 {
         if let Some(ref b) = bar {
@@ -120,7 +129,7 @@ fn finalize(
         ));
     }
 
-    match remove_dir_with_retry(root) {
+    match remove_dir_with_retry_impact(root, impact) {
         Ok(()) => {
             if let Some(ref b) = bar {
                 b.inc(1);
@@ -164,7 +173,12 @@ impl crate::tree_delete::FailureSink for CountingSink<'_> {
 /// position counts removed entries; callers that know the tree size (the
 /// GUI's background size pass) turn it into a real percentage.
 #[cfg(windows)]
-fn delete_directory_fast(path: &Path, bar: Option<ProgressBar>, shred: bool) -> io::Result<()> {
+fn delete_directory_fast(
+    path: &Path,
+    bar: Option<ProgressBar>,
+    shred: bool,
+    impact: crate::parallelism::Impact,
+) -> io::Result<()> {
     // Absolute paths let the Win32 layer add the `\\?\` long-path prefix.
     let root = std::path::absolute(path)?;
     if let Some(ref b) = bar {
@@ -189,13 +203,25 @@ fn delete_directory_fast(path: &Path, bar: Option<ProgressBar>, shred: bool) -> 
             b.set_position(removed);
         }
     };
-    let deleter = crate::tree_delete::TreeDeleter::new(shred, &sink, Some(&on_progress));
+    let deleter = crate::tree_delete::TreeDeleter::new(
+        shred,
+        impact,
+        &sink,
+        bar.as_ref().map(|_| &on_progress as &(dyn Fn(u64) + Sync)),
+    );
     deleter.clear(&root);
     if let Some(ref b) = bar {
         b.set_position(deleter.removed.load(Ordering::Relaxed));
     }
 
-    finalize(path, errors.load(Ordering::Relaxed), &failures, bar, false)
+    finalize(
+        path,
+        errors.load(Ordering::Relaxed),
+        &failures,
+        bar,
+        false,
+        impact,
+    )
 }
 
 // ---------------------------------------------------------------------------
@@ -321,6 +347,7 @@ fn delete_directory_pipeline(
         &failures,
         bar.as_ref(),
         file_errors.load(Ordering::Relaxed) > 0,
+        impact,
     );
 
     finalize(
@@ -329,6 +356,7 @@ fn delete_directory_pipeline(
         &failures,
         bar,
         false,
+        impact,
     )
 }
 
@@ -389,6 +417,7 @@ fn delete_directory_filtered(
         &failures,
         bar.as_ref(),
         true,
+        impact,
     );
 
     finalize(
@@ -397,6 +426,7 @@ fn delete_directory_filtered(
         &failures,
         bar,
         true,
+        impact,
     )
 }
 
@@ -435,7 +465,7 @@ fn delete_directory_pool_inner(
 
     if filter.is_empty() {
         #[cfg(windows)]
-        return delete_directory_fast(path, bar, shred);
+        return delete_directory_fast(path, bar, shred, impact);
         #[cfg(not(windows))]
         delete_directory_pipeline(path, bar, shred, impact)
     } else {
@@ -461,9 +491,7 @@ pub(super) fn delete_directory_inner(
         } else {
             crate::parallelism::delete_worker_count(total)
         };
-        let pool = rayon::ThreadPoolBuilder::new()
-            .num_threads(workers)
-            .build()
+        let pool = crate::parallelism::deletion_pool(Some(workers), impact)
             .map_err(|err| io::Error::other(err.to_string()))?;
         return pool.install(|| {
             delete_directory_pool_inner(path, silent, external_bar, filter, shred, impact)

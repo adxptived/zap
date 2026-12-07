@@ -2,21 +2,27 @@
 //!
 //! Split into focused modules:
 //! * [`app`] — application state, worker thread, batch-session logic
-//! * [`ui`]  — egui theme and rendering
+//! * GPUI or legacy rendering adapter
 
 #![cfg_attr(windows, windows_subsystem = "windows")]
 
 mod app;
+#[cfg(all(windows, feature = "gpui"))]
+mod gpui_view;
 mod i18n;
 mod taskbar;
+#[cfg(not(all(windows, feature = "gpui")))]
 mod ui;
 
 use std::fs::File;
 use std::path::PathBuf;
-use std::sync::{mpsc, Arc};
+use std::sync::mpsc;
+#[cfg(not(all(windows, feature = "gpui")))]
+use std::sync::Arc;
 use std::thread;
 use std::time::Duration;
 
+#[cfg(not(all(windows, feature = "gpui")))]
 use eframe::egui;
 use zap::{batch, path_utils};
 
@@ -30,7 +36,7 @@ pub const WINDOW_HEIGHT_NORMAL: f32 = 280.0;
 pub const WINDOW_HEIGHT_MIN: f32 = 160.0;
 pub const WINDOW_HEIGHT_MAX: f32 = 760.0;
 
-fn main() -> eframe::Result<()> {
+fn main() -> Result<(), Box<dyn std::error::Error>> {
     let args = parse_args();
 
     // Installer / uninstaller hooks: no window, exit code reports success.
@@ -69,6 +75,45 @@ fn main() -> eframe::Result<()> {
         (args.paths, None, None)
     };
 
+    let mut app = if let Some(rx) = batch_rx {
+        ZapApp::new_collecting(paths, args.threads, batch_session, rx)
+    } else {
+        ZapApp::new(paths, args.threads, None)
+    };
+    app.apply_settings(settings);
+    // Explicit command-line flags override the saved defaults.
+    if args.recycle {
+        app.recycle = true;
+        app.shred = false;
+    }
+    if args.shred && !args.recycle {
+        app.shred = true;
+        app.recycle = false;
+    }
+    if args.no_journal {
+        app.no_journal = true;
+    }
+    if let Some(threads) = args.threads {
+        app.threads_enabled = true;
+        app.threads_text = threads.to_string();
+    }
+    if let Some(impact) = args.impact {
+        app.impact = impact;
+    }
+    if args.settings {
+        app.open_settings();
+    }
+    launch_ui(app)
+}
+
+#[cfg(all(windows, feature = "gpui"))]
+fn launch_ui(app: ZapApp) -> Result<(), Box<dyn std::error::Error>> {
+    gpui_view::run(app);
+    Ok(())
+}
+
+#[cfg(not(all(windows, feature = "gpui")))]
+fn launch_ui(app: ZapApp) -> Result<(), Box<dyn std::error::Error>> {
     let mut viewport = egui::ViewportBuilder::default()
         .with_title(APP_NAME)
         .with_inner_size([WINDOW_WIDTH, WINDOW_HEIGHT_NORMAL])
@@ -96,37 +141,10 @@ fn main() -> eframe::Result<()> {
         Box::new(|cc| {
             cc.egui_ctx.set_theme(egui::ThemePreference::System);
             ui::configure_style(&cc.egui_ctx);
-            let mut app = if let Some(rx) = batch_rx {
-                ZapApp::new_collecting(paths, args.threads, batch_session, rx)
-            } else {
-                ZapApp::new(paths, args.threads, None)
-            };
-            app.apply_settings(settings);
-            // Explicit command-line flags override the saved defaults.
-            if args.recycle {
-                app.recycle = true;
-                app.shred = false;
-            }
-            if args.shred && !args.recycle {
-                app.shred = true;
-                app.recycle = false;
-            }
-            if args.no_journal {
-                app.no_journal = true;
-            }
-            if let Some(threads) = args.threads {
-                app.threads_enabled = true;
-                app.threads_text = threads.to_string();
-            }
-            if let Some(impact) = args.impact {
-                app.impact = impact;
-            }
-            if args.settings {
-                app.open_settings();
-            }
             Ok(Box::new(app))
         }),
-    )
+    )?;
+    Ok(())
 }
 
 enum CoordinatorOutcome {
@@ -259,7 +277,7 @@ fn parse_args_from(args: impl IntoIterator<Item = std::ffi::OsString>) -> GuiArg
     parsed
 }
 
-#[cfg(windows)]
+#[cfg(all(windows, not(feature = "gpui")))]
 fn initial_window_position() -> Option<egui::Pos2> {
     use std::ffi::c_void;
 
@@ -337,6 +355,7 @@ fn initial_window_position() -> Option<egui::Pos2> {
     None
 }
 
+#[cfg(not(all(windows, feature = "gpui")))]
 fn load_app_icon() -> Option<egui::IconData> {
     let png_bytes = include_bytes!("../../../assets/branding/zap.png");
     let img = image::load_from_memory(png_bytes).ok()?.into_rgba8();
