@@ -52,6 +52,11 @@ Right-click files or folders in Explorer and open **Zap**:
 Right-clicking the empty space of a folder offers **Delete current folder…**,
 which always asks first.
 
+Multi-selects of any size (thousands of files and folders) are delivered to a
+single Zap process via an Explorer COM `DropTarget` handler, so Explorer stays
+responsive and nothing is lost. When upgrading from an older version without the
+installer, re-register the menu once in **Zap Settings** (or `zapg --register-menu`).
+
 In the dialog you can delete permanently, move to the Recycle Bin, or use
 **Secure delete** (overwrite, then delete). **Preview only** shows what would
 be removed without touching anything. You can also drop more files onto the

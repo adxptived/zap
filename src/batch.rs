@@ -619,4 +619,67 @@ mod tests {
 
         let _ = fs::remove_dir_all(&dir);
     }
+
+    #[test]
+    fn concurrent_writers_lose_nothing() {
+        use std::collections::HashSet;
+        use std::sync::{
+            atomic::{AtomicBool, Ordering as AtomicOrdering},
+            Arc,
+        };
+
+        let root = temp_dir();
+        let paths_dir = root.join("paths");
+        let lock_file = root.join("lock");
+        let lock = try_acquire_lock(&lock_file).unwrap();
+
+        let done = Arc::new(AtomicBool::new(false));
+        let collected = Arc::new(std::sync::Mutex::new(Vec::<PathBuf>::new()));
+
+        let reader_dir = paths_dir.clone();
+        let reader_done = Arc::clone(&done);
+        let reader_collected = Arc::clone(&collected);
+        let reader = std::thread::spawn(move || {
+            while !reader_done.load(AtomicOrdering::Acquire) {
+                let batch = read_batch_paths(&reader_dir);
+                if !batch.is_empty() {
+                    reader_collected.lock().unwrap().extend(batch);
+                } else {
+                    std::thread::yield_now();
+                }
+            }
+        });
+
+        let mut writers = Vec::with_capacity(32);
+        for tid in 0..32usize {
+            let dir = paths_dir.clone();
+            writers.push(std::thread::spawn(move || {
+                for idx in 0..125usize {
+                    let p = PathBuf::from(format!(r"C:\batch\t{tid}\item_{idx}.bin"));
+                    write_batch_paths(&dir, std::slice::from_ref(&p)).unwrap();
+                }
+            }));
+        }
+        for w in writers {
+            w.join().unwrap();
+        }
+        done.store(true, AtomicOrdering::Release);
+        reader.join().unwrap();
+
+        let tail = release_and_collect(&paths_dir, &lock_file, Some(lock));
+        let mut all = collected.lock().unwrap().clone();
+        all.extend(tail);
+
+        let expected: HashSet<PathBuf> = (0..32usize)
+            .flat_map(|tid| {
+                (0..125usize)
+                    .map(move |idx| PathBuf::from(format!(r"C:\batch\t{tid}\item_{idx}.bin")))
+            })
+            .collect();
+        let actual: HashSet<PathBuf> = all.iter().cloned().collect();
+        assert_eq!(all.len(), 4000, "each path must be read exactly once");
+        assert_eq!(actual, expected);
+
+        let _ = fs::remove_dir_all(&root);
+    }
 }

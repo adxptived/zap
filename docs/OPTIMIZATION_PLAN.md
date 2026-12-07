@@ -188,7 +188,11 @@ worker-потоков, но всё равно проходит через без
 Для начала сравнить две реализации на benchmark-наборе; переходить на новую
 только при уменьшении memory peak без ухудшения времени на малых каталогах.
 
-### 4.5 Единый bulk-worker для Explorer selection
+### 4.5 Единый bulk-worker для Explorer selection — **Выполнено**
+
+Реализовано через COM `DropTarget` (`src/shell_verb.rs`, `src/context_menu.rs`,
+`MultiSelectModel = "Player"`, `LocalServer32`) и handle-relative bulk-удаление
+(`src/delete/bulk.rs`), с сохранением legacy `--batch` для старых регистраций.
 
 **Файлы:** `src/bin/zapw.rs`, `src/batch.rs`, `src/delete/bulk.rs`,
 `src/context_menu.rs`, installer/context-menu scripts.
