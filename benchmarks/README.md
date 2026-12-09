@@ -19,7 +19,7 @@ pwsh -File .\benchmarks\status-smoke.ps1 -ZapwExe .\target\release\zapw.exe
 
 - `tree` — direct CLI deletion of one disposable tree.
 - `cli-batches` / `explorer-files` — synthetic CLI batches; these do **not** measure Explorer COM activation.
-- `shell-verb` is reserved for a registered Explorer COM harness and rejects execution until that harness is available.
+- `shell-verb` uses the registered Explorer verb through `benchmarks/shell-verb-harness.ps1`; it must be run on a disposable folder after menu registration. The harness intentionally fails when the installed verb is absent, rather than falling back to direct CLI deletion.
 - `status-smoke.ps1` validates selected-item deletion and preservation of a control item.
 
 The summary CSV uses nearest-rank percentiles: p50 is the smallest sample at or above the 50th percentile, and p95 uses the same rule at 95%. Traced runs must not be compared with untraced runs.

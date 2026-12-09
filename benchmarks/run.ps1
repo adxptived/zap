@@ -18,8 +18,9 @@ if ($Scenario -eq 'shell-verb' -and $DryRun) {
 if ($CollectWpr -and -not (Get-Command wpr.exe -ErrorAction SilentlyContinue)) {
     throw 'WPR collection requested, but wpr.exe is not available.'
 }
-if ($Scenario -eq 'shell-verb') {
-    throw 'shell-verb requires the Windows Explorer COM smoke harness; use -Scenario cli-batches until that harness is installed.'
+$shellHarness = Join-Path $PSScriptRoot 'shell-verb-harness.ps1'
+if ($Scenario -eq 'shell-verb' -and !(Test-Path -LiteralPath $shellHarness)) {
+    throw "Missing Explorer shell harness: $shellHarness"
 }
 $ErrorActionPreference = 'Stop'
 $exe = (Resolve-Path -LiteralPath $ZapExe).ProviderPath
@@ -67,6 +68,34 @@ if ($Scenario -eq 'explorer-files') {
   } finally {
     if (Test-Path -LiteralPath $root) { Remove-Item -LiteralPath $root -Recurse -Force }
   }
+  return
+}
+
+if ($Scenario -eq 'shell-verb') {
+  $out = Join-Path (Get-Location) ('zap-shell-verb-' + [Guid]::NewGuid().ToString('N') + '.csv')
+  for ($run = 0; $run -lt $Runs; $run++) {
+    $root = Join-Path ([IO.Path]::GetTempPath()) ('zap-shell-' + [Guid]::NewGuid().ToString('N'))
+    New-Item -ItemType Directory -Path $root | Out-Null
+    try {
+      $selected = [System.Collections.Generic.List[string]]::new()
+      for ($i = 0; $i -lt $Count; $i++) {
+        $path = Join-Path $root "selected-$i.txt"
+        [IO.File]::WriteAllText($path, 'shell benchmark')
+        $selected.Add($path)
+      }
+      $control = Join-Path $root 'control.txt'; [IO.File]::WriteAllText($control, 'control')
+      $sw = [Diagnostics.Stopwatch]::StartNew()
+      & pwsh -NoProfile -File $shellHarness -Root $root -Selected $selected
+      if ($LASTEXITCODE -ne 0) { throw "Explorer shell harness failed: $LASTEXITCODE" }
+      do { Start-Sleep -Milliseconds 50 } while ((@(Get-ChildItem -LiteralPath $root -Filter 'selected-*.txt').Count -gt 0) -and $sw.Elapsed.TotalSeconds -lt 120)
+      $sw.Stop()
+      $remaining = @(Get-ChildItem -LiteralPath $root -Filter 'selected-*.txt').Count
+      $correct = ($remaining -eq 0 -and (Test-Path -LiteralPath $control))
+      [pscustomobject]@{ scenario='shell-verb'; run=$run+1; profile='settings'; mode='delete'; count=$Count; elapsed_ms=$sw.Elapsed.TotalMilliseconds; selected_remaining=$remaining; control_preserved=(Test-Path $control); correct=$correct; exe_sha256=$hash; commit=$commit } | Export-Csv -Append -NoTypeInformation -LiteralPath $out -Encoding utf8
+      if (!$correct) { throw 'Explorer shell verb did not produce the expected result' }
+    } finally { if (Test-Path -LiteralPath $root) { Remove-Item -LiteralPath $root -Recurse -Force } }
+  }
+  Write-Output $out
   return
 }
 
