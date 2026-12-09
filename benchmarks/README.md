@@ -11,8 +11,18 @@ pwsh -File .\benchmarks\run.ps1 -ZapExe .\target\release\zap.exe -Files 7400 -Ru
 pwsh -File .\benchmarks\run.ps1 -ZapExe .\target\release\zap.exe -Files 100000 -Runs 3
 pwsh -File .\benchmarks\run.ps1 -ZapExe .\target\release\zap.exe -Files 7400 -Directories 1000 -BytesPerFile 4096 -Runs 3
 pwsh -File .\benchmarks\run.ps1 -ZapExe .\target\release\zap.exe -Files 7400 -DryRun
-pwsh -File .\benchmarks\run.ps1 -ZapExe .\target\release\zap.exe -Scenario explorer-files -Count 4000
+pwsh -File .\benchmarks\run.ps1 -ZapExe .\target\release\zap.exe -Scenario cli-batches -Count 4000 -Runs 20
+pwsh -File .\benchmarks\status-smoke.ps1 -ZapwExe .\target\release\zapw.exe
 ```
+
+## Scenario definitions
+
+- `tree` — direct CLI deletion of one disposable tree.
+- `cli-batches` / `explorer-files` — synthetic CLI batches; these do **not** measure Explorer COM activation.
+- `shell-verb` is reserved for a registered Explorer COM harness and rejects execution until that harness is available.
+- `status-smoke.ps1` validates selected-item deletion and preservation of a control item.
+
+The summary CSV uses nearest-rank percentiles: p50 is the smallest sample at or above the 50th percentile, and p95 uses the same rule at 95%. Traced runs must not be compared with untraced runs.
 
 ## Explorer 4000-file manual checklist
 

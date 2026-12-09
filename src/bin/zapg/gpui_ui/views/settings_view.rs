@@ -230,6 +230,17 @@ impl ZapRootView {
                 )
                 .into_any_element(),
                 SettingRow::new(
+                    self.tr("Show operation status", "Показывать статус операций"),
+                    Switch::new("sw-status-enabled", draft.status.enabled).on_toggle(cx.listener(
+                        |this, _, _, cx| {
+                            this.app.settings_draft.status.enabled ^= true;
+                            this.app.save_settings_immediate(false);
+                            cx.notify();
+                        },
+                    )),
+                )
+                .into_any_element(),
+                SettingRow::new(
                     self.tr("Record journal", "Вести журнал"),
                     Switch::new("sw-journal", draft.journal).on_toggle(cx.listener(
                         |this, _, _, cx| {

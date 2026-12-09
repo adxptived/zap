@@ -1,7 +1,9 @@
 use indicatif::ProgressStyle;
 use owo_colors::{AnsiColors, OwoColorize};
 use std::collections::{HashMap, HashSet};
-use std::fs::{self, OpenOptions};
+#[cfg(any(not(windows), test))]
+use std::fs;
+use std::fs::OpenOptions;
 use std::io::{self, BufWriter, Write};
 use std::path::{Path, PathBuf};
 use std::time::Instant;
@@ -14,7 +16,6 @@ use std::sync::atomic::{AtomicBool, Ordering};
 static CONSOLE_ALLOCATED: AtomicBool = AtomicBool::new(false);
 
 fn main() {
-    stop::install_handler();
     let start = Instant::now();
 
     let action = cli::parse_args(std::env::args_os().skip(1)).unwrap_or_else(|err| {
@@ -34,6 +35,7 @@ fn main() {
         }
         cli::CliAction::ShowJournal(count) => show_journal(count),
         cli::CliAction::Run(mut options) => {
+            stop::install_handler();
             let settings = zap::settings::Settings::load();
             options.impact = options.impact.or(Some(settings.impact));
             options.threads = options.threads.or(settings.threads);
@@ -303,31 +305,37 @@ fn guard_self_deletion(options: &cli::CliOptions) -> io::Result<()> {
 
 fn collect_dangerous_paths(paths: &[PathBuf]) -> Vec<PathBuf> {
     let mut dangerous = Vec::new();
-    let mut parent_cache: HashMap<&Path, Option<PathBuf>> = HashMap::new();
+    // Cache `(canonical_parent, children_safe)` per parent path so batches of
+    // files or folders in the same directory only canonicalize once and skip
+    // per-child attribute syscalls completely when the parent is safe.
+    let mut parent_cache: HashMap<&Path, Option<(PathBuf, bool)>> = HashMap::new();
     for path in paths {
-        let metadata = match fs::symlink_metadata(path) {
-            Ok(m) => m,
-            Err(_) => continue,
-        };
-        if metadata.file_type().is_symlink() {
-            continue;
-        }
-        let canonical = if metadata.is_file() {
-            if let (Some(parent), Some(name)) = (path.parent(), path.file_name()) {
-                let canon_parent = parent_cache
-                    .entry(parent)
-                    .or_insert_with(|| protect::sanitize_path(parent).ok());
-                match canon_parent {
-                    Some(cp) => cp.join(name),
-                    None => continue,
-                }
+        let canonical = if let (Some(raw_parent), Some(name)) = (path.parent(), path.file_name()) {
+            let parent = if raw_parent.as_os_str().is_empty() {
+                Path::new(".")
             } else {
-                match protect::sanitize_path(path) {
-                    Ok(c) => c,
-                    Err(_) => continue,
+                raw_parent
+            };
+            let cached = parent_cache.entry(parent).or_insert_with(|| {
+                protect::sanitize_path(parent).ok().map(|cp| {
+                    let safe = protect::children_cannot_be_protected(&cp);
+                    (cp, safe)
+                })
+            });
+            match cached {
+                Some((_, true)) => continue,
+                Some((cp, false)) => {
+                    if is_reparse_or_missing(path) {
+                        continue;
+                    }
+                    cp.join(name)
                 }
+                None => continue,
             }
         } else {
+            if is_reparse_or_missing(path) {
+                continue;
+            }
             match protect::sanitize_path(path) {
                 Ok(c) => c,
                 Err(_) => continue,
@@ -343,6 +351,23 @@ fn collect_dangerous_paths(paths: &[PathBuf]) -> Vec<PathBuf> {
     dangerous.sort();
     dangerous.dedup();
     dangerous
+}
+
+fn is_reparse_or_missing(path: &Path) -> bool {
+    #[cfg(windows)]
+    {
+        let Ok(attrs) = zap::winapi::file_attributes(path) else {
+            return true;
+        };
+        attrs & zap::winapi::FILE_ATTRIBUTE_REPARSE_POINT != 0
+    }
+    #[cfg(not(windows))]
+    {
+        let Ok(metadata) = fs::symlink_metadata(path) else {
+            return true;
+        };
+        metadata.file_type().is_symlink()
+    }
 }
 
 fn confirm_dangerous_deletion(options: &cli::CliOptions) -> io::Result<bool> {
@@ -503,7 +528,7 @@ fn run_bulk_file_roots(
     allow_dangerous: bool,
 ) -> Vec<(PathBuf, std::io::Error)> {
     let impact = options.impact.unwrap_or_default();
-    let bar = if options.silent {
+    let bar = if options.silent || files.len() < 64 {
         None
     } else {
         let bar = indicatif::ProgressBar::new(files.len() as u64);
@@ -577,7 +602,45 @@ fn run_delete_parallel(
         if !custom_pool && options.paths.len() >= 64 {
             zap::parallelism::init_global_pool_for(impact);
         }
-        let partition = delete::partition_roots(&options.paths);
+        #[cfg(windows)]
+        if !options.shred {
+            let bar = if options.silent || options.paths.len() < 64 {
+                None
+            } else {
+                let bar = indicatif::ProgressBar::new(options.paths.len() as u64);
+                bar.set_style(
+                    ProgressStyle::default_bar()
+                        .template("Bulk [{bar:40}] {pos}/{len} {per_sec} ETA {eta} {msg}")
+                        .unwrap()
+                        .progress_chars("#>-"),
+                );
+                bar.set_message("Deleting");
+                Some(bar)
+            };
+            let errors = delete::delete_roots_bulk(
+                &options.paths,
+                false,
+                allow_dangerous,
+                bar.as_ref(),
+                impact,
+            );
+            if let Some(bar) = bar {
+                if errors.is_empty() {
+                    bar.finish_with_message(format!("Deleted {} items", options.paths.len()));
+                } else {
+                    bar.finish_with_message(format!("Failed {}", errors.len()));
+                }
+            }
+            if !options.silent {
+                for (path, err) in &errors {
+                    if err.kind() != io::ErrorKind::Interrupted {
+                        report_error(path, err);
+                    }
+                }
+            }
+            return errors;
+        }
+        let partition = delete::partition_roots_no_size(&options.paths);
         if !custom_pool && (!partition.dirs.is_empty() || partition.files.len() >= 64) {
             zap::parallelism::init_global_pool_for(impact);
         }
@@ -594,29 +657,17 @@ fn run_delete_parallel(
             errors.push((path, err));
         }
         if partition.dirs.len() >= 2 {
-            use rayon::prelude::*;
-            let dir_errors: Vec<(PathBuf, io::Error)> = partition
-                .dirs
-                .par_iter()
-                .filter_map(|dir| {
-                    if stop::is_stop_requested() {
-                        return Some((
-                            dir.clone(),
-                            io::Error::new(io::ErrorKind::Interrupted, "cancelled by user"),
-                        ));
-                    }
-                    match delete::delete_path(dir, options.to_delete_options(true, allow_dangerous))
-                    {
-                        Ok(()) => None,
-                        Err(err) => {
-                            if !options.silent {
-                                report_error(dir, &err);
-                            }
-                            Some((dir.clone(), err))
-                        }
-                    }
-                })
-                .collect();
+            let dir_errors = delete::delete_partitioned_dirs_bulk(
+                &partition.dirs,
+                options.shred,
+                allow_dangerous,
+                impact,
+            );
+            if !options.silent {
+                for (dir, err) in &dir_errors {
+                    report_error(dir, err);
+                }
+            }
             errors.extend(dir_errors);
         } else if let Some(dir) = partition.dirs.first() {
             if stop::is_stop_requested() {

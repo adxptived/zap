@@ -17,7 +17,7 @@ pub fn install_handler() {
 
 #[inline]
 pub fn is_stop_requested() -> bool {
-    STOP_REQUESTED.load(Ordering::Acquire)
+    STOP_REQUESTED.load(Ordering::Relaxed)
 }
 
 /// Request a graceful stop programmatically (used by the GUI Stop button).
@@ -30,18 +30,22 @@ pub fn request_stop() {
 
 /// Pause all deletion loops at their next checkpoint (GUI Pause button).
 pub fn request_pause() {
+    let (lock, _) = &*PAUSE_SIGNAL;
+    let _guard = lock.lock().unwrap_or_else(|p| p.into_inner());
     PAUSE_REQUESTED.store(true, Ordering::SeqCst);
 }
 
 /// Resume previously paused deletion loops (GUI Resume button).
 pub fn request_resume() {
+    let (lock, signal) = &*PAUSE_SIGNAL;
+    let _guard = lock.lock().unwrap_or_else(|p| p.into_inner());
     PAUSE_REQUESTED.store(false, Ordering::SeqCst);
-    PAUSE_SIGNAL.1.notify_all();
+    signal.notify_all();
 }
 
 #[inline]
 pub fn is_paused() -> bool {
-    PAUSE_REQUESTED.load(Ordering::Acquire)
+    PAUSE_REQUESTED.load(Ordering::Relaxed)
 }
 
 /// Checkpoint for worker loops: returns immediately when not paused

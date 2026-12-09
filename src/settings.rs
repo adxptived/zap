@@ -131,6 +131,62 @@ impl Default for MenuSettings {
     }
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum StatusPlacement {
+    #[default]
+    BottomCenter,
+    TopLeft,
+    TopRight,
+    BottomLeft,
+    BottomRight,
+    Custom,
+}
+
+impl StatusPlacement {
+    fn key(self) -> &'static str {
+        match self {
+            Self::BottomCenter => "bottom_center",
+            Self::TopLeft => "top_left",
+            Self::TopRight => "top_right",
+            Self::BottomLeft => "bottom_left",
+            Self::BottomRight => "bottom_right",
+            Self::Custom => "custom",
+        }
+    }
+    fn parse(value: &str) -> Option<Self> {
+        [
+            Self::BottomCenter,
+            Self::TopLeft,
+            Self::TopRight,
+            Self::BottomLeft,
+            Self::BottomRight,
+            Self::Custom,
+        ]
+        .into_iter()
+        .find(|p| p.key() == value)
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct StatusSettings {
+    pub enabled: bool,
+    pub placement: StatusPlacement,
+    pub monitor: String,
+    pub x: i32,
+    pub y: i32,
+}
+impl Default for StatusSettings {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            placement: StatusPlacement::BottomCenter,
+            monitor: "invocation".to_owned(),
+            x: 0,
+            y: 0,
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Settings {
     pub language: Language,
@@ -147,6 +203,7 @@ pub struct Settings {
     pub threads: Option<usize>,
     /// Computer load profile used when threads are automatic.
     pub impact: crate::parallelism::Impact,
+    pub status: StatusSettings,
 }
 
 impl Default for Settings {
@@ -160,6 +217,7 @@ impl Default for Settings {
             notify_failures: true,
             threads: None,
             impact: crate::parallelism::Impact::Balanced,
+            status: StatusSettings::default(),
         }
     }
 }
@@ -226,6 +284,13 @@ impl Settings {
                 "journal" => s.journal = flag.unwrap_or(s.journal),
                 "notify_failures" => s.notify_failures = flag.unwrap_or(s.notify_failures),
                 "impact" => s.impact = crate::parallelism::Impact::parse(value).unwrap_or(s.impact),
+                "status.enabled" => s.status.enabled = flag.unwrap_or(s.status.enabled),
+                "status.placement" => {
+                    s.status.placement = StatusPlacement::parse(value).unwrap_or(s.status.placement)
+                }
+                "status.monitor" => s.status.monitor = value.to_owned(),
+                "status.x" => s.status.x = value.parse().unwrap_or(s.status.x),
+                "status.y" => s.status.y = value.parse().unwrap_or(s.status.y),
                 "threads" => {
                     s.threads = value
                         .parse::<usize>()
@@ -276,6 +341,11 @@ impl Settings {
                 .map_or_else(|| "auto".to_owned(), |n| n.to_string()),
         );
         kv("impact", self.impact.key());
+        kv("status.enabled", bool_str(self.status.enabled));
+        kv("status.placement", self.status.placement.key());
+        kv("status.monitor", &self.status.monitor);
+        kv("status.x", &self.status.x.to_string());
+        kv("status.y", &self.status.y.to_string());
         kv("menu.enabled", bool_str(self.menu.enabled));
         kv(
             "menu.layout",
@@ -334,6 +404,7 @@ mod tests {
             notify_failures: false,
             threads: Some(6),
             impact: crate::parallelism::Impact::Fast,
+            status: StatusSettings::default(),
         };
         assert_eq!(Settings::parse(&settings.to_text()), settings);
     }

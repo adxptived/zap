@@ -68,9 +68,6 @@ const ERROR_NO_MORE_FILES: i32 = 18;
 /// limited by `MAX_PATH` (std does the same internally).
 const LONG_PATH_THRESHOLD: usize = 240;
 
-/// FILE_INFO_BY_HANDLE_CLASS::FileDispositionInfoEx (= 21).
-const FILE_DISPOSITION_INFO_EX_CLASS: i32 = 21;
-
 const FILE_DISPOSITION_FLAG_DELETE: u32 = 0x01;
 const FILE_DISPOSITION_FLAG_POSIX_SEMANTICS: u32 = 0x02;
 const FILE_DISPOSITION_FLAG_IGNORE_READONLY_ATTRIBUTE: u32 = 0x10;
@@ -103,6 +100,19 @@ struct Win32FindDataW {
     cAlternateFileName: [u16; 14],
 }
 
+#[repr(C)]
+#[allow(non_snake_case)]
+struct Win32FileAttributeData {
+    dwFileAttributes: u32,
+    ftCreationTime: FileTime,
+    ftLastAccessTime: FileTime,
+    ftLastWriteTime: FileTime,
+    nFileSizeHigh: u32,
+    nFileSizeLow: u32,
+}
+
+const GET_FILE_EX_INFO_STANDARD: i32 = 0;
+
 extern "system" {
     fn FindFirstFileExW(
         lpFileName: *const u16,
@@ -115,6 +125,11 @@ extern "system" {
     fn FindNextFileW(hFindFile: HANDLE, lpFindFileData: *mut c_void) -> i32;
     fn FindClose(hFindFile: HANDLE) -> i32;
     fn GetFileAttributesW(lpFileName: *const u16) -> u32;
+    fn GetFileAttributesExW(
+        lpFileName: *const u16,
+        fInfoLevelId: i32,
+        lpFileInformation: *mut c_void,
+    ) -> i32;
     fn CreateFileW(
         lpFileName: *const u16,
         dwDesiredAccess: u32,
@@ -130,7 +145,6 @@ extern "system" {
         lpFileInformation: *const c_void,
         dwBufferSize: u32,
     ) -> i32;
-    fn CloseHandle(hObject: HANDLE) -> i32;
     fn GetFileInformationByHandle(hFile: HANDLE, lpFileInformation: *mut c_void) -> i32;
     fn GetFileInformationByHandleEx(
         hFile: HANDLE,
@@ -138,6 +152,33 @@ extern "system" {
         lpFileInformation: *mut c_void,
         dwBufferSize: u32,
     ) -> i32;
+    fn LoadLibraryW(lpLibFileName: *const u16) -> *mut c_void;
+    fn GetProcAddress(hModule: *mut c_void, lpProcName: *const u8) -> *const c_void;
+}
+
+/// Opaque handle to a dynamically loaded Windows DLL.
+#[derive(Clone, Copy)]
+pub struct DllHandle(*mut c_void);
+
+// SAFETY: HMODULE values are process-global and thread-safe for GetProcAddress.
+unsafe impl Send for DllHandle {}
+// SAFETY: HMODULE values are process-global and thread-safe for GetProcAddress.
+unsafe impl Sync for DllHandle {}
+
+impl DllHandle {
+    /// Resolve an exported symbol by NUL-terminated ASCII name.
+    pub fn proc(self, proc_nul: &[u8]) -> Option<*const c_void> {
+        // SAFETY: `self.0` came from `LoadLibraryW` and `proc_nul` is NUL-terminated.
+        let proc = unsafe { GetProcAddress(self.0, proc_nul.as_ptr()) };
+        (!proc.is_null()).then_some(proc)
+    }
+}
+
+/// Dynamically load a Windows DLL by NUL-terminated UTF-16 name.
+pub fn load_dll(name_nul: &[u16]) -> Option<DllHandle> {
+    // SAFETY: `name_nul` is NUL-terminated and outlives the call.
+    let module = unsafe { LoadLibraryW(name_nul.as_ptr()) };
+    (!module.is_null()).then_some(DllHandle(module))
 }
 
 #[repr(C)]
@@ -201,6 +242,61 @@ fn to_wide(path: &Path) -> Vec<u16> {
     let mut wide = wide_path(path);
     wide.push(0);
     wide
+}
+
+/// Encode an `OsStr` as UTF-16 into a stack buffer when short (≤ 259 units),
+/// falling back to a heap `Vec<u16>` only for longer strings.
+#[inline]
+pub fn with_wide_stack<R>(os: &std::ffi::OsStr, nul: bool, f: impl FnOnce(&[u16]) -> R) -> R {
+    let mut stack = [0u16; 260];
+    let mut len = 0usize;
+    let limit = if nul { 259 } else { 260 };
+    let mut iter = os.encode_wide();
+    while len < limit {
+        match iter.next() {
+            Some(unit) => {
+                stack[len] = unit;
+                len += 1;
+            }
+            None => {
+                if nul {
+                    stack[len] = 0;
+                    len += 1;
+                }
+                return f(&stack[..len]);
+            }
+        }
+    }
+    let mut heap = Vec::with_capacity(len + 32);
+    heap.extend_from_slice(&stack[..len]);
+    heap.extend(iter);
+    if nul {
+        heap.push(0);
+    }
+    f(&heap)
+}
+
+/// Call `f` with a NUL-terminated UTF-16 path, using the stack for paths
+/// shorter than `LONG_PATH_THRESHOLD` and adding `\\?\` only when needed.
+#[inline]
+fn with_wide_path_nul<R>(path: &Path, f: impl FnOnce(&[u16]) -> R) -> R {
+    let mut stack = [0u16; 260];
+    let mut len = 0usize;
+    let mut iter = path.as_os_str().encode_wide();
+    while len < LONG_PATH_THRESHOLD {
+        match iter.next() {
+            Some(unit) => {
+                stack[len] = unit;
+                len += 1;
+            }
+            None => {
+                stack[len] = 0;
+                return f(&stack[..=len]);
+            }
+        }
+    }
+    let heap = to_wide(path);
+    f(&heap)
 }
 
 /// One child returned by [`for_each_dir_entry`].
@@ -321,7 +417,6 @@ const FULL_DIR_INFO_NAME_LENGTH: usize = 60;
 const FULL_DIR_INFO_NAME: usize = 68;
 
 const OBJ_CASE_INSENSITIVE: u32 = 0x40;
-const FILE_OPEN: u32 = 1;
 const FILE_DIRECTORY_FILE: u32 = 0x0000_0001;
 const FILE_NON_DIRECTORY_FILE: u32 = 0x0000_0040;
 /// Access rights for [`DirHandle::open_entry`].
@@ -329,6 +424,7 @@ pub const ACCESS_DELETE: u32 = 0x0001_0000;
 pub const ACCESS_WRITE_DATA: u32 = 0x0002;
 pub const ACCESS_WRITE_ATTRIBUTES: u32 = 0x0100;
 const FILE_SYNCHRONOUS_IO_NONALERT: u32 = 0x0000_0020;
+const FILE_DELETE_ON_CLOSE: u32 = 0x0000_1000;
 const FILE_OPEN_FOR_BACKUP_INTENT: u32 = 0x0000_4000;
 const FILE_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
 
@@ -357,27 +453,36 @@ struct IoStatusBlock {
 
 #[link(name = "ntdll", kind = "raw-dylib")]
 extern "system" {
-    fn NtCreateFile(
+    fn NtOpenFile(
         file_handle: *mut HANDLE,
         desired_access: u32,
         object_attributes: *const ObjectAttributes,
         io_status_block: *mut IoStatusBlock,
-        allocation_size: *const i64,
-        file_attributes: u32,
         share_access: u32,
-        create_disposition: u32,
-        create_options: u32,
-        ea_buffer: *const c_void,
-        ea_length: u32,
+        open_options: u32,
     ) -> i32;
+    fn NtClose(handle: HANDLE) -> i32;
     fn RtlNtStatusToDosError(status: i32) -> u32;
+    fn NtSetInformationFile(
+        file_handle: HANDLE,
+        io_status_block: *mut IoStatusBlock,
+        file_information: *const c_void,
+        length: u32,
+        file_information_class: i32,
+    ) -> i32;
 }
 
-/// `NtCreateFile` of `name` relative to the directory handle `root`, with
+/// `NtOpenFile` of `name` relative to the directory handle `root`, with
 /// `FILE_OPEN_REPARSE_POINT` always set: a link is opened as itself.
-fn nt_open_relative(root: HANDLE, name: &[u16], access: u32, options: u32) -> io::Result<HANDLE> {
+fn nt_open_relative_status(
+    root: HANDLE,
+    name: &[u16],
+    access: u32,
+    options: u32,
+    sync: bool,
+) -> Result<HANDLE, i32> {
     let Ok(bytes) = u16::try_from(name.len() * 2) else {
-        return Err(io::Error::new(io::ErrorKind::InvalidInput, "name too long"));
+        return Err(0xC000_000Du32 as i32); // STATUS_INVALID_PARAMETER
     };
     let object_name = UnicodeString {
         length: bytes,
@@ -397,31 +502,43 @@ fn nt_open_relative(root: HANDLE, name: &[u16], access: u32, options: u32) -> io
         status: 0,
         information: 0,
     };
+    let sync_opt = if sync {
+        FILE_SYNCHRONOUS_IO_NONALERT
+    } else {
+        0
+    };
     // SAFETY: all pointers reference locals that outlive the call.
     let status = unsafe {
-        NtCreateFile(
+        NtOpenFile(
             &mut handle,
             access,
             &attributes,
             &mut io_status,
-            std::ptr::null(),
-            0,
             FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
-            FILE_OPEN,
-            options
-                | FILE_SYNCHRONOUS_IO_NONALERT
-                | FILE_OPEN_FOR_BACKUP_INTENT
-                | FILE_OPEN_REPARSE_POINT,
-            std::ptr::null(),
-            0,
+            options | sync_opt | FILE_OPEN_FOR_BACKUP_INTENT | FILE_OPEN_REPARSE_POINT,
         )
     };
     if status < 0 {
-        // SAFETY: pure conversion of a status code.
-        let code = unsafe { RtlNtStatusToDosError(status) };
-        return Err(io::Error::from_raw_os_error(code as i32));
+        Err(status)
+    } else {
+        Ok(handle)
     }
-    Ok(handle)
+}
+
+fn nt_status_to_io(status: i32) -> io::Error {
+    // SAFETY: pure conversion of an NTSTATUS code.
+    let code = unsafe { RtlNtStatusToDosError(status) };
+    io::Error::from_raw_os_error(code as i32)
+}
+
+fn nt_open_relative(
+    root: HANDLE,
+    name: &[u16],
+    access: u32,
+    options: u32,
+    sync: bool,
+) -> io::Result<HANDLE> {
+    nt_open_relative_status(root, name, access, options, sync).map_err(nt_status_to_io)
 }
 
 // ---------- Operations on an open entry ------------------------------------
@@ -429,7 +546,8 @@ fn nt_open_relative(root: HANDLE, name: &[u16], access: u32, options: u32) -> io
 /// FILE_INFO_BY_HANDLE_CLASS values.
 const FILE_BASIC_INFO_CLASS: i32 = 0;
 const FILE_RENAME_INFO_CLASS: i32 = 3;
-const FILE_DISPOSITION_INFO_CLASS: i32 = 4;
+const NT_FILE_DISPOSITION_INFORMATION: i32 = 13;
+const NT_FILE_DISPOSITION_INFORMATION_EX: i32 = 64;
 const FILE_ATTRIBUTE_READONLY: u32 = 0x01;
 const FILE_ATTRIBUTE_NORMAL: u32 = 0x80;
 
@@ -464,18 +582,47 @@ fn set_info<T>(handle: &OwnedHandle, class: i32, info: &T, size: usize) -> io::R
     }
 }
 
+fn nt_set_info_raw<T>(handle: HANDLE, class: i32, info: &T, size: usize) -> io::Result<()> {
+    let mut io_status = IoStatusBlock {
+        status: 0,
+        information: 0,
+    };
+    // SAFETY: `info` points to at least `size` readable bytes for `class`;
+    // `handle` is live for the call.
+    let status = unsafe {
+        NtSetInformationFile(
+            handle,
+            &mut io_status,
+            info as *const T as *const c_void,
+            size as u32,
+            class,
+        )
+    };
+    if status < 0 {
+        // SAFETY: pure conversion of an NTSTATUS code.
+        let code = unsafe { RtlNtStatusToDosError(status) };
+        Err(io::Error::from_raw_os_error(code as i32))
+    } else {
+        Ok(())
+    }
+}
+
 /// Delete with POSIX semantics, ignoring the read-only attribute: the name
 /// disappears at once even if other handles stay open (Win10 1709+, NTFS).
 /// See [`is_posix_delete_unsupported`] for the fallback signal.
 pub fn delete_posix(handle: &OwnedHandle) -> io::Result<()> {
+    delete_posix_raw(raw(handle))
+}
+
+fn delete_posix_raw(handle: HANDLE) -> io::Result<()> {
     let info = FileDispositionInfoEx {
         Flags: FILE_DISPOSITION_FLAG_DELETE
             | FILE_DISPOSITION_FLAG_POSIX_SEMANTICS
             | FILE_DISPOSITION_FLAG_IGNORE_READONLY_ATTRIBUTE,
     };
-    set_info(
+    nt_set_info_raw(
         handle,
-        FILE_DISPOSITION_INFO_EX_CLASS,
+        NT_FILE_DISPOSITION_INFORMATION_EX,
         &info,
         std::mem::size_of_val(&info),
     )
@@ -484,8 +631,12 @@ pub fn delete_posix(handle: &OwnedHandle) -> io::Result<()> {
 /// Classic delete-on-close, for volumes without POSIX delete. Fails with
 /// "access denied" on read-only entries; see [`clear_readonly`].
 pub fn delete_legacy(handle: &OwnedHandle) -> io::Result<()> {
-    let delete_file: u8 = 1; // FILE_DISPOSITION_INFO { BOOLEAN DeleteFile }
-    set_info(handle, FILE_DISPOSITION_INFO_CLASS, &delete_file, 1)
+    delete_legacy_raw(raw(handle))
+}
+
+fn delete_legacy_raw(handle: HANDLE) -> io::Result<()> {
+    let delete_file: u8 = 1; // FILE_DISPOSITION_INFORMATION { BOOLEAN DeleteFile }
+    nt_set_info_raw(handle, NT_FILE_DISPOSITION_INFORMATION, &delete_file, 1)
 }
 
 /// Clear the read-only attribute (the handle needs `FILE_WRITE_ATTRIBUTES`).
@@ -546,6 +697,40 @@ pub fn handle_link_count(handle: &OwnedHandle) -> io::Result<u32> {
     Ok(handle_info(raw(handle))?.nNumberOfLinks)
 }
 
+/// Lightweight handle closed via `ntdll!NtClose` directly.
+pub struct NtHandle(HANDLE);
+
+// SAFETY: Win32/NT handles may be used and closed from any thread.
+unsafe impl Send for NtHandle {}
+// SAFETY: methods issue independent, thread-safe syscalls.
+unsafe impl Sync for NtHandle {}
+
+impl Drop for NtHandle {
+    fn drop(&mut self) {
+        // SAFETY: owned by `self` and closed once.
+        unsafe {
+            NtClose(self.0);
+        }
+    }
+}
+
+impl NtHandle {
+    pub fn delete_posix(&self) -> io::Result<()> {
+        delete_posix_raw(self.0)
+    }
+
+    pub fn delete_legacy(&self) -> io::Result<()> {
+        delete_legacy_raw(self.0)
+    }
+}
+
+pub enum FastDeleteOutcome {
+    Deleted,
+    IsDir,
+    Fallback,
+    Err(io::Error),
+}
+
 /// An open directory verified not to be a reparse point. Children are
 /// opened *relative to this handle*, never by path, so replacing any path
 /// component with a junction after the check cannot redirect a traversal
@@ -561,7 +746,7 @@ impl Drop for DirHandle {
     fn drop(&mut self) {
         // SAFETY: the handle is owned by `self` and closed exactly once.
         unsafe {
-            CloseHandle(self.0);
+            NtClose(self.0);
         }
     }
 }
@@ -569,19 +754,20 @@ impl Drop for DirHandle {
 impl DirHandle {
     /// Open the directory at `path` (the traversal root).
     pub fn open(path: &Path) -> io::Result<Self> {
-        let wide = to_wide(path);
-        // SAFETY: `wide` is NUL-terminated and outlives the call.
-        let handle = unsafe {
-            CreateFileW(
-                wide.as_ptr(),
-                FILE_LIST_DIRECTORY | FILE_READ_ATTRIBUTES | SYNCHRONIZE,
-                FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
-                std::ptr::null(),
-                OPEN_EXISTING,
-                FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_BACKUP_SEMANTICS,
-                std::ptr::null_mut(),
-            )
-        };
+        let handle = with_wide_path_nul(path, |wide| {
+            // SAFETY: `wide` is NUL-terminated and outlives the call.
+            unsafe {
+                CreateFileW(
+                    wide.as_ptr(),
+                    FILE_LIST_DIRECTORY | FILE_READ_ATTRIBUTES | SYNCHRONIZE,
+                    FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                    std::ptr::null(),
+                    OPEN_EXISTING,
+                    FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_BACKUP_SEMANTICS,
+                    std::ptr::null_mut(),
+                )
+            }
+        });
         if handle == INVALID_HANDLE_VALUE {
             return Err(io::Error::last_os_error());
         }
@@ -595,8 +781,88 @@ impl DirHandle {
             name,
             FILE_LIST_DIRECTORY | FILE_READ_ATTRIBUTES | SYNCHRONIZE,
             FILE_DIRECTORY_FILE,
+            true,
         )?;
         Self::verified(handle)
+    }
+
+    /// Open the child directory `name` with `ACCESS_DELETE` so it can be
+    /// deleted on the same handle once emptied.
+    pub fn open_child_for_delete(&self, name: &[u16]) -> io::Result<Self> {
+        let handle = nt_open_relative(
+            self.0,
+            name,
+            FILE_LIST_DIRECTORY | FILE_READ_ATTRIBUTES | SYNCHRONIZE | ACCESS_DELETE,
+            FILE_DIRECTORY_FILE,
+            true,
+        )?;
+        Self::verified(handle)
+    }
+
+    /// Delete this open directory using POSIX semantics.
+    pub fn delete_posix(&self) -> io::Result<()> {
+        delete_posix_raw(self.0)
+    }
+
+    /// Delete this open directory using classic delete-on-close.
+    pub fn delete_legacy(&self) -> io::Result<()> {
+        delete_legacy_raw(self.0)
+    }
+
+    /// Delete an entry in 2 syscalls (`NtOpenFile` with `FILE_DELETE_ON_CLOSE`
+    /// + `NtClose`) when it is a plain writable non-directory file.
+    pub fn delete_file_on_close(&self, name: &[u16]) -> FastDeleteOutcome {
+        const STATUS_ACCESS_DENIED: i32 = 0xC000_0022u32 as i32;
+        const STATUS_FILE_IS_A_DIRECTORY: i32 = 0xC000_00BAu32 as i32;
+        const STATUS_CANNOT_DELETE: i32 = 0xC000_0121u32 as i32;
+        match nt_open_relative_status(
+            self.0,
+            name,
+            ACCESS_DELETE,
+            FILE_NON_DIRECTORY_FILE | FILE_DELETE_ON_CLOSE,
+            false,
+        ) {
+            Ok(handle) => {
+                // SAFETY: `handle` was just opened with `FILE_DELETE_ON_CLOSE`.
+                unsafe {
+                    NtClose(handle);
+                }
+                FastDeleteOutcome::Deleted
+            }
+            Err(STATUS_FILE_IS_A_DIRECTORY) => FastDeleteOutcome::IsDir,
+            Err(STATUS_CANNOT_DELETE | STATUS_ACCESS_DENIED) => FastDeleteOutcome::Fallback,
+            Err(status) => FastDeleteOutcome::Err(nt_status_to_io(status)),
+        }
+    }
+
+    /// Open `name` with `ACCESS_DELETE` only, closed via `NtClose`.
+    pub fn open_nt_entry(&self, name: &[u16], is_dir: bool) -> io::Result<NtHandle> {
+        let kind = if is_dir {
+            FILE_DIRECTORY_FILE
+        } else {
+            FILE_NON_DIRECTORY_FILE
+        };
+        let handle = nt_open_relative(self.0, name, ACCESS_DELETE, kind, false)?;
+        Ok(NtHandle(handle))
+    }
+
+    /// Open `name` with `ACCESS_DELETE` only (without forcing file vs dir), closed via `NtClose`.
+    pub fn open_nt_entry_any(&self, name: &[u16]) -> io::Result<NtHandle> {
+        let handle = nt_open_relative(self.0, name, ACCESS_DELETE, 0, false)?;
+        Ok(NtHandle(handle))
+    }
+
+    /// Open the entry `name` of this directory itself without forcing file vs
+    /// directory type — a link is always opened as itself.
+    pub fn open_entry_any(&self, name: &[u16], access: u32) -> io::Result<OwnedHandle> {
+        let (desired_access, sync) = if access == ACCESS_DELETE {
+            (ACCESS_DELETE, false)
+        } else {
+            (access | FILE_READ_ATTRIBUTES | SYNCHRONIZE, true)
+        };
+        let handle = nt_open_relative(self.0, name, desired_access, 0, sync)?;
+        // SAFETY: `handle` was just opened and is owned by nobody else.
+        Ok(unsafe { OwnedHandle::from_raw_handle(handle as _) })
     }
 
     /// Open the entry `name` of this directory itself — a link is opened
@@ -609,19 +875,48 @@ impl DirHandle {
         } else {
             FILE_NON_DIRECTORY_FILE
         };
-        let handle = nt_open_relative(
-            self.0,
-            name,
-            access | FILE_READ_ATTRIBUTES | SYNCHRONIZE,
-            kind,
-        )?;
+        let (desired_access, sync) = if access == ACCESS_DELETE {
+            (ACCESS_DELETE, false)
+        } else {
+            (access | FILE_READ_ATTRIBUTES | SYNCHRONIZE, true)
+        };
+        let handle = nt_open_relative(self.0, name, desired_access, kind, sync)?;
         // SAFETY: `handle` was just opened and is owned by nobody else.
         Ok(unsafe { OwnedHandle::from_raw_handle(handle as _) })
     }
 
     fn verified(handle: HANDLE) -> io::Result<Self> {
+        #[repr(C)]
+        struct FileAttributeTagInfo {
+            file_attributes: u32,
+            reparse_tag: u32,
+        }
+        const FILE_ATTRIBUTE_TAG_INFO_CLASS: i32 = 12;
+
         let dir = Self(handle); // closes the handle on every error path
-        let attributes = handle_info(dir.0)?.dwFileAttributes;
+        let mut tag_info = FileAttributeTagInfo {
+            file_attributes: 0,
+            reparse_tag: 0,
+        };
+        // SAFETY: `dir.0` is live and `tag_info` is a valid 8-byte out-buffer.
+        let ok = unsafe {
+            GetFileInformationByHandleEx(
+                dir.0,
+                FILE_ATTRIBUTE_TAG_INFO_CLASS,
+                &mut tag_info as *mut _ as *mut c_void,
+                std::mem::size_of::<FileAttributeTagInfo>() as u32,
+            )
+        };
+        let attributes = if ok != 0 {
+            tag_info.file_attributes
+        } else {
+            let err = io::Error::last_os_error();
+            if is_posix_delete_unsupported(&err) {
+                handle_info(dir.0)?.dwFileAttributes
+            } else {
+                return Err(err);
+            }
+        };
         if attributes & FILE_ATTRIBUTE_REPARSE_POINT != 0
             || attributes & FILE_ATTRIBUTE_DIRECTORY == 0
         {
@@ -658,23 +953,51 @@ impl DirHandle {
     }
 }
 
+std::thread_local! {
+    static DIR_BUF_POOL: std::cell::RefCell<Vec<Vec<u64>>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
 /// Resumable directory listing. Its caller owns the handle supplying the
 /// kernel cursor, and must use the same handle throughout the listing.
 #[derive(Default)]
 pub(crate) struct DirListing {
     buf: Vec<u64>,
     offset: Option<usize>,
+    calls: u32,
+}
+
+impl Drop for DirListing {
+    fn drop(&mut self) {
+        if !self.buf.is_empty() {
+            let buf = std::mem::take(&mut self.buf);
+            let _ = DIR_BUF_POOL.try_with(|pool| {
+                let mut pool = pool.borrow_mut();
+                if pool.len() < 4 {
+                    pool.push(buf);
+                }
+            });
+        }
+    }
 }
 
 impl DirListing {
     pub(crate) fn next(&mut self, dir: &DirHandle) -> io::Result<Option<RawDirEntry<'_>>> {
-        // 64 KiB, 8-byte aligned as FILE_FULL_DIR_INFO records require.
+        // Start with 8 KiB (1024 u64s, fits in L1 cache and covers typical
+        // directories in 1 syscall); grow to 64 KiB if a second query is needed.
         if self.buf.is_empty() {
-            self.buf.resize(8 * 1024, 0);
+            self.buf = DIR_BUF_POOL
+                .try_with(|pool| pool.borrow_mut().pop())
+                .ok()
+                .flatten()
+                .unwrap_or_else(|| vec![0; 1024]);
         }
-        let buf_bytes = self.buf.len() * 8;
         loop {
             if self.offset.is_none() {
+                if self.calls > 0 && self.buf.len() < 8 * 1024 {
+                    self.buf.resize(8 * 1024, 0);
+                }
+                self.calls += 1;
+                let buf_bytes = self.buf.len() * 8;
                 // SAFETY: the buffer is writable and aligned for the result.
                 let ok = unsafe {
                     GetFileInformationByHandleEx(
@@ -692,6 +1015,7 @@ impl DirListing {
                     };
                 }
             }
+            let buf_bytes = self.buf.len() * 8;
             let offset = self.offset.unwrap_or(0);
             if offset > buf_bytes - FULL_DIR_INFO_NAME || !offset.is_multiple_of(8) {
                 return Err(io::Error::new(
@@ -767,14 +1091,44 @@ pub fn is_posix_delete_unsupported(err: &io::Error) -> bool {
 /// Cost: one `GetFileAttributesW` syscall (no handle, no buffer). Faster
 /// than `std::fs::symlink_metadata`, which opens a handle, queries
 /// `BasicInformation`, and closes the handle.
+/// Query Win32 file attributes in a single `GetFileAttributesW` syscall (no handle).
+pub fn file_attributes(path: &Path) -> io::Result<u32> {
+    with_wide_path_nul(path, |wide| {
+        // SAFETY: `wide` is a NUL-terminated UTF-16 buffer alive for the call.
+        let attrs = unsafe { GetFileAttributesW(wide.as_ptr()) };
+        if attrs == INVALID_FILE_ATTRIBUTES {
+            Err(io::Error::last_os_error())
+        } else {
+            Ok(attrs)
+        }
+    })
+}
+
+/// Query Win32 file attributes and byte length in a single `GetFileAttributesExW`
+/// syscall (no handle open/close).
+pub fn file_attributes_and_size(path: &Path) -> io::Result<(u32, u64)> {
+    with_wide_path_nul(path, |wide| {
+        // SAFETY: an all-zero WIN32_FILE_ATTRIBUTE_DATA is a valid bit pattern.
+        let mut data: Win32FileAttributeData = unsafe { std::mem::zeroed() };
+        // SAFETY: `wide` is NUL-terminated and `data` is a valid out-buffer.
+        let ok = unsafe {
+            GetFileAttributesExW(
+                wide.as_ptr(),
+                GET_FILE_EX_INFO_STANDARD,
+                &mut data as *mut _ as *mut c_void,
+            )
+        };
+        if ok == 0 {
+            Err(io::Error::last_os_error())
+        } else {
+            let size = (u64::from(data.nFileSizeHigh) << 32) | u64::from(data.nFileSizeLow);
+            Ok((data.dwFileAttributes, size))
+        }
+    })
+}
+
 pub fn is_reparse_point(path: &Path) -> io::Result<bool> {
-    let wide = to_wide(path);
-    // SAFETY: `wide` is a NUL-terminated UTF-16 buffer alive for the call.
-    let attrs = unsafe { GetFileAttributesW(wide.as_ptr()) };
-    if attrs == INVALID_FILE_ATTRIBUTES {
-        return Err(io::Error::last_os_error());
-    }
-    Ok((attrs & FILE_ATTRIBUTE_REPARSE_POINT) != 0)
+    Ok((file_attributes(path)? & FILE_ATTRIBUTE_REPARSE_POINT) != 0)
 }
 
 /// Force-delete a file (or empty directory / symlink / junction) using POSIX

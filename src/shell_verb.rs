@@ -77,6 +77,7 @@ impl VerbKind {
 
 type Hresult = i32;
 type Ptr = *mut c_void;
+type DropResult = Rc<RefCell<Option<Result<Vec<PathBuf>, Hresult>>>>;
 
 #[repr(C)]
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -89,6 +90,7 @@ const IID_IDROP_TARGET: Guid = Guid(0x0000_0122, 0, 0, [0xC0, 0, 0, 0, 0, 0, 0, 
 const S_OK: Hresult = 0;
 const E_NOINTERFACE: Hresult = 0x8000_4002_u32 as i32;
 const E_POINTER: Hresult = 0x8000_4003_u32 as i32;
+const E_INVALIDARG: Hresult = 0x8007_0057_u32 as i32;
 const CLASS_E_NOAGGREGATION: Hresult = 0x8004_0110_u32 as i32;
 
 const COINIT_APARTMENTTHREADED: u32 = 0x2;
@@ -100,6 +102,7 @@ const DROPEFFECT_COPY: u32 = 1;
 const CF_HDROP: u16 = 15;
 const DVASPECT_CONTENT: u32 = 1;
 const TYMED_HGLOBAL: u32 = 1;
+const CFSTR_SHELLIDLIST: &[u16] = &[67, 70, 95, 83, 72, 69, 76, 76, 73, 68, 76, 73, 83, 84, 0];
 const WM_TIMER: u32 = 0x0113;
 
 #[repr(C)]
@@ -170,6 +173,12 @@ extern "system" {
     fn TranslateMessage(lp_msg: *const Msg) -> i32;
     fn DispatchMessageW(lp_msg: *const Msg) -> isize;
     fn PostQuitMessage(n_exit_code: i32);
+    fn RegisterClipboardFormatW(name: *const u16) -> u16;
+}
+
+#[link(name = "shell32")]
+extern "system" {
+    fn SHGetPathFromIDListW(pidl: Ptr, path: *mut u16) -> i32;
 }
 
 /// Parse a `CF_HDROP` (`DROPFILES` + double-NUL list) buffer into `PathBuf`s.
@@ -178,24 +187,97 @@ extern "system" {
 /// paths longer than `MAX_PATH`). Returns an empty `Vec` for `fWide == 0`
 /// (ANSI) or malformed/out-of-bounds headers.
 pub fn parse_hdrop(buf: &[u8]) -> Vec<PathBuf> {
+    parse_hdrop_checked(buf).unwrap_or_default()
+}
+
+unsafe fn shellidlist_paths(data_obj: Ptr) -> Option<Vec<PathBuf>> {
+    let format = RegisterClipboardFormatW(CFSTR_SHELLIDLIST.as_ptr());
+    if format == 0 {
+        return None;
+    }
+    let fmt = FormatEtc {
+        cf_format: format,
+        ptd: std::ptr::null_mut(),
+        dw_aspect: DVASPECT_CONTENT,
+        lindex: -1,
+        tymed: TYMED_HGLOBAL,
+    };
+    let mut medium = StgMedium {
+        tymed: 0,
+        union_ptr: std::ptr::null_mut(),
+        p_unk_for_release: std::ptr::null_mut(),
+    };
+    let vtbl = *(data_obj as *const *const usize);
+    let get_data: unsafe extern "system" fn(Ptr, *const FormatEtc, *mut StgMedium) -> Hresult =
+        std::mem::transmute_copy::<usize, _>(&*vtbl.add(3));
+    if get_data(data_obj, &fmt, &mut medium) < 0
+        || medium.tymed != TYMED_HGLOBAL
+        || medium.union_ptr.is_null()
+    {
+        return None;
+    }
+    let size = GlobalSize(medium.union_ptr);
+    let ptr = GlobalLock(medium.union_ptr) as *const u8;
+    let result = if !ptr.is_null() && size >= 4 {
+        let buf = std::slice::from_raw_parts(ptr, size);
+        let count = u32::from_le_bytes(buf[0..4].try_into().ok()?) as usize;
+        if count == 0 || count > 4096 || 4usize.checked_add(count.checked_mul(4)?)? > buf.len() {
+            None
+        } else {
+            let mut paths = Vec::with_capacity(count);
+            for i in 0..count {
+                let start = u32::from_le_bytes(buf[4 + i * 4..8 + i * 4].try_into().ok()?) as usize;
+                let end = if i + 1 < count {
+                    u32::from_le_bytes(buf[8 + i * 4..12 + i * 4].try_into().ok()?) as usize
+                } else {
+                    buf.len()
+                };
+                if start >= end || end > buf.len() {
+                    return None;
+                }
+                let mut wide = vec![0u16; 32768];
+                if SHGetPathFromIDListW(buf[start..].as_ptr() as Ptr, wide.as_mut_ptr()) != 0 {
+                    let len = wide.iter().position(|u| *u == 0).unwrap_or(wide.len());
+                    paths.push(PathBuf::from(OsString::from_wide(&wide[..len])));
+                }
+            }
+            (!paths.is_empty()).then_some(paths)
+        }
+    } else {
+        None
+    };
+    if !ptr.is_null() {
+        GlobalUnlock(medium.union_ptr);
+    }
+    ReleaseStgMedium(&mut medium);
+    result
+}
+
+fn parse_hdrop_checked(buf: &[u8]) -> Option<Vec<PathBuf>> {
     // DROPFILES: pFiles (u32), pt.x (i32), pt.y (i32), fNC (i32), fWide (i32) = 20 bytes.
     const HEADER_LEN: usize = 20;
     if buf.len() < HEADER_LEN {
-        return Vec::new();
+        return None;
     }
     let p_files = u32::from_le_bytes([buf[0], buf[1], buf[2], buf[3]]) as usize;
     let f_wide = i32::from_le_bytes([buf[16], buf[17], buf[18], buf[19]]);
-    if f_wide == 0 || p_files < HEADER_LEN || p_files >= buf.len() {
-        return Vec::new();
+    if f_wide == 0
+        || p_files < HEADER_LEN
+        || p_files >= buf.len()
+        || !(buf.len() - p_files).is_multiple_of(2)
+    {
+        return None;
     }
 
     let data = &buf[p_files..];
     let mut paths = Vec::new();
     let mut current: Vec<u16> = Vec::new();
+    let mut terminated = false;
     for pair in data.chunks_exact(2) {
         let unit = u16::from_le_bytes([pair[0], pair[1]]);
         if unit == 0 {
             if current.is_empty() {
+                terminated = true;
                 break;
             }
             paths.push(PathBuf::from(OsString::from_wide(&current)));
@@ -204,7 +286,10 @@ pub fn parse_hdrop(buf: &[u8]) -> Vec<PathBuf> {
             current.push(unit);
         }
     }
-    paths
+    if !terminated || paths.is_empty() {
+        return None;
+    }
+    Some(paths)
 }
 
 #[repr(C)]
@@ -222,7 +307,7 @@ struct DropTargetVtbl {
 struct DropTargetObj {
     vtbl: *const DropTargetVtbl,
     refs: AtomicU32,
-    result: Rc<RefCell<Option<Vec<PathBuf>>>>,
+    result: DropResult,
 }
 
 static DROP_TARGET_VTBL: DropTargetVtbl = DropTargetVtbl {
@@ -236,7 +321,7 @@ static DROP_TARGET_VTBL: DropTargetVtbl = DropTargetVtbl {
 };
 
 impl DropTargetObj {
-    fn new_com(result: Rc<RefCell<Option<Vec<PathBuf>>>>) -> Ptr {
+    fn new_com(result: DropResult) -> Ptr {
         let obj = Box::new(Self {
             vtbl: &DROP_TARGET_VTBL,
             refs: AtomicU32::new(1),
@@ -345,21 +430,53 @@ unsafe extern "system" fn drop_drop(
     let get_data: unsafe extern "system" fn(Ptr, *const FormatEtc, *mut StgMedium) -> Hresult =
         std::mem::transmute_copy::<usize, _>(&*vtbl.add(3));
     let hr = get_data(data_obj, &fmt, &mut medium);
-    if hr >= 0 && medium.tymed == TYMED_HGLOBAL && !medium.union_ptr.is_null() {
-        let size = GlobalSize(medium.union_ptr);
-        let ptr = GlobalLock(medium.union_ptr) as *const u8;
-        if !ptr.is_null() && size > 0 {
-            let slice = std::slice::from_raw_parts(ptr, size);
-            let paths = parse_hdrop(slice);
+    if hr < 0 {
+        if let Some(paths) = shellidlist_paths(data_obj) {
             let obj = &*(this as *const DropTargetObj);
-            *obj.result.borrow_mut() = Some(paths);
+            *obj.result.borrow_mut() = Some(Ok(paths));
+            PostQuitMessage(0);
+            return S_OK;
         }
-        if !ptr.is_null() {
-            GlobalUnlock(medium.union_ptr);
-        }
+        let obj = &*(this as *const DropTargetObj);
+        *obj.result.borrow_mut() = Some(Err(hr));
+        PostQuitMessage(0);
+        return hr;
+    }
+    if medium.tymed != TYMED_HGLOBAL || medium.union_ptr.is_null() {
         ReleaseStgMedium(&mut medium);
+        let obj = &*(this as *const DropTargetObj);
+        *obj.result.borrow_mut() = Some(Err(E_INVALIDARG));
+        PostQuitMessage(0);
+        return E_INVALIDARG;
     }
 
+    let size = GlobalSize(medium.union_ptr);
+    let ptr = GlobalLock(medium.union_ptr) as *const u8;
+    let parsed = if !ptr.is_null() && size > 0 {
+        let slice = std::slice::from_raw_parts(ptr, size);
+        parse_hdrop_checked(slice)
+    } else {
+        None
+    };
+    if !ptr.is_null() {
+        GlobalUnlock(medium.union_ptr);
+    }
+    ReleaseStgMedium(&mut medium);
+
+    let Some(paths) = parsed else {
+        if let Some(paths) = shellidlist_paths(data_obj) {
+            let obj = &*(this as *const DropTargetObj);
+            *obj.result.borrow_mut() = Some(Ok(paths));
+            PostQuitMessage(0);
+            return S_OK;
+        }
+        let obj = &*(this as *const DropTargetObj);
+        *obj.result.borrow_mut() = Some(Err(E_INVALIDARG));
+        PostQuitMessage(0);
+        return E_INVALIDARG;
+    };
+    let obj = &*(this as *const DropTargetObj);
+    *obj.result.borrow_mut() = Some(Ok(paths));
     PostQuitMessage(0);
     S_OK
 }
@@ -377,7 +494,7 @@ struct ClassFactoryVtbl {
 struct ClassFactoryObj {
     vtbl: *const ClassFactoryVtbl,
     refs: AtomicU32,
-    result: Rc<RefCell<Option<Vec<PathBuf>>>>,
+    result: DropResult,
 }
 
 static CLASS_FACTORY_VTBL: ClassFactoryVtbl = ClassFactoryVtbl {
@@ -389,7 +506,7 @@ static CLASS_FACTORY_VTBL: ClassFactoryVtbl = ClassFactoryVtbl {
 };
 
 impl ClassFactoryObj {
-    fn new_com(result: Rc<RefCell<Option<Vec<PathBuf>>>>) -> Ptr {
+    fn new_com(result: DropResult) -> Ptr {
         let obj = Box::new(Self {
             vtbl: &CLASS_FACTORY_VTBL,
             refs: AtomicU32::new(1),
@@ -486,7 +603,7 @@ pub fn serve_once(kind: VerbKind, wait: Duration) -> io::Result<Vec<PathBuf>> {
     }
     let _co = CoUninit;
 
-    let result: Rc<RefCell<Option<Vec<PathBuf>>>> = Rc::new(RefCell::new(None));
+    let result: DropResult = Rc::new(RefCell::new(None));
     let factory = ClassFactoryObj::new_com(Rc::clone(&result));
     let clsid = kind.clsid();
     let mut cookie: u32 = 0;
@@ -522,6 +639,9 @@ pub fn serve_once(kind: VerbKind, wait: Duration) -> io::Result<Vec<PathBuf>> {
     let wait_ms = wait.as_millis().clamp(1, u32::MAX as u128) as u32;
     // SAFETY: thread-level timer with null HWND.
     let timer_id = unsafe { SetTimer(std::ptr::null_mut(), 0, wait_ms, std::ptr::null_mut()) };
+    if timer_id == 0 {
+        return Err(io::Error::other("SetTimer failed"));
+    }
 
     let mut msg = Msg {
         hwnd: std::ptr::null_mut(),
@@ -535,7 +655,10 @@ pub fn serve_once(kind: VerbKind, wait: Duration) -> io::Result<Vec<PathBuf>> {
     loop {
         // SAFETY: valid Msg pointer, all messages for this thread.
         let ret = unsafe { GetMessageW(&mut msg, std::ptr::null_mut(), 0, 0) };
-        if ret <= 0 {
+        if ret < 0 {
+            return Err(io::Error::other("GetMessageW failed"));
+        }
+        if ret == 0 {
             break;
         }
         if msg.message == WM_TIMER && msg.hwnd.is_null() && msg.w_param == timer_id {
@@ -553,8 +676,15 @@ pub fn serve_once(kind: VerbKind, wait: Duration) -> io::Result<Vec<PathBuf>> {
         }
     }
 
-    let paths = result.borrow_mut().take().unwrap_or_default();
-    Ok(paths)
+    let outcome = result.borrow_mut().take();
+    match outcome {
+        Some(Ok(paths)) => Ok(paths),
+        Some(Err(hr)) => Err(io::Error::other(format!(
+            "Explorer selection rejected: {:#010x}",
+            hr as u32
+        ))),
+        None => Err(io::Error::other("Explorer did not provide a selection")),
+    }
 }
 
 #[cfg(test)]
@@ -633,8 +763,9 @@ mod tests {
     #[test]
     fn serve_once_times_out_without_drop() {
         let start = std::time::Instant::now();
-        let res = serve_once(VerbKind::Delete, Duration::from_millis(200)).unwrap();
-        assert!(res.is_empty());
+        let res = serve_once(VerbKind::Delete, Duration::from_millis(200));
+        assert!(res.is_err());
+        assert!(res.unwrap_err().to_string().contains("did not provide"));
         assert!(start.elapsed() < Duration::from_secs(2));
     }
 }

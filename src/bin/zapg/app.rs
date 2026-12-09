@@ -808,6 +808,45 @@ impl ZapApp {
         counts
     }
 
+    /// Aggregate the worker's real progress rather than treating every root as
+    /// one instant-completing unit. Bulk snapshots already represent the whole
+    /// selection; ordinary snapshots contribute their current fraction.
+    pub fn progress_fraction(&self) -> Option<f32> {
+        if self.items.is_empty() {
+            return None;
+        }
+        if let Some(snapshot) = self
+            .items
+            .iter()
+            .filter_map(|item| item.progress.as_ref())
+            .find(|p| p.bulk && p.length.is_some())
+        {
+            return Some(
+                (snapshot.position as f32 / snapshot.length.unwrap() as f32).clamp(0.0, 1.0),
+            );
+        }
+        let total = self.items.len() as f32;
+        let completed = self
+            .items
+            .iter()
+            .map(|item| match item.state {
+                ItemState::Done | ItemState::Failed(_) => 1.0,
+                ItemState::Running => item
+                    .progress
+                    .as_ref()
+                    .and_then(|p| {
+                        p.length
+                            .filter(|length| *length > 0)
+                            .map(|length| p.position as f32 / length as f32)
+                    })
+                    .unwrap_or(0.0)
+                    .clamp(0.0, 1.0),
+                ItemState::Pending => 0.0,
+            })
+            .sum::<f32>();
+        Some((completed / total).clamp(0.0, 1.0))
+    }
+
     pub fn poll_batch_session(&mut self) {
         if self.last_batch_poll.elapsed() < Duration::from_millis(250) {
             return;
@@ -1120,8 +1159,15 @@ fn run_mixed_bulk_gui(
 
     let mut failed: std::collections::HashMap<PathBuf, String> =
         summary.errors.into_iter().collect();
+    let mut partition_failed_events = Vec::new();
     for (p, err) in partition.failed {
-        failed.insert(p, err);
+        failed.insert(p.clone(), err.clone());
+        if let Some(&idx) = path_to_idx.get(p.as_path()) {
+            partition_failed_events.push((idx, Err(err)));
+        }
+    }
+    for chunk in partition_failed_events.chunks(1024) {
+        let _ = sender.send(WorkerEvent::BulkDone(chunk.to_vec()));
     }
 
     let mut bulk_done_events: Vec<(usize, Result<(), String>)> =

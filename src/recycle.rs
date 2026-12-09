@@ -79,28 +79,95 @@ const TSF_DELETE_RECYCLE_IF_POSSIBLE: u32 = 0x80;
 /// SIGDN_FILESYSPATH.
 const SIGDN_FILESYSPATH: u32 = 0x8005_8000;
 
-#[link(name = "ole32")]
-extern "system" {
-    fn CoInitializeEx(reserved: Ptr, flags: u32) -> Hresult;
-    fn CoUninitialize();
-    fn CoCreateInstance(
+struct ComApi {
+    co_initialize_ex: unsafe extern "system" fn(reserved: Ptr, flags: u32) -> Hresult,
+    co_uninitialize: unsafe extern "system" fn(),
+    co_create_instance: unsafe extern "system" fn(
         clsid: *const Guid,
         outer: Ptr,
         context: u32,
         iid: *const Guid,
         out: *mut Ptr,
-    ) -> Hresult;
-    fn CoTaskMemFree(pv: Ptr);
-}
-
-#[link(name = "shell32")]
-extern "system" {
-    fn SHCreateItemFromParsingName(
+    ) -> Hresult,
+    co_task_mem_free: unsafe extern "system" fn(pv: Ptr),
+    sh_create_item_from_parsing_name: unsafe extern "system" fn(
         path: *const u16,
         bind_ctx: Ptr,
         iid: *const Guid,
         out: *mut Ptr,
-    ) -> Hresult;
+    ) -> Hresult,
+}
+
+fn com_api() -> io::Result<&'static ComApi> {
+    use std::sync::OnceLock;
+    static API: OnceLock<Option<ComApi>> = OnceLock::new();
+    API.get_or_init(|| {
+        const OLE32: &[u16] = &[
+            b'o' as u16,
+            b'l' as u16,
+            b'e' as u16,
+            b'3' as u16,
+            b'2' as u16,
+            b'.' as u16,
+            b'd' as u16,
+            b'l' as u16,
+            b'l' as u16,
+            0,
+        ];
+        const SHELL32: &[u16] = &[
+            b's' as u16,
+            b'h' as u16,
+            b'e' as u16,
+            b'l' as u16,
+            b'l' as u16,
+            b'3' as u16,
+            b'2' as u16,
+            b'.' as u16,
+            b'd' as u16,
+            b'l' as u16,
+            b'l' as u16,
+            0,
+        ];
+        let ole32 = crate::winapi::load_dll(OLE32)?;
+        let shell32 = crate::winapi::load_dll(SHELL32)?;
+        let p_init = ole32.proc(b"CoInitializeEx\0")?;
+        let p_uninit = ole32.proc(b"CoUninitialize\0")?;
+        let p_create = ole32.proc(b"CoCreateInstance\0")?;
+        let p_free = ole32.proc(b"CoTaskMemFree\0")?;
+        let p_item = shell32.proc(b"SHCreateItemFromParsingName\0")?;
+        // SAFETY: function pointer signatures match Windows SDK definitions.
+        unsafe {
+            Some(ComApi {
+                co_initialize_ex: std::mem::transmute::<
+                    *const c_void,
+                    unsafe extern "system" fn(Ptr, u32) -> Hresult,
+                >(p_init),
+                co_uninitialize: std::mem::transmute::<*const c_void, unsafe extern "system" fn()>(
+                    p_uninit,
+                ),
+                co_create_instance: std::mem::transmute::<
+                    *const c_void,
+                    unsafe extern "system" fn(
+                        *const Guid,
+                        Ptr,
+                        u32,
+                        *const Guid,
+                        *mut Ptr,
+                    ) -> Hresult,
+                >(p_create),
+                co_task_mem_free: std::mem::transmute::<
+                    *const c_void,
+                    unsafe extern "system" fn(Ptr),
+                >(p_free),
+                sh_create_item_from_parsing_name: std::mem::transmute::<
+                    *const c_void,
+                    unsafe extern "system" fn(*const u16, Ptr, *const Guid, *mut Ptr) -> Hresult,
+                >(p_item),
+            })
+        }
+    })
+    .as_ref()
+    .ok_or_else(|| io::Error::other("failed to load Windows shell libraries"))
 }
 
 /// The error behind an HRESULT: Win32 codes keep their localized system
@@ -168,7 +235,9 @@ fn item_path(item: Ptr) -> Option<String> {
         }
         let len = (0..).take_while(|&i| *raw.add(i) != 0).count();
         let path = String::from_utf16_lossy(std::slice::from_raw_parts(raw, len));
-        CoTaskMemFree(raw as Ptr);
+        if let Ok(api) = com_api() {
+            (api.co_task_mem_free)(raw as Ptr);
+        }
         Some(path.to_lowercase())
     }
 }
@@ -473,21 +542,23 @@ fn run_on_sta(
     paths: &[PathBuf],
     progress: Option<&(dyn Fn(u64, u64) + Sync)>,
 ) -> io::Result<Vec<(usize, io::Error)>> {
+    let api = com_api()?;
     // SAFETY: plain COM initialization of this thread, balanced below.
     let hr = unsafe {
-        CoInitializeEx(
+        (api.co_initialize_ex)(
             std::ptr::null_mut(),
             COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE,
         )
     };
     check(hr)?;
-    let result = run_operation(paths, progress);
+    let result = run_operation(api, paths, progress);
     // SAFETY: matches the successful CoInitializeEx above.
-    unsafe { CoUninitialize() };
+    unsafe { (api.co_uninitialize)() };
     result
 }
 
 fn run_operation(
+    api: &ComApi,
     paths: &[PathBuf],
     progress: Option<&(dyn Fn(u64, u64) + Sync)>,
 ) -> io::Result<Vec<(usize, io::Error)>> {
@@ -508,7 +579,7 @@ fn run_operation(
     let mut raw: Ptr = std::ptr::null_mut();
     // SAFETY: valid CLSID/IID and out-pointer.
     check(unsafe {
-        CoCreateInstance(
+        (api.co_create_instance)(
             &CLSID_FILE_OPERATION,
             std::ptr::null_mut(),
             CLSCTX_INPROC_SERVER | CLSCTX_LOCAL_SERVER,
@@ -543,7 +614,7 @@ fn run_operation(
         for (index, path) in paths.iter().enumerate() {
             let wide: Vec<u16> = path.as_os_str().encode_wide().chain(Some(0)).collect();
             let mut item: Ptr = std::ptr::null_mut();
-            let hr = SHCreateItemFromParsingName(
+            let hr = (api.sh_create_item_from_parsing_name)(
                 wide.as_ptr(),
                 std::ptr::null_mut(),
                 &IID_ISHELL_ITEM,

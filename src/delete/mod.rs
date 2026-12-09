@@ -40,8 +40,10 @@ use retry::{delete_symlink_for, remove_dir_with_retry_impact};
 mod tests;
 
 pub use bulk::{
-    delete_file_roots_bulk, delete_file_roots_bulk_with_impact, delete_partitioned_files_bulk,
-    partition_roots, BulkDeleteSummary, FileRoot, RootKind, RootPartition,
+    delete_file_roots_bulk, delete_file_roots_bulk_with_impact, delete_partitioned_dirs_bulk,
+    delete_partitioned_dirs_bulk_with_progress, delete_partitioned_files_bulk,
+    delete_partitioned_files_bulk_with_progress, delete_roots_bulk, partition_roots,
+    partition_roots_no_size, BulkDeleteSummary, FileRoot, RootKind, RootPartition,
 };
 #[cfg(test)]
 pub use directory::delete_directory;
@@ -148,6 +150,16 @@ pub fn recycle_paths_validated(
     paths: &[std::path::PathBuf],
     allow_dangerous: bool,
 ) -> Vec<(std::path::PathBuf, io::Error)> {
+    recycle_paths_validated_with_progress(paths, allow_dangerous, None)
+}
+
+/// Validated batch recycle with optional per-item progress `(done, total)`.
+#[cfg(windows)]
+pub fn recycle_paths_validated_with_progress(
+    paths: &[std::path::PathBuf],
+    allow_dangerous: bool,
+    progress: Option<&(dyn Fn(u64, u64) + Sync)>,
+) -> Vec<(std::path::PathBuf, io::Error)> {
     let mut errors: Vec<(std::path::PathBuf, io::Error)> = Vec::new();
     let mut to_recycle: Vec<&std::path::PathBuf> = Vec::with_capacity(paths.len());
 
@@ -172,7 +184,7 @@ pub fn recycle_paths_validated(
         return errors;
     }
 
-    match crate::recycle::recycle_paths(&to_recycle, None) {
+    match crate::recycle::recycle_paths(&to_recycle, progress) {
         Ok(failures) => errors.extend(failures),
         // The operation could not even start: every path failed with it.
         Err(err) => {

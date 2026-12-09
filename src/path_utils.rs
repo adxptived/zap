@@ -12,8 +12,13 @@ pub fn progress_name(path: &Path) -> String {
 
 /// Deduplicate paths in-place, preserving first-occurrence order.
 pub fn dedup_paths(paths: &mut Vec<PathBuf>) {
-    let mut seen = HashSet::with_capacity(paths.len());
-    paths.retain(|path| seen.insert(path.clone()));
+    let mut seen: HashSet<&std::ffi::OsStr> = HashSet::with_capacity(paths.len());
+    let keep: Vec<bool> = paths
+        .iter()
+        .map(|path| seen.insert(path.as_os_str()))
+        .collect();
+    let mut iter = keep.into_iter();
+    paths.retain(|_| iter.next().unwrap_or(false));
 }
 
 /// Truncate a path string to `max_len` chars, prepending "..." if cut.

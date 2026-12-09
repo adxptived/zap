@@ -14,7 +14,7 @@ impl ZapRootView {
         let total = self.app.items.len().max(1);
         let done_total = counts.done.saturating_add(counts.failed);
         let fraction = if running {
-            (done_total as f32 / total as f32).clamp(0.0, 1.0)
+            self.app.progress_fraction().unwrap_or(0.0)
         } else {
             1.0
         };
@@ -203,8 +203,8 @@ impl ZapRootView {
             );
         }
 
-        // Freed space summary when completed cleanly
-        if !running && !self.app.dry_run && counts.failed == 0 {
+        // A recycle operation moves items; it does not free disk space.
+        if !running && !self.app.dry_run && counts.failed == 0 && !self.app.recycle {
             let freed = self
                 .app
                 .total_size

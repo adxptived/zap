@@ -141,8 +141,6 @@ pub fn yield_between_batches(impact: Impact) {
     let ms = impact.yield_delay_ms();
     if ms > 0 {
         std::thread::sleep(std::time::Duration::from_millis(ms));
-    } else {
-        std::thread::yield_now();
     }
 }
 

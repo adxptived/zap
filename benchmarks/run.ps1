@@ -1,14 +1,26 @@
 param(
     [Parameter(Mandatory=$true)][string]$ZapExe,
-    [ValidateSet('tree','explorer-files')][string]$Scenario = 'tree',
+    [ValidateSet('tree','cli-batches','explorer-files','shell-verb')][string]$Scenario = 'tree',
     [ValidateRange(1, 1000000)][int]$Count = 4000,
     [ValidateRange(1, 1000000)][int]$Files = 7400,
     [ValidateRange(1, 100)][int]$Runs = 3,
     [ValidateRange(0, 10485760)][int]$BytesPerFile = 0,
     [ValidateRange(1, 10000)][int]$Directories = 1,
     [ValidateSet('low','balanced','fast')][string[]]$Impact = @('low','balanced','fast'),
-    [switch]$DryRun
+    [switch]$DryRun,
+    [switch]$CollectWpr,
+    [string]$WprProfile = '',
+    [string]$WprOutputDirectory = ''
 )
+if ($Scenario -eq 'shell-verb' -and $DryRun) {
+    throw 'shell-verb is destructive and does not support -DryRun; use -Scenario tree for preview measurements.'
+}
+if ($CollectWpr -and -not (Get-Command wpr.exe -ErrorAction SilentlyContinue)) {
+    throw 'WPR collection requested, but wpr.exe is not available.'
+}
+if ($Scenario -eq 'shell-verb') {
+    throw 'shell-verb requires the Windows Explorer COM smoke harness; use -Scenario cli-batches until that harness is installed.'
+}
 $ErrorActionPreference = 'Stop'
 $exe = (Resolve-Path -LiteralPath $ZapExe).ProviderPath
 $repo = Split-Path $PSScriptRoot -Parent
@@ -59,6 +71,13 @@ if ($Scenario -eq 'explorer-files') {
 }
 
 $out = Join-Path (Get-Location) ('zap-benchmark-' + [Guid]::NewGuid().ToString('N') + '.csv')
+$rows = [System.Collections.Generic.List[object]]::new()
+function Get-Percentile([double[]]$Values, [double]$Percent) {
+  if (!$Values -or $Values.Count -eq 0) { return $null }
+  $sorted = @($Values | Sort-Object)
+  $rank = [math]::Ceiling($Percent * $sorted.Count)
+  return $sorted[[math]::Max(0, $rank - 1)]
+}
 $payload = New-Object byte[] $BytesPerFile
 [Random]::new(42).NextBytes($payload)
 for ($run = 0; $run -lt $Runs; $run++) {
@@ -93,17 +112,29 @@ for ($run = 0; $run -lt $Runs; $run++) {
       $correct = if ($DryRun) {
         @(Get-ChildItem -LiteralPath $root -Recurse -File).Count -eq $Files
       } else { !(Test-Path -LiteralPath $root) }
-      [pscustomobject]@{
-        version = $version.Trim(); commit = $commit; exe_sha256 = $hash; windows_build = $build
+      $row = [pscustomobject]@{
+        scenario = 'tree'; version = $version.Trim(); commit = $commit; exe_sha256 = $hash; windows_build = $build
         run = $run + 1; profile = $profile; mode = $mode; files = $Files; bytes_per_file = $BytesPerFile
         directories = $Directories; elapsed_ms = $sw.Elapsed.TotalMilliseconds; exit_code = $exitCode
         entries_per_sec = [math]::Round(($Files + $Directories) / $sw.Elapsed.TotalSeconds, 2)
         cpu_ms = $cpuMs; peak_rss_bytes = $peakRss; correct = $correct
-      } | Export-Csv -Append -NoTypeInformation -LiteralPath $out -Encoding utf8
+      }
+      $rows.Add($row)
+      $row | Export-Csv -Append -NoTypeInformation -LiteralPath $out -Encoding utf8
       if (!$correct -or $exitCode -ne 0) { throw 'Zap did not produce the expected benchmark result' }
     } finally {
       if (Test-Path -LiteralPath $root) { Remove-Item -LiteralPath $root -Recurse -Force }
     }
+  }
+}
+if ($rows.Count -gt 0) {
+  $groups = $rows | Group-Object scenario,profile,mode
+  foreach ($group in $groups) {
+    $samples = @($group.Group | Where-Object correct | ForEach-Object elapsed_ms)
+    [pscustomobject]@{
+      scenario = $group.Group[0].scenario; profile = $group.Group[0].profile; mode = $group.Group[0].mode
+      n = $samples.Count; p50_elapsed_ms = Get-Percentile $samples 0.50; p95_elapsed_ms = Get-Percentile $samples 0.95
+    } | Export-Csv -Append -NoTypeInformation -LiteralPath ($out -replace '\.csv$', '-summary.csv') -Encoding utf8
   }
 }
 Write-Output $out

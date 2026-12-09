@@ -150,6 +150,104 @@ pub(super) fn render_settings(ui: &mut egui::Ui, app: &mut ZapApp) {
             });
 
             ui.add_space(10.0);
+            section(ui, &pal, pick(lang, "Operation status", "Статус операции"));
+            ui.checkbox(
+                &mut draft.status.enabled,
+                pick(
+                    lang,
+                    "Show status window for Explorer operations",
+                    "Показывать окно статуса для операций Проводника",
+                ),
+            );
+            ui.add_enabled_ui(draft.status.enabled, |ui| {
+                ui.horizontal(|ui| {
+                    ui.label(pick(lang, "Placement", "Расположение"));
+                    egui::ComboBox::from_id_salt("status-placement")
+                        .selected_text(match draft.status.placement {
+                            zap::settings::StatusPlacement::BottomCenter => {
+                                pick(lang, "Bottom center", "Снизу по центру")
+                            }
+                            zap::settings::StatusPlacement::TopLeft => {
+                                pick(lang, "Top left", "Сверху слева")
+                            }
+                            zap::settings::StatusPlacement::TopRight => {
+                                pick(lang, "Top right", "Сверху справа")
+                            }
+                            zap::settings::StatusPlacement::BottomLeft => {
+                                pick(lang, "Bottom left", "Снизу слева")
+                            }
+                            zap::settings::StatusPlacement::BottomRight => {
+                                pick(lang, "Bottom right", "Снизу справа")
+                            }
+                            zap::settings::StatusPlacement::Custom => {
+                                pick(lang, "Custom", "Произвольное")
+                            }
+                        })
+                        .show_ui(ui, |ui| {
+                            for (placement, label) in [
+                                (
+                                    zap::settings::StatusPlacement::BottomCenter,
+                                    pick(lang, "Bottom center", "Снизу по центру"),
+                                ),
+                                (
+                                    zap::settings::StatusPlacement::TopLeft,
+                                    pick(lang, "Top left", "Сверху слева"),
+                                ),
+                                (
+                                    zap::settings::StatusPlacement::TopRight,
+                                    pick(lang, "Top right", "Сверху справа"),
+                                ),
+                                (
+                                    zap::settings::StatusPlacement::BottomLeft,
+                                    pick(lang, "Bottom left", "Снизу слева"),
+                                ),
+                                (
+                                    zap::settings::StatusPlacement::BottomRight,
+                                    pick(lang, "Bottom right", "Снизу справа"),
+                                ),
+                                (
+                                    zap::settings::StatusPlacement::Custom,
+                                    pick(lang, "Custom", "Произвольное"),
+                                ),
+                            ] {
+                                ui.selectable_value(&mut draft.status.placement, placement, label);
+                            }
+                        });
+                });
+                ui.horizontal(|ui| {
+                    ui.label(pick(lang, "Monitor", "Монитор"));
+                    ui.text_edit_singleline(&mut draft.status.monitor);
+                });
+                if draft.status.placement == zap::settings::StatusPlacement::Custom {
+                    ui.horizontal(|ui| {
+                        ui.label(pick(lang, "Position", "Позиция"));
+                        ui.add(egui::DragValue::new(&mut draft.status.x));
+                        ui.add(egui::DragValue::new(&mut draft.status.y));
+                    });
+                }
+                ui.horizontal(|ui| {
+                    if ui
+                        .button(pick(lang, "Reset position", "Сбросить позицию"))
+                        .clicked()
+                    {
+                        draft.status.placement = zap::settings::StatusPlacement::BottomCenter;
+                        draft.status.monitor = "invocation".to_owned();
+                        draft.status.x = 0;
+                        draft.status.y = 0;
+                    }
+                    ui.label(
+                        RichText::new(pick(
+                            lang,
+                            "Preview is non-destructive.",
+                            "Предпросмотр не удаляет файлы.",
+                        ))
+                        .small()
+                        .color(pal.muted),
+                    );
+                });
+            });
+
+            ui.add_space(10.0);
             section(ui, &pal, pick(lang, "Deletion dialog", "Окно удаления"));
             ui.label(
                 RichText::new(pick(lang, "Default action", "Действие по умолчанию"))

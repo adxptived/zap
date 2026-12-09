@@ -188,14 +188,24 @@ fn com_options(kind: zap::shell_verb::VerbKind, paths: Vec<PathBuf>) -> Option<c
 
 #[cfg(windows)]
 fn com_main(kind: zap::shell_verb::VerbKind) {
+    let run_id = zap::trace::operation_id();
+    zap::trace::stage(&run_id, "activation", &[("verb", kind.arg().to_owned())]);
     let Ok(paths) = zap::shell_verb::serve_once(kind, Duration::from_secs(60)) else {
+        zap::trace::stage(&run_id, "selection_rejected", &[]);
         return;
     };
+    zap::trace::stage(
+        &run_id,
+        "selection_received",
+        &[("count", paths.len().to_string())],
+    );
     if paths.is_empty() {
         return;
     }
     if let Some(options) = com_options(kind, paths) {
+        zap::trace::stage(&run_id, "worker_start", &[("mode", kind.arg().to_owned())]);
         run_worker(options);
+        zap::trace::stage(&run_id, "worker_finish", &[]);
     }
 }
 
@@ -225,10 +235,45 @@ fn run_worker_with_batch(mut options: cli::CliOptions, batch_run: Option<BatchRu
     }
 
     // Only the elected worker may create a Rayon pool, and only when needed.
-    let mut failures = run_silent_delete_collect(&options);
+    // The status store is deliberately created here, after batch leadership is
+    // known, so followers never create duplicate status windows.
+    let status_mode = if options.recycle {
+        zap::status::StatusMode::Recycle
+    } else if options.shred {
+        zap::status::StatusMode::Shred
+    } else if options.dry_run {
+        zap::status::StatusMode::Preview
+    } else {
+        zap::status::StatusMode::Delete
+    };
+    let status =
+        (!options.dry_run && settings.status.enabled && std::env::var_os("ZAP_HEADLESS").is_none())
+            .then(|| zap::status::StatusStore::new(status_mode, Some(options.paths.len() as u64)));
+    #[cfg(windows)]
+    if let Some(ref store) = status {
+        let _ = zap::status::native::spawn(store.clone(), &settings);
+    }
+    if let Some(ref store) = status {
+        store.update(|s| s.message = "Starting operation".to_owned());
+    }
+    let mut failures = run_silent_delete_collect_with_status(&options, status.as_ref());
 
     if let Some(run) = batch_run {
         failures.extend(drain_late_batch_paths(&options, run));
+    }
+    if let Some(ref store) = status {
+        store.update(|s| {
+            s.processed = options.paths.len() as u64;
+            s.failed = failures.len() as u64;
+            s.succeeded = s.processed.saturating_sub(s.failed);
+            s.message = if failures.is_empty() {
+                "Completed"
+            } else {
+                "Completed with errors"
+            }
+            .to_owned();
+        });
+        store.finish();
     }
 
     if settings.notify_failures && !options.dry_run && !failures.is_empty() {
@@ -329,12 +374,15 @@ fn should_parallelize_top_level(options: &cli::CliOptions) -> bool {
 
 #[cfg(test)]
 fn run_silent_delete(options: &cli::CliOptions) -> bool {
-    run_silent_delete_collect(options).is_empty()
+    run_silent_delete_collect_with_status(options, None).is_empty()
 }
 
 /// Delete, journal, and return the failed paths with their errors.
-fn run_silent_delete_collect(options: &cli::CliOptions) -> Vec<(PathBuf, String)> {
-    let outcomes = run_silent_delete_outcomes(options);
+fn run_silent_delete_collect_with_status(
+    options: &cli::CliOptions,
+    status: Option<&zap::status::StatusStore>,
+) -> Vec<(PathBuf, String)> {
+    let outcomes = run_silent_delete_outcomes(options, status);
     record_journal(options, &outcomes);
     outcomes
         .into_iter()
@@ -346,12 +394,28 @@ fn run_silent_delete_collect(options: &cli::CliOptions) -> Vec<(PathBuf, String)
 /// operation journal can record exactly what happened. This is the only
 /// deletion entry point in zapw — context-menu deletions were previously
 /// the one surface that never journaled.
-fn run_silent_delete_outcomes(options: &cli::CliOptions) -> Vec<PathOutcome> {
+fn run_silent_delete_outcomes(
+    options: &cli::CliOptions,
+    status: Option<&zap::status::StatusStore>,
+) -> Vec<PathOutcome> {
     // Recycle mode: one SHFileOperationW call for the whole batch — single
     // shell roundtrip and a single Explorer "Undo" entry.
     #[cfg(windows)]
     if options.recycle && !options.dry_run {
-        let errors = delete::recycle_paths_validated(&options.paths, false);
+        let recycle_callback = |done: u64, total: u64| {
+            if let Some(store) = status {
+                store.update(|s| {
+                    s.processed = done;
+                    s.total = Some(total);
+                    s.message = "Moving items to Recycle Bin".to_owned();
+                });
+            }
+        };
+        let errors = delete::recycle_paths_validated_with_progress(
+            &options.paths,
+            false,
+            status.map(|_| &recycle_callback as &(dyn Fn(u64, u64) + Sync)),
+        );
         let error_index: std::collections::HashMap<&Path, String> = errors
             .iter()
             .map(|(path, err)| (path.as_path(), err.to_string()))
@@ -374,7 +438,47 @@ fn run_silent_delete_outcomes(options: &cli::CliOptions) -> Vec<PathOutcome> {
             if !use_current_pool && options.paths.len() >= 64 {
                 zap::parallelism::init_global_pool_for(impact);
             }
-            let partition = delete::partition_roots(&options.paths);
+            #[cfg(windows)]
+            if !options.shred {
+                let partition = delete::partition_roots_no_size(&options.paths);
+                let callback = |done: u64| {
+                    if let Some(store) = status {
+                        store.update(|s| s.processed = done);
+                    }
+                };
+                let mut failures: std::collections::HashMap<PathBuf, String> =
+                    if partition.files.is_empty() {
+                        std::collections::HashMap::new()
+                    } else {
+                        delete::delete_partitioned_files_bulk_with_progress(
+                            &partition.files,
+                            false,
+                            false,
+                            None,
+                            impact,
+                            status.map(|_| &callback as &(dyn Fn(u64) + Sync)),
+                        )
+                        .errors
+                        .into_iter()
+                        .collect()
+                    };
+                for (path, err) in partition.failed {
+                    failures.insert(path, err);
+                }
+                for dir in partition.dirs {
+                    if let Err(err) =
+                        delete::delete_path(&dir, options.to_delete_options(true, false).silent())
+                    {
+                        failures.insert(dir, err.to_string());
+                    }
+                }
+                return options
+                    .paths
+                    .iter()
+                    .map(|path| (path.clone(), failures.get(path).cloned()))
+                    .collect();
+            }
+            let partition = delete::partition_roots_no_size(&options.paths);
             if !use_current_pool && (!partition.dirs.is_empty() || partition.files.len() >= 64) {
                 zap::parallelism::init_global_pool_for(impact);
             }
@@ -397,19 +501,21 @@ fn run_silent_delete_outcomes(options: &cli::CliOptions) -> Vec<PathOutcome> {
                 failures.insert(path, err);
             }
             if partition.dirs.len() >= 2 {
-                let dir_failures: Vec<(PathBuf, String)> = partition
-                    .dirs
-                    .par_iter()
-                    .filter_map(|dir| {
-                        if zap::stop::is_stop_requested() {
-                            return Some((dir.clone(), "cancelled by user".to_owned()));
-                        }
-                        delete::delete_path(dir, options.to_delete_options(true, false).silent())
-                            .err()
-                            .map(|err| (dir.clone(), err.to_string()))
-                    })
-                    .collect();
-                failures.extend(dir_failures);
+                let callback = |done: u64| {
+                    if let Some(store) = status {
+                        store.update(|s| s.processed = s.processed.saturating_add(done));
+                    }
+                };
+                let dir_failures = delete::delete_partitioned_dirs_bulk_with_progress(
+                    &partition.dirs,
+                    options.shred,
+                    false,
+                    impact,
+                    status.map(|_| &callback as &(dyn Fn(u64) + Sync)),
+                );
+                for (dir, err) in dir_failures {
+                    failures.insert(dir, err.to_string());
+                }
             } else if let Some(dir) = partition.dirs.first() {
                 if zap::stop::is_stop_requested() {
                     failures.insert(dir.clone(), "cancelled by user".to_owned());
@@ -603,7 +709,7 @@ fn drain_late_batch_paths(options: &cli::CliOptions, mut run: BatchRun) -> Vec<(
         let mut late_options = options.clone();
         late_options.paths = pending;
         late_options.batch = false;
-        failures.extend(run_silent_delete_collect(&late_options));
+        failures.extend(run_silent_delete_collect_with_status(&late_options, None));
     }
     failures
 }

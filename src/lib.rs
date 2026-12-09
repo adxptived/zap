@@ -17,7 +17,9 @@ pub mod settings;
 pub mod shell_verb;
 pub mod shred;
 pub mod size;
+pub mod status;
 pub mod stop;
+pub mod trace;
 #[cfg(windows)]
 mod tree_delete;
 #[cfg(windows)]

@@ -116,6 +116,23 @@ pub fn check_child(
     Ok(())
 }
 
+/// Returns `true` when it is guaranteed that NO direct non-reparse child of
+/// `canonical_parent` can be a filesystem root or a protected path.
+/// Callers can then skip per-child `join` + `is_protected_path` checks.
+#[cfg(windows)]
+pub fn children_cannot_be_protected(canonical_parent: &Path) -> bool {
+    #[cfg(test)]
+    if TEST_PROTECTED_PREFIX.lock().unwrap().is_some() {
+        return false;
+    }
+    children_cannot_be_protected_with(protected_config(), canonical_parent)
+}
+
+#[cfg(not(windows))]
+pub fn children_cannot_be_protected(_canonical_parent: &Path) -> bool {
+    false
+}
+
 #[cfg(test)]
 static TEST_PROTECTED_PREFIX: std::sync::Mutex<Option<PathBuf>> = std::sync::Mutex::new(None);
 
@@ -284,25 +301,78 @@ mod known_folders {
         &FAVORITES,
     ];
 
-    #[link(name = "shell32")]
-    extern "system" {
-        fn SHGetKnownFolderPath(
+    struct ShellKnownFolderApi {
+        sh_get_known_folder_path: unsafe extern "system" fn(
             id: *const Guid,
             flags: u32,
             token: *mut c_void,
             path: *mut *mut u16,
-        ) -> i32;
+        ) -> i32,
+        co_task_mem_free: unsafe extern "system" fn(pv: *mut c_void),
     }
-    #[link(name = "ole32")]
-    extern "system" {
-        fn CoTaskMemFree(pv: *mut c_void);
+
+    fn api() -> Option<&'static ShellKnownFolderApi> {
+        use std::sync::OnceLock;
+        static API: OnceLock<Option<ShellKnownFolderApi>> = OnceLock::new();
+        API.get_or_init(|| {
+            const SHELL32: &[u16] = &[
+                b's' as u16,
+                b'h' as u16,
+                b'e' as u16,
+                b'l' as u16,
+                b'l' as u16,
+                b'3' as u16,
+                b'2' as u16,
+                b'.' as u16,
+                b'd' as u16,
+                b'l' as u16,
+                b'l' as u16,
+                0,
+            ];
+            const OLE32: &[u16] = &[
+                b'o' as u16,
+                b'l' as u16,
+                b'e' as u16,
+                b'3' as u16,
+                b'2' as u16,
+                b'.' as u16,
+                b'd' as u16,
+                b'l' as u16,
+                b'l' as u16,
+                0,
+            ];
+            let shell32 = crate::winapi::load_dll(SHELL32)?;
+            let ole32 = crate::winapi::load_dll(OLE32)?;
+            let p_get = shell32.proc(b"SHGetKnownFolderPath\0")?;
+            let p_free = ole32.proc(b"CoTaskMemFree\0")?;
+            // SAFETY: function pointer signatures match Windows SDK definitions.
+            unsafe {
+                Some(ShellKnownFolderApi {
+                    sh_get_known_folder_path: std::mem::transmute::<
+                        *const c_void,
+                        unsafe extern "system" fn(
+                            *const Guid,
+                            u32,
+                            *mut c_void,
+                            *mut *mut u16,
+                        ) -> i32,
+                    >(p_get),
+                    co_task_mem_free: std::mem::transmute::<
+                        *const c_void,
+                        unsafe extern "system" fn(*mut c_void),
+                    >(p_free),
+                })
+            }
+        })
+        .as_ref()
     }
 
     /// Current location of a known folder, or `None` if it has none.
     pub fn path(id: &Guid) -> Option<String> {
+        let api = api()?;
         let mut raw: *mut u16 = std::ptr::null_mut();
         // SAFETY: valid GUID and out-pointer; no access token (current user).
-        let hr = unsafe { SHGetKnownFolderPath(id, 0, std::ptr::null_mut(), &mut raw) };
+        let hr = unsafe { (api.sh_get_known_folder_path)(id, 0, std::ptr::null_mut(), &mut raw) };
         let result = (hr >= 0 && !raw.is_null()).then(|| {
             // SAFETY: on success `raw` is a NUL-terminated UTF-16 string.
             unsafe {
@@ -311,9 +381,149 @@ mod known_folders {
             }
         });
         // SAFETY: the buffer must be freed whatever the result; null is fine.
-        unsafe { CoTaskMemFree(raw as *mut c_void) };
+        unsafe { (api.co_task_mem_free)(raw as *mut c_void) };
         result
     }
+}
+
+/// Read redirected/known user folders directly from the registry
+/// (`HKCU\...\User Shell Folders`) using `advapi32.dll` + `kernel32.dll` so
+/// normal deletions never trigger delay-loaded `shell32.dll`/`ole32.dll`.
+#[cfg(windows)]
+fn registry_user_shell_folders() -> Option<Vec<String>> {
+    use std::ffi::c_void;
+
+    type Hkey = *mut c_void;
+    const HKEY_CURRENT_USER: Hkey = -2_147_483_647isize as Hkey;
+    const KEY_READ: u32 = 0x0002_0019;
+    const REG_SZ: u32 = 1;
+    const REG_EXPAND_SZ: u32 = 2;
+    const ERROR_SUCCESS: i32 = 0;
+    const ERROR_MORE_DATA: i32 = 234;
+    const ERROR_NO_MORE_ITEMS: i32 = 259;
+
+    #[link(name = "advapi32")]
+    extern "system" {
+        fn RegOpenKeyExW(
+            hkey: Hkey,
+            sub_key: *const u16,
+            options: u32,
+            sam_desired: u32,
+            result: *mut Hkey,
+        ) -> i32;
+        fn RegEnumValueW(
+            hkey: Hkey,
+            index: u32,
+            value_name: *mut u16,
+            value_name_len: *mut u32,
+            reserved: *const u32,
+            value_type: *mut u32,
+            data: *mut u8,
+            data_len: *mut u32,
+        ) -> i32;
+        fn RegCloseKey(hkey: Hkey) -> i32;
+    }
+    extern "system" {
+        fn ExpandEnvironmentStringsW(src: *const u16, dst: *mut u16, size: u32) -> u32;
+    }
+
+    let subkey: Vec<u16> = r"Software\Microsoft\Windows\CurrentVersion\Explorer\User Shell Folders"
+        .encode_utf16()
+        .chain(std::iter::once(0))
+        .collect();
+    let mut hkey: Hkey = std::ptr::null_mut();
+    // SAFETY: `subkey` is NUL-terminated and outlives the call.
+    if unsafe { RegOpenKeyExW(HKEY_CURRENT_USER, subkey.as_ptr(), 0, KEY_READ, &mut hkey) }
+        != ERROR_SUCCESS
+    {
+        return None;
+    }
+
+    let mut folders = Vec::new();
+    let mut name_buf = [0u16; 260];
+    let mut data_buf = vec![0u8; 1024];
+    let mut index = 0u32;
+
+    loop {
+        let mut name_len = name_buf.len() as u32;
+        let mut data_len = data_buf.len() as u32;
+        let mut value_type = 0u32;
+        // SAFETY: buffers are valid and their capacities are passed via *_len.
+        let status = unsafe {
+            RegEnumValueW(
+                hkey,
+                index,
+                name_buf.as_mut_ptr(),
+                &mut name_len,
+                std::ptr::null(),
+                &mut value_type,
+                data_buf.as_mut_ptr(),
+                &mut data_len,
+            )
+        };
+        if status == ERROR_NO_MORE_ITEMS {
+            break;
+        }
+        if status == ERROR_MORE_DATA {
+            data_buf.resize(data_len as usize, 0);
+            continue;
+        }
+        index += 1;
+        if status != ERROR_SUCCESS || (value_type != REG_SZ && value_type != REG_EXPAND_SZ) {
+            continue;
+        }
+        let u16_len = (data_len as usize) / 2;
+        let mut wide: Vec<u16> = data_buf[..u16_len * 2]
+            .chunks_exact(2)
+            .map(|c| u16::from_le_bytes([c[0], c[1]]))
+            .collect();
+        while wide.last() == Some(&0) {
+            wide.pop();
+        }
+        if wide.is_empty() {
+            continue;
+        }
+        if value_type == REG_EXPAND_SZ {
+            wide.push(0);
+            let mut expanded = [0u16; 520];
+            // SAFETY: `wide` is NUL-terminated; `expanded` has capacity 520.
+            let needed = unsafe {
+                ExpandEnvironmentStringsW(
+                    wide.as_ptr(),
+                    expanded.as_mut_ptr(),
+                    expanded.len() as u32,
+                )
+            };
+            if needed > 0 && (needed as usize) <= expanded.len() {
+                let len = (needed as usize).saturating_sub(1);
+                let s = String::from_utf16_lossy(&expanded[..len]);
+                if !s.is_empty() {
+                    folders.push(s);
+                }
+                continue;
+            }
+            if needed > expanded.len() as u32 {
+                let mut big = vec![0u16; needed as usize];
+                let n2 =
+                    unsafe { ExpandEnvironmentStringsW(wide.as_ptr(), big.as_mut_ptr(), needed) };
+                if n2 > 0 && n2 <= needed {
+                    let s = String::from_utf16_lossy(&big[..(n2 as usize).saturating_sub(1)]);
+                    if !s.is_empty() {
+                        folders.push(s);
+                    }
+                }
+                continue;
+            }
+        }
+        let s = String::from_utf16_lossy(&wide);
+        if !s.is_empty() {
+            folders.push(s);
+        }
+    }
+
+    // SAFETY: `hkey` was opened by RegOpenKeyExW and is closed once.
+    unsafe { RegCloseKey(hkey) };
+    Some(folders)
 }
 
 #[cfg(windows)]
@@ -350,14 +560,18 @@ fn protected_config() -> &'static ProtectedConfig {
         let prefixes: Vec<String> = raw.iter().map(|s| s.to_lowercase()).collect();
 
         let profile = env::var("USERPROFILE").ok();
-        let extra = known_folders::ALL
-            .iter()
-            .filter_map(|id| known_folders::path(id))
-            .chain(
-                ["OneDrive", "OneDriveCommercial", "OneDriveConsumer"]
-                    .iter()
-                    .filter_map(|var| env::var(var).ok()),
-            );
+        let known: Vec<String> = match registry_user_shell_folders() {
+            Some(list) => list,
+            None => known_folders::ALL
+                .iter()
+                .filter_map(|id| known_folders::path(id))
+                .collect(),
+        };
+        let extra = known.into_iter().chain(
+            ["OneDrive", "OneDriveCommercial", "OneDriveConsumer"]
+                .iter()
+                .filter_map(|var| env::var(var).ok()),
+        );
         ProtectedConfig {
             prefixes,
             users_index,
@@ -396,6 +610,89 @@ fn components_ci_eq(a: &[u8], b: &[u8]) -> bool {
             _ => return false,
         }
     }
+}
+
+#[cfg(windows)]
+fn components_ci_is_strict_prefix(prefix: &[u8], full: &[u8]) -> bool {
+    let mut pi = prefix.split(|&c| c == b'\\').filter(|s| !s.is_empty());
+    let mut fi = full.split(|&c| c == b'\\').filter(|s| !s.is_empty());
+    loop {
+        match (pi.next(), fi.next()) {
+            (None, Some(_)) => return true,
+            (Some(a), Some(b)) if a.eq_ignore_ascii_case(b) => {}
+            _ => return false,
+        }
+    }
+}
+
+#[cfg(windows)]
+fn children_cannot_be_protected_with(cfg: &ProtectedConfig, canonical_parent: &Path) -> bool {
+    if canonical_parent.as_os_str().is_empty() {
+        return false;
+    }
+    let path_str = canonical_parent.to_string_lossy();
+    let mut pb_parent = path_str.as_bytes();
+    while pb_parent.last() == Some(&b'\\') {
+        pb_parent = &pb_parent[..pb_parent.len() - 1];
+    }
+    if pb_parent.is_empty() {
+        return false;
+    }
+
+    // Any exact protected folder strictly beneath `canonical_parent`?
+    if cfg.exact.iter().any(|folder| {
+        let fb = folder.as_bytes();
+        fb.len() > pb_parent.len()
+            && ascii_ci_starts_with(fb, pb_parent)
+            && fb[pb_parent.len()] == b'\\'
+    }) {
+        return false;
+    }
+
+    for (i, prefix) in cfg.prefixes.iter().enumerate() {
+        let pb = prefix.as_bytes();
+        let parent_is_prefix_of_pb = pb.len() > pb_parent.len()
+            && ascii_ci_starts_with(pb, pb_parent)
+            && pb[pb_parent.len()] == b'\\';
+        if parent_is_prefix_of_pb {
+            return false;
+        }
+        let parent_eq_pb = ascii_ci_eq(pb_parent, pb);
+        let parent_under_pb = pb_parent.len() > pb.len()
+            && ascii_ci_starts_with(pb_parent, pb)
+            && pb_parent[pb.len()] == b'\\';
+
+        if !parent_eq_pb && !parent_under_pb {
+            continue;
+        }
+
+        if i == cfg.users_index {
+            if parent_eq_pb {
+                return false; // child is Users\<name>
+            }
+            let rest = &pb_parent[pb.len() + 1..];
+            let mut comps = rest.split(|&b| b == b'\\').filter(|s| !s.is_empty());
+            if comps.next().is_none() {
+                return false;
+            }
+            let Some(first_rel) = comps.next() else {
+                return false; // Users\<name>: child is Users\<name>\<subdir>
+            };
+            let start = first_rel.as_ptr() as usize - rest.as_ptr() as usize;
+            let user_rel = &rest[start..];
+            if PROTECTED_USER_SUBDIRS
+                .iter()
+                .any(|dir| components_ci_is_strict_prefix(user_rel, dir.as_bytes()))
+            {
+                return false;
+            }
+            continue;
+        }
+
+        return false;
+    }
+
+    true
 }
 
 #[cfg(windows)]
@@ -762,6 +1059,18 @@ mod tests {
     }
 
     #[test]
+    #[cfg(windows)]
+    fn test_registry_user_shell_folders_finds_known_folders() {
+        let folders = registry_user_shell_folders().expect("User Shell Folders registry key");
+        assert!(!folders.is_empty());
+        let documents = known_folders::path(&known_folders::DOCUMENTS).expect("Documents");
+        assert!(
+            folders.iter().any(|f| f.eq_ignore_ascii_case(&documents)),
+            "Documents ({documents}) not found in {folders:?}"
+        );
+    }
+
+    #[test]
     fn test_unix_protection_rules() {
         let home = Some(Path::new("/home/bob"));
         let protected = |p: &str| is_protected_unix(Path::new(p), home);
@@ -807,5 +1116,57 @@ mod tests {
     fn test_delete_path_refuses_protected_path() {
         let canonical = PathBuf::from(r"C:\Windows");
         assert!(is_protected_path(&canonical));
+    }
+
+    #[test]
+    #[cfg(windows)]
+    fn test_children_cannot_be_protected() {
+        let cfg = ProtectedConfig {
+            prefixes: vec![
+                r"c:\windows".into(),
+                r"c:\program files".into(),
+                r"c:\users".into(),
+            ],
+            users_index: 2,
+            exact: exact_entries(Some(r"C:\Users\test"), [r"E:\Docs".to_string()]),
+        };
+        assert!(!children_cannot_be_protected_with(&cfg, Path::new(r"C:\")));
+        assert!(!children_cannot_be_protected_with(
+            &cfg,
+            Path::new(r"C:\Windows")
+        ));
+        assert!(!children_cannot_be_protected_with(
+            &cfg,
+            Path::new(r"C:\Users")
+        ));
+        assert!(!children_cannot_be_protected_with(
+            &cfg,
+            Path::new(r"C:\Users\test")
+        ));
+        assert!(!children_cannot_be_protected_with(
+            &cfg,
+            Path::new(r"C:\Users\test\AppData")
+        ));
+        assert!(!children_cannot_be_protected_with(
+            &cfg,
+            Path::new(r"C:\Users\test\AppData\Local")
+        ));
+        assert!(children_cannot_be_protected_with(
+            &cfg,
+            Path::new(r"C:\Users\test\AppData\Local\Temp")
+        ));
+        assert!(children_cannot_be_protected_with(
+            &cfg,
+            Path::new(r"C:\Users\test\Documents")
+        ));
+        assert!(children_cannot_be_protected_with(
+            &cfg,
+            Path::new(r"D:\work\tmp")
+        ));
+        assert!(!children_cannot_be_protected_with(&cfg, Path::new(r"E:\")));
+        assert!(children_cannot_be_protected_with(
+            &cfg,
+            Path::new(r"E:\Docs")
+        ));
     }
 }
