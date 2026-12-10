@@ -19,6 +19,7 @@ $BuildDir = if ($env:ZAP_BUILD_DIR) { $env:ZAP_BUILD_DIR } else { Join-Path $Roo
 $CargoTargetRoot = if ($env:CARGO_TARGET_DIR) { $env:CARGO_TARGET_DIR } else { Join-Path $Root "target" }
 $OptimizedTargetDir = Join-Path $CargoTargetRoot "release-optimized"
 $InstallerPath = Join-Path $DistDir "output\Zap-Setup.exe"
+$PortablePath = Join-Path $DistDir "output\Zap-Portable.zip"
 
 function Write-Step {
     param([string]$Message)
@@ -176,6 +177,19 @@ function Stage-Binaries {
     )
 }
 
+function Build-Portable {
+    Write-Step "Portable ZIP"
+    $PortableDir = Join-Path $BuildDir "portable"
+    Remove-Item -LiteralPath $PortableDir -Recurse -Force -ErrorAction SilentlyContinue
+    New-Item -ItemType Directory -Force -Path $PortableDir | Out-Null
+    foreach ($Name in @("zap.exe", "zapw.exe", "zapg.exe", "zapg.exe.manifest", "zapw.exe.manifest", "zap.ico")) {
+        Copy-RequiredFile (Join-Path $BinDir $Name) (Join-Path $PortableDir $Name)
+    }
+    if (Test-Path -LiteralPath $PortablePath) { Remove-Item -LiteralPath $PortablePath -Force }
+    Compress-Archive -Path (Join-Path $PortableDir "*") -DestinationPath $PortablePath -CompressionLevel Optimal
+    Require-File $PortablePath
+}
+
 function Build-Installer {
     Write-Step "Inno Setup installer"
     $InnoCompiler = Find-InnoCompiler
@@ -195,6 +209,7 @@ function Clean-Artifacts {
     Remove-Item -LiteralPath $BinDir -Recurse -Force -ErrorAction SilentlyContinue
     Remove-Item -LiteralPath $BuildDir -Recurse -Force -ErrorAction SilentlyContinue
     Remove-Item -LiteralPath (Join-Path $DistDir "output") -Recurse -Force -ErrorAction SilentlyContinue
+    Remove-Item -LiteralPath $PortablePath -Force -ErrorAction SilentlyContinue
 }
 
 Set-Location -LiteralPath $Root
@@ -212,10 +227,11 @@ try {
     if ($Lint) { Run-Lint }
     # Context-menu registration is built into zapg.exe; -PackageHelpers now only stages binaries.
     if ($PackageHelpers) { Stage-Binaries }
-    if ($Installer) { Build-Installer }
+    if ($Installer) { Build-Portable; Build-Installer }
     if ($Full) {
         Build-Optimized
         Stage-Binaries
+        Build-Portable
         Build-Installer
     }
 
