@@ -141,7 +141,7 @@ impl ZapRootView {
     }
 
     pub fn poll(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
-        let active = self.app.is_running()
+        let was_active = self.app.is_running()
             || self.app.total_size_calculating
             || self.app.batch_collecting.is_some()
             || self.app.batch_session.is_some();
@@ -166,13 +166,22 @@ impl ZapRootView {
             window.remove_window();
             return false;
         }
+        let now_active = self.app.is_running()
+            || self.app.total_size_calculating
+            || self.app.batch_collecting.is_some()
+            || self.app.batch_session.is_some();
         #[cfg(windows)]
-        if active {
+        if was_active || now_active {
             let total = self.app.items.len().max(1);
-            self.app
-                .update_taskbar(counts.done as f32 / total as f32, &counts);
+            let frac = self
+                .app
+                .progress_fraction()
+                .unwrap_or(counts.done as f32 / total as f32);
+            self.app.update_taskbar(frac, &counts);
         }
-        if active && self.last_poll_notify.elapsed() >= Duration::from_millis(33) {
+        if (was_active || now_active)
+            && self.last_poll_notify.elapsed() >= Duration::from_millis(33)
+        {
             self.last_poll_notify = Instant::now();
             cx.notify();
         }
@@ -350,6 +359,8 @@ impl ZapRootView {
                 AppScreen::Queue | AppScreen::Done => {
                     self.app.clear_items();
                     self.selected_index = None;
+                    #[cfg(windows)]
+                    self.app.update_taskbar(0.0, &self.app.status_counts());
                 }
                 AppScreen::Idle => {
                     self.close_or_prompt(window);
@@ -487,6 +498,40 @@ impl Render for ZapRootView {
                 }
             }))
             .child(render_titlebar(&theme))
+            .when(self.action_error.is_some(), |el| {
+                let message = self.action_error.clone().unwrap_or_default();
+                el.child(
+                    div()
+                        .id("action-error-banner")
+                        .mx_3()
+                        .mt_2()
+                        .p_2()
+                        .rounded(theme.radius_sm)
+                        .bg(theme.danger.opacity(0.12))
+                        .border_1()
+                        .border_color(theme.danger.opacity(0.35))
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .gap_2()
+                        .child(
+                            div()
+                                .flex_1()
+                                .text_size(px(12.))
+                                .text_color(theme.danger)
+                                .child(message),
+                        )
+                        .child(
+                            Button::new("dismiss-action-error", self.tr("Dismiss", "Закрыть"))
+                                .variant(ButtonVariant::Ghost)
+                                .compact(true)
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.action_error = None;
+                                    cx.notify();
+                                })),
+                        ),
+                )
+            })
             .child(
                 div()
                     .id("zap-body")

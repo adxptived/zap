@@ -77,7 +77,7 @@ pub fn reset() {
 /// stop/pause flags. Every such test (in any module) must hold this lock —
 /// the default parallel test runner would otherwise let one test's flag
 /// changes cancel another test's deletions mid-run.
-#[cfg(test)]
+#[allow(dead_code)]
 pub static TEST_FLAG_SERIAL: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
 #[cfg(test)]

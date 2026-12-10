@@ -25,6 +25,7 @@ fn delete_entry(
 // Shared helpers used by both pipeline and filtered paths
 // ---------------------------------------------------------------------------
 
+#[allow(clippy::too_many_arguments)]
 #[inline]
 fn process_file_batch(
     chunk: &[ScannedEntry],
@@ -33,6 +34,7 @@ fn process_file_batch(
     failures: &Mutex<Vec<DeletionFailure>>,
     bar: Option<&ProgressBar>,
     processed_count: Option<&AtomicU64>,
+    progress: Option<&(dyn Fn(u64) + Send + Sync)>,
     impact: crate::parallelism::Impact,
 ) {
     // Honour pause and Ctrl+C between batches so huge deletions pause/stop
@@ -58,17 +60,23 @@ fn process_file_batch(
         b.inc(processed);
     }
     if let Some(count) = processed_count {
-        count.fetch_add(processed, Ordering::Relaxed);
+        let total = count.fetch_add(processed, Ordering::Relaxed) + processed;
+        if let Some(cb) = progress {
+            cb(total);
+        }
     }
 }
 
 /// `keep_non_empty`: a filtered run deliberately leaves files behind, so a
 /// directory that still holds them is kept, not reported as a failure.
+#[allow(clippy::too_many_arguments)]
 fn delete_dir_batches(
     batches: &[crate::scan::DirBatch],
     error_count: &AtomicU64,
     failures: &Mutex<Vec<DeletionFailure>>,
     bar: Option<&ProgressBar>,
+    processed_count: Option<&AtomicU64>,
+    progress: Option<&(dyn Fn(u64) + Send + Sync)>,
     keep_non_empty: bool,
     impact: crate::parallelism::Impact,
 ) {
@@ -94,8 +102,15 @@ fn delete_dir_batches(
                     }
                 }
             }
+            let chunk_len = chunk.len() as u64;
             if let Some(b) = bar {
-                b.inc(chunk.len() as u64);
+                b.inc(chunk_len);
+            }
+            if let Some(count) = processed_count {
+                let total = count.fetch_add(chunk_len, Ordering::Relaxed) + chunk_len;
+                if let Some(cb) = progress {
+                    cb(total);
+                }
             }
         });
     }
@@ -176,6 +191,7 @@ impl crate::tree_delete::FailureSink for CountingSink<'_> {
 fn delete_directory_fast(
     path: &Path,
     bar: Option<ProgressBar>,
+    progress: Option<Arc<dyn Fn(u64) + Send + Sync>>,
     shred: bool,
     impact: crate::parallelism::Impact,
 ) -> io::Result<()> {
@@ -197,31 +213,43 @@ fn delete_directory_fast(
         errors: &errors,
         failures: &failures,
     };
+    let has_progress = bar.is_some() || progress.is_some();
     let progress_bar = bar.clone();
+    let progress_cb = progress;
     let on_progress = move |removed: u64| {
         if let Some(ref b) = progress_bar {
             b.set_position(removed);
         }
+        if let Some(ref cb) = progress_cb {
+            cb(removed);
+        }
     };
-    let deleter = crate::tree_delete::TreeDeleter::new(
-        shred,
-        impact,
-        &sink,
-        bar.as_ref().map(|_| &on_progress as &(dyn Fn(u64) + Sync)),
-    );
-    deleter.clear(&root);
-    if let Some(ref b) = bar {
-        b.set_position(deleter.removed.load(Ordering::Relaxed));
+    let final_removed = {
+        let deleter = crate::tree_delete::TreeDeleter::new(
+            shred,
+            impact,
+            &sink,
+            has_progress.then_some(&on_progress as &(dyn Fn(u64) + Sync)),
+        );
+        deleter.clear(&root);
+        deleter.removed.load(Ordering::Relaxed)
+    };
+    if has_progress {
+        on_progress(final_removed);
     }
 
-    finalize(
+    let res = finalize(
         path,
         errors.load(Ordering::Relaxed),
         &failures,
         bar,
         false,
         impact,
-    )
+    );
+    if res.is_ok() && has_progress {
+        on_progress(final_removed.saturating_add(1));
+    }
+    res
 }
 
 // ---------------------------------------------------------------------------
@@ -232,6 +260,7 @@ fn delete_directory_fast(
 fn delete_directory_pipeline(
     path: &Path,
     bar: Option<ProgressBar>,
+    progress: Option<Arc<dyn Fn(u64) + Send + Sync>>,
     shred: bool,
     impact: crate::parallelism::Impact,
 ) -> io::Result<()> {
@@ -297,6 +326,7 @@ fn delete_directory_pipeline(
     // overlaps with the scan (true pipelining). `par_bridge` keeps all
     // workers busy while the scan thread is still producing entries.
     let file_done_for_workers = Arc::clone(&file_done);
+    let progress_ref = progress.as_deref();
     batch_rx.into_iter().par_bridge().for_each(|batch| {
         // Files are deleted while the scan bar is still active, so don't
         // touch the bar here — its position tracks scanned entries.
@@ -307,6 +337,7 @@ fn delete_directory_pipeline(
             &failures,
             None,
             Some(file_done_for_workers.as_ref()),
+            progress_ref,
             impact,
         );
         crate::parallelism::yield_between_batches(impact);
@@ -346,18 +377,26 @@ fn delete_directory_pipeline(
         &dir_errors,
         &failures,
         bar.as_ref(),
+        Some(file_done.as_ref()),
+        progress_ref,
         file_errors.load(Ordering::Relaxed) > 0,
         impact,
     );
 
-    finalize(
+    let res = finalize(
         path,
         file_errors.load(Ordering::Relaxed) + dir_errors.load(Ordering::Relaxed),
         &failures,
         bar,
         false,
         impact,
-    )
+    );
+    if res.is_ok() {
+        if let Some(cb) = progress_ref {
+            cb(file_done.load(Ordering::Relaxed).saturating_add(1));
+        }
+    }
+    res
 }
 
 // ---------------------------------------------------------------------------
@@ -367,6 +406,7 @@ fn delete_directory_pipeline(
 fn delete_directory_filtered(
     path: &Path,
     bar: Option<ProgressBar>,
+    progress: Option<Arc<dyn Fn(u64) + Send + Sync>>,
     filter: &FilterConfig,
     shred: bool,
     impact: crate::parallelism::Impact,
@@ -392,6 +432,8 @@ fn delete_directory_filtered(
 
     let file_errors = AtomicU64::new(0);
     let failures = Mutex::new(Vec::<DeletionFailure>::new());
+    let processed_count = AtomicU64::new(0);
+    let progress_ref = progress.as_deref();
 
     let cs = chunk_size(plan.files_and_links.len().max(1));
     plan.files_and_links.par_chunks(cs).for_each(|chunk| {
@@ -401,7 +443,8 @@ fn delete_directory_filtered(
             &file_errors,
             &failures,
             bar.as_ref(),
-            None,
+            Some(&processed_count),
+            progress_ref,
             impact,
         );
     });
@@ -416,18 +459,26 @@ fn delete_directory_filtered(
         &dir_errors,
         &failures,
         bar.as_ref(),
+        Some(&processed_count),
+        progress_ref,
         true,
         impact,
     );
 
-    finalize(
+    let res = finalize(
         path,
         file_errors.load(Ordering::Relaxed) + dir_errors.load(Ordering::Relaxed),
         &failures,
         bar,
         true,
         impact,
-    )
+    );
+    if res.is_ok() {
+        if let Some(cb) = progress_ref {
+            cb(processed_count.load(Ordering::Relaxed).saturating_add(1));
+        }
+    }
+    res
 }
 
 // ---------------------------------------------------------------------------
@@ -438,6 +489,7 @@ fn delete_directory_pool_inner(
     path: &Path,
     silent: bool,
     external_bar: Option<ProgressBar>,
+    progress: Option<Arc<dyn Fn(u64) + Send + Sync>>,
     filter: &FilterConfig,
     shred: bool,
     impact: crate::parallelism::Impact,
@@ -465,19 +517,21 @@ fn delete_directory_pool_inner(
 
     if filter.is_empty() {
         #[cfg(windows)]
-        return delete_directory_fast(path, bar, shred, impact);
+        return delete_directory_fast(path, bar, progress, shred, impact);
         #[cfg(not(windows))]
-        delete_directory_pipeline(path, bar, shred, impact)
+        delete_directory_pipeline(path, bar, progress, shred, impact)
     } else {
-        delete_directory_filtered(path, bar, filter, shred, impact)
+        delete_directory_filtered(path, bar, progress, filter, shred, impact)
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(super) fn delete_directory_inner(
     path: &Path,
     threads: Option<usize>,
     silent: bool,
     external_bar: Option<ProgressBar>,
+    progress: Option<Arc<dyn Fn(u64) + Send + Sync>>,
     filter: &FilterConfig,
     shred: bool,
     impact: crate::parallelism::Impact,
@@ -494,10 +548,10 @@ pub(super) fn delete_directory_inner(
         let pool = crate::parallelism::deletion_pool(Some(workers), impact)
             .map_err(|err| io::Error::other(err.to_string()))?;
         return pool.install(|| {
-            delete_directory_pool_inner(path, silent, external_bar, filter, shred, impact)
+            delete_directory_pool_inner(path, silent, external_bar, progress, filter, shred, impact)
         });
     }
-    delete_directory_pool_inner(path, silent, external_bar, filter, shred, impact)
+    delete_directory_pool_inner(path, silent, external_bar, progress, filter, shred, impact)
 }
 
 #[cfg(test)]
@@ -506,6 +560,7 @@ pub fn delete_directory(path: &Path, threads: Option<usize>) -> io::Result<()> {
         path,
         threads,
         false,
+        None,
         None,
         &FilterConfig::default(),
         false,

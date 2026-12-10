@@ -1,0 +1,11 @@
+[package]
+name = "zap_shell"
+version = "1.4.0"
+edition = "2021"
+rust-version = "1.87"
+license = "Apache-2.0"
+publish = false
+
+[lib]
+name = "zap_shell"
+crate-type = ["cdylib", "rlib"]

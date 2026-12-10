@@ -214,6 +214,27 @@ impl ZapRootView {
             ],
         );
 
+        use zap::settings::StatusPlacement::*;
+        let placements = [
+            BottomCenter,
+            TopLeft,
+            TopRight,
+            BottomLeft,
+            BottomRight,
+            Custom,
+        ];
+        let positions = [
+            self.tr("Bottom center", "Снизу по центру"),
+            self.tr("Top left", "Слева сверху"),
+            self.tr("Top right", "Справа сверху"),
+            self.tr("Bottom left", "Слева снизу"),
+            self.tr("Bottom right", "Справа снизу"),
+            self.tr("Custom (INI)", "Своя (INI)"),
+        ];
+        let pos = placements
+            .iter()
+            .position(|p| *p == draft.status.placement)
+            .unwrap_or(0);
         let behavior_card = section_card(
             theme,
             self.tr("Behavior", "Поведение"),
@@ -241,10 +262,46 @@ impl ZapRootView {
                 )
                 .into_any_element(),
                 SettingRow::new(
+                    self.tr("Status position", "Положение плашки"),
+                    Button::new("hud-position", positions[pos])
+                        .variant(ButtonVariant::Secondary)
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.app.settings_draft.status.placement =
+                                placements[(pos + 1) % placements.len()];
+                            this.app.save_settings_immediate(false);
+                            cx.notify();
+                        })),
+                )
+                .into_any_element(),
+                SettingRow::new(
+                    self.tr("Hide after (seconds)", "Скрывать через (секунды)"),
+                    Stepper::new("hud-time", draft.status.dwell_seconds as usize, 1, 30).on_change(
+                        cx.listener(|this, delta, _, cx| {
+                            let status = &mut this.app.settings_draft.status;
+                            status.dwell_seconds =
+                                (status.dwell_seconds as i32 + *delta as i32).clamp(1, 30) as u8;
+                            this.app.save_settings_immediate(false);
+                            cx.notify();
+                        }),
+                    ),
+                )
+                .into_any_element(),
+                SettingRow::new(
                     self.tr("Record journal", "Вести журнал"),
                     Switch::new("sw-journal", draft.journal).on_toggle(cx.listener(
                         |this, _, _, cx| {
                             this.app.settings_draft.journal ^= true;
+                            this.app.save_settings_immediate(false);
+                            cx.notify();
+                        },
+                    )),
+                )
+                .into_any_element(),
+                SettingRow::new(
+                    self.tr("Ignore individual errors", "Игнорировать отдельные ошибки"),
+                    Switch::new("sw-ignore-errors", draft.ignore_errors).on_toggle(cx.listener(
+                        |this, _, _, cx| {
+                            this.app.settings_draft.ignore_errors ^= true;
                             this.app.save_settings_immediate(false);
                             cx.notify();
                         },

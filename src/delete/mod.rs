@@ -89,6 +89,7 @@ pub struct DeleteOptions {
     pub impact: crate::parallelism::Impact,
     pub silent: bool,
     pub bar: Option<ProgressBar>,
+    pub progress: Option<Arc<dyn Fn(u64) + Send + Sync>>,
     pub allow_dangerous: bool,
     pub filter: FilterConfig,
     pub shred: bool,
@@ -111,6 +112,10 @@ impl DeleteOptions {
     }
     pub fn with_bar(mut self, bar: ProgressBar) -> Self {
         self.bar = Some(bar);
+        self
+    }
+    pub fn with_progress(mut self, progress: Arc<dyn Fn(u64) + Send + Sync>) -> Self {
+        self.progress = Some(progress);
         self
     }
     pub fn allow_dangerous(mut self) -> Self {
@@ -260,6 +265,7 @@ fn delete_path_inner(path: &Path, opts: DeleteOptions) -> io::Result<()> {
             opts.threads,
             opts.silent,
             opts.bar,
+            opts.progress,
             &opts.filter,
             opts.shred,
             opts.impact,

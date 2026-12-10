@@ -61,7 +61,7 @@ fn remove_with_recovery(
     is_dir: bool,
     impact: Impact,
 ) -> io::Result<()> {
-    already_absent(retry_transient(impact, || {
+    let result = already_absent(retry_transient(impact, || {
         let err = match op(path) {
             Err(err) if err.kind() == io::ErrorKind::PermissionDenied => err,
             other => return other,
@@ -84,7 +84,17 @@ fn remove_with_recovery(
         set_writable(path)?;
         deletion_checkpoint()?;
         op(path)
-    }))
+    }));
+    #[cfg(windows)]
+    if result
+        .as_ref()
+        .is_err_and(|err| err.kind() == io::ErrorKind::PermissionDenied)
+    {
+        // The POSIX disposition path can remove entries when the parent ACL
+        // prevents the ordinary Win32 remove call from changing attributes.
+        return already_absent(crate::winapi::force_delete(path));
+    }
+    result
 }
 
 pub fn remove_file_with_retry(path: &Path) -> io::Result<()> {
@@ -122,10 +132,19 @@ pub(super) fn delete_symlink_for(path: &Path, impact: Impact) -> io::Result<()> 
             use std::os::windows::fs::MetadataExt;
             let attrs = meta.file_attributes();
             if attrs & crate::winapi::FILE_ATTRIBUTE_REPARSE_POINT != 0 {
-                return if attrs & crate::winapi::FILE_ATTRIBUTE_DIRECTORY != 0 {
-                    std::fs::remove_dir(path)
-                } else {
-                    std::fs::remove_file(path)
+                let remove = || {
+                    if attrs & crate::winapi::FILE_ATTRIBUTE_DIRECTORY != 0 {
+                        std::fs::remove_dir(path)
+                    } else {
+                        std::fs::remove_file(path)
+                    }
+                };
+                return match remove() {
+                    Err(err) if err.kind() == io::ErrorKind::PermissionDenied => {
+                        set_writable(path)?;
+                        remove()
+                    }
+                    result => result,
                 };
             }
         }

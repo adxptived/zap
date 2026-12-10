@@ -811,19 +811,10 @@ impl ZapApp {
     /// Aggregate the worker's real progress rather than treating every root as
     /// one instant-completing unit. Bulk snapshots already represent the whole
     /// selection; ordinary snapshots contribute their current fraction.
+    #[cfg_attr(not(all(windows, feature = "gpui")), allow(dead_code))]
     pub fn progress_fraction(&self) -> Option<f32> {
         if self.items.is_empty() {
             return None;
-        }
-        if let Some(snapshot) = self
-            .items
-            .iter()
-            .filter_map(|item| item.progress.as_ref())
-            .find(|p| p.bulk && p.length.is_some())
-        {
-            return Some(
-                (snapshot.position as f32 / snapshot.length.unwrap() as f32).clamp(0.0, 1.0),
-            );
         }
         let total = self.items.len() as f32;
         let completed = self

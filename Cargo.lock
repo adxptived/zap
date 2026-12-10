@@ -7731,6 +7731,10 @@ dependencies = [
 ]
 
 [[package]]
+name = "zap_shell"
+version = "1.4.0"
+
+[[package]]
 name = "zapg"
 version = "1.4.0"
 dependencies = [

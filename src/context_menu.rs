@@ -1,9 +1,10 @@
 //! Explorer context-menu registration (per user, `HKCU\Software\Classes`).
 //!
-//! The menu is built from [`Settings`]: submenu or flat layout, icons on or
-//! off, which actions appear, Shift-only, and the label language. Applying
-//! settings always removes every key Zap has ever registered first, so
-//! switching layouts never leaves stale entries behind.
+//! File and folder selections are served by the in-process COM shell extension
+//! `zap_shell.dll` (`IShellExtInit` + `IContextMenu`) registered under `*` and
+//! `Directory`, bypassing Windows' 100-item limit on static `SubCommands` verbs.
+//! Applying settings removes every legacy and current key first so switching
+//! modes or upgrading never leaves stale entries behind.
 //!
 //! Safety: the folder-background entry targets the folder being viewed, so
 //! it only ever opens the confirmation dialog — never a silent delete.
@@ -12,27 +13,28 @@ use crate::settings::{Language, MenuLayout, Settings};
 use std::path::{Path, PathBuf};
 
 pub const CLASSES: &str = r"Software\Classes";
-const OBJECT_SHELL: &str = r"AllFilesystemObjects\shell";
 const BACKGROUND_SHELL: &str = r"Directory\Background\shell";
 #[cfg_attr(not(windows), allow(dead_code))]
 const EXPLORER_KEY: &str = r"Software\Microsoft\Windows\CurrentVersion\Explorer";
-/// `ECF_SEPARATORBEFORE`: draw a separator above the entry.
-const SEPARATOR_BEFORE: u32 = 0x20;
 
-const CLSID_DIALOG: &str = "{2A7821B3-9307-4DBB-9AF0-F2716E22B637}";
-const CLSID_RECYCLE: &str = "{B677B570-29D2-4BD8-91F6-4895E54DAAB8}";
-const CLSID_DELETE: &str = "{8BBF7D6E-160A-4099-B3A3-9A74277386F7}";
-const COM_SERVER_FLAG: &str = "--com-server";
+pub const CLSID_SHELL_EXT: &str = "{9B4C2E1A-7F3D-4A8B-B62E-5C1D8E4A9F30}";
+const STAR_HANDLER: &str = r"*\shellex\ContextMenuHandlers\Zap";
+const DIR_HANDLER: &str = r"Directory\shellex\ContextMenuHandlers\Zap";
+const ALL_OBJ_HANDLER: &str = r"AllFilesystemObjects\shellex\ContextMenuHandlers\Zap";
 
 /// Every key Zap (or its predecessor turbo-delete) may have created,
 /// relative to `HKCU\Software\Classes`.
 #[cfg_attr(not(windows), allow(dead_code))]
 const ALL_KNOWN_KEYS: &[&str] = &[
+    STAR_HANDLER,
+    DIR_HANDLER,
+    ALL_OBJ_HANDLER,
+    r"CLSID\{9B4C2E1A-7F3D-4A8B-B62E-5C1D8E4A9F30}",
+    r"Directory\Background\shell\zap",
     r"AllFilesystemObjects\shell\zap",
     r"AllFilesystemObjects\shell\zap-1-dialog",
     r"AllFilesystemObjects\shell\zap-2-recycle",
     r"AllFilesystemObjects\shell\zap-3-delete",
-    r"Directory\Background\shell\zap",
     r"Directory\shell\zap",
     r"*\shell\zap",
     r"Directory\shell\turbo-delete",
@@ -70,28 +72,26 @@ impl KeySpec {
             .push((name.to_owned(), RegValue::Str(value.into())));
         self
     }
-
-    fn dword(mut self, name: &str, value: u32) -> Self {
-        self.values.push((name.to_owned(), RegValue::Dword(value)));
-        self
-    }
 }
 
-/// Executables the menu commands point at.
+/// Executables and shell extension DLL the menu registrations point at.
 #[derive(Clone, Debug)]
 pub struct MenuTargets {
     pub zapg: PathBuf,
+    #[cfg_attr(not(windows), allow(dead_code))]
     pub zapw: PathBuf,
+    pub zap_shell: PathBuf,
 }
 
 impl MenuTargets {
-    /// `zapg.exe` / `zapw.exe` next to the running executable.
+    /// `zapg.exe`, `zapw.exe`, and `zap_shell.dll` next to the running executable.
     pub fn beside_current_exe() -> std::io::Result<Self> {
         let exe = std::env::current_exe()?;
         let dir = exe.parent().unwrap_or(Path::new("."));
         Ok(Self {
             zapg: dir.join("zapg.exe"),
             zapw: dir.join("zapw.exe"),
+            zap_shell: dir.join("zap_shell.dll"),
         })
     }
 }
@@ -147,103 +147,32 @@ pub fn plan(settings: &Settings, targets: &MenuTargets) -> Vec<KeySpec> {
         return keys;
     }
     let text = labels(settings.language, menu.layout);
-    let icon = menu.icons.then(|| format!("{},0", quoted(&targets.zapg)));
-    let zapg = quoted(&targets.zapg);
-    let zapw = quoted(&targets.zapw);
+    let has_item_actions = menu.show_dialog || menu.show_recycle || menu.show_quick_delete;
 
-    // (key suffix, label, clsid, LocalServer32 command, separator before)
-    let mut actions: Vec<(&str, &str, &str, String, bool)> = Vec::new();
-    if menu.show_dialog {
-        actions.push((
-            "1-dialog",
-            text.dialog,
-            CLSID_DIALOG,
-            format!("{zapg} {COM_SERVER_FLAG} dialog"),
-            false,
-        ));
-    }
-    if menu.show_recycle {
-        actions.push((
-            "2-recycle",
-            text.recycle,
-            CLSID_RECYCLE,
-            format!("{zapw} {COM_SERVER_FLAG} recycle"),
-            false,
-        ));
-    }
-    if menu.show_quick_delete {
-        // Keep the irreversible, unconfirmed action visually apart.
-        let separate = !actions.is_empty();
-        actions.push((
-            "3-delete",
-            text.quick,
-            CLSID_DELETE,
-            format!("{zapw} {COM_SERVER_FLAG} delete"),
-            separate,
-        ));
-    }
-
-    let decorate = |mut key: KeySpec, top_level: bool| -> KeySpec {
-        if let Some(icon) = &icon {
-            key = key.str("Icon", icon.clone());
-        }
-        // "Player" lets Explorer show the verb for any selection size and
-        // deliver the whole selection in one IDropTarget::Drop call.
-        key = key.str("MultiSelectModel", "Player");
-        if top_level && menu.shift_only {
-            key = key.str("Extended", "");
-        }
-        key
-    };
-
-    if !actions.is_empty() {
-        match menu.layout {
-            MenuLayout::Submenu => {
-                let root = format!(r"{CLASSES}\{OBJECT_SHELL}\zap");
-                let parent = KeySpec::new(root.clone())
-                    .str("MUIVerb", "Zap")
-                    .str("SubCommands", "")
-                    .str("Position", "Bottom");
-                keys.push(decorate(parent, true));
-                for (suffix, label, clsid, server_cmd, separator) in actions {
-                    let item_path = format!(r"{root}\shell\{suffix}");
-                    let mut item = KeySpec::new(item_path.clone()).str("MUIVerb", label);
-                    if separator {
-                        item = item.dword("CommandFlags", SEPARATOR_BEFORE);
-                    }
-                    keys.push(decorate(item, false));
-                    keys.push(KeySpec::new(format!(r"{item_path}\DropTarget")).str("Clsid", clsid));
-                    keys.push(
-                        KeySpec::new(format!(r"{CLASSES}\CLSID\{clsid}\LocalServer32"))
-                            .str("", server_cmd),
-                    );
-                }
-            }
-            MenuLayout::Flat => {
-                for (suffix, label, clsid, server_cmd, _) in actions {
-                    let item_path = format!(r"{CLASSES}\{OBJECT_SHELL}\zap-{suffix}");
-                    let item = KeySpec::new(item_path.clone())
-                        .str("MUIVerb", label)
-                        .str("Position", "Bottom");
-                    keys.push(decorate(item, true));
-                    keys.push(KeySpec::new(format!(r"{item_path}\DropTarget")).str("Clsid", clsid));
-                    keys.push(
-                        KeySpec::new(format!(r"{CLASSES}\CLSID\{clsid}\LocalServer32"))
-                            .str("", server_cmd),
-                    );
-                }
-            }
-        }
+    if has_item_actions {
+        let clsid_key = format!(r"{CLASSES}\CLSID\{CLSID_SHELL_EXT}");
+        keys.push(KeySpec::new(clsid_key.clone()).str("", "Zap Shell Extension"));
+        keys.push(
+            KeySpec::new(format!(r"{clsid_key}\InprocServer32"))
+                .str("", targets.zap_shell.display().to_string())
+                .str("ThreadingModel", "Apartment"),
+        );
+        keys.push(KeySpec::new(format!(r"{CLASSES}\{STAR_HANDLER}")).str("", CLSID_SHELL_EXT));
+        keys.push(KeySpec::new(format!(r"{CLASSES}\{DIR_HANDLER}")).str("", CLSID_SHELL_EXT));
     }
 
     if menu.show_background {
+        let zapg = quoted(&targets.zapg);
         let path = format!(r"{CLASSES}\{BACKGROUND_SHELL}\zap");
-        let item = KeySpec::new(path.clone())
+        let mut item = KeySpec::new(path.clone())
             .str("MUIVerb", text.background)
             .str("Position", "Bottom");
-        let mut item = decorate(item, true);
-        // A single folder: no batch coordination needed.
-        item.values.retain(|(name, _)| name != "MultiSelectModel");
+        if menu.icons {
+            item = item.str("Icon", format!("{zapg},0"));
+        }
+        if menu.shift_only {
+            item = item.str("Extended", "");
+        }
         keys.push(item);
         keys.push(KeySpec::new(format!(r"{path}\command")).str("", format!("{zapg} \"%V\"")));
     }
@@ -262,36 +191,77 @@ pub struct PreviewEntry {
     pub separator_before: bool,
 }
 
-/// What the file/folder menu will look like, derived from [`plan`] so the
-/// preview can never drift from what is registered.
+/// What the file/folder menu will look like, matching [`zap_shell`] rendering.
 pub fn preview(settings: &Settings) -> Vec<PreviewEntry> {
-    let targets = MenuTargets {
-        zapg: PathBuf::from("zapg.exe"),
-        zapw: PathBuf::from("zapw.exe"),
+    let menu = &settings.menu;
+    if !menu.enabled {
+        return Vec::new();
+    }
+    let text = labels(settings.language, menu.layout);
+    let mut actions: Vec<(&str, bool)> = Vec::new();
+    if menu.show_dialog {
+        actions.push((text.dialog, false));
+    }
+    if menu.show_recycle {
+        actions.push((text.recycle, false));
+    }
+    if menu.show_quick_delete {
+        let sep = menu.layout == MenuLayout::Submenu && !actions.is_empty();
+        actions.push((text.quick, sep));
+    }
+    if actions.is_empty() {
+        return Vec::new();
+    }
+
+    let mut entries = Vec::with_capacity(actions.len() + 1);
+    let depth = match menu.layout {
+        MenuLayout::Submenu => {
+            entries.push(PreviewEntry {
+                label: "Zap".to_owned(),
+                depth: 0,
+                icon: menu.icons,
+                submenu: true,
+                separator_before: false,
+            });
+            1
+        }
+        MenuLayout::Flat => 0,
     };
-    let object_root = format!(r"{CLASSES}\{OBJECT_SHELL}\");
-    plan(settings, &targets)
-        .into_iter()
-        .filter(|key| {
-            key.path.starts_with(&object_root)
-                && !key.path.ends_with(r"\command")
-                && !key.path.ends_with(r"\DropTarget")
-        })
-        .filter_map(|key| {
-            let label = key.values.iter().find_map(|(name, value)| match value {
-                RegValue::Str(text) if name == "MUIVerb" => Some(text.clone()),
-                _ => None,
-            })?;
-            let has = |wanted: &str| key.values.iter().any(|(name, _)| name == wanted);
-            Some(PreviewEntry {
-                label,
-                depth: u8::from(key.path.contains(r"\zap\shell\")),
-                icon: has("Icon"),
-                submenu: has("SubCommands"),
-                separator_before: has("CommandFlags"),
-            })
-        })
-        .collect()
+    for (label, separator_before) in actions {
+        entries.push(PreviewEntry {
+            label: label.to_owned(),
+            depth,
+            icon: menu.icons,
+            submenu: false,
+            separator_before,
+        });
+    }
+    entries
+}
+
+/// Notify Windows Explorer that shell associations / handlers changed.
+#[cfg(windows)]
+fn notify_shell_assoc_changed() {
+    const SHCNE_ASSOCCHANGED: i32 = 0x0800_0000;
+    const SHCNF_IDLIST: u32 = 0x0000;
+    #[link(name = "shell32")]
+    extern "system" {
+        fn SHChangeNotify(
+            w_event_id: i32,
+            u_flags: u32,
+            dw_item1: *const std::ffi::c_void,
+            dw_item2: *const std::ffi::c_void,
+        );
+    }
+    // SAFETY: Null pointers with SHCNE_ASSOCCHANGED | SHCNF_IDLIST are documented by Win32.
+    unsafe {
+        SHChangeNotify(
+            SHCNE_ASSOCCHANGED,
+            SHCNF_IDLIST,
+            std::ptr::null(),
+            std::ptr::null(),
+        );
+    }
 }
 
 /// Remove all Zap menu entries, then register the ones `settings` asks for.
@@ -301,6 +271,7 @@ pub fn apply(settings: &Settings, targets: &MenuTargets) -> std::io::Result<()> 
     for key in plan(settings, targets) {
         registry::write_key(&key)?;
     }
+    notify_shell_assoc_changed();
     Ok(())
 }
 
@@ -312,15 +283,26 @@ pub fn unregister() -> std::io::Result<()> {
     for key in ALL_KNOWN_KEYS {
         registry::delete_tree(&format!(r"{CLASSES}\{key}"))?;
     }
-    registry::delete_dword_if(EXPLORER_KEY, "MultipleInvokePromptMinimum", 10_000)
+    registry::delete_dword_if(EXPLORER_KEY, "MultipleInvokePromptMinimum", 10_000)?;
+    notify_shell_assoc_changed();
+    Ok(())
 }
 
 /// Whether any Zap entry is currently registered for files/folders.
 #[cfg(windows)]
 pub fn is_registered() -> bool {
-    ALL_KNOWN_KEYS[..5]
-        .iter()
-        .any(|key| registry::key_exists(&format!(r"{CLASSES}\{key}")))
+    [
+        STAR_HANDLER,
+        DIR_HANDLER,
+        ALL_OBJ_HANDLER,
+        r"Directory\Background\shell\zap",
+        r"AllFilesystemObjects\shell\zap",
+        r"AllFilesystemObjects\shell\zap-1-dialog",
+        r"AllFilesystemObjects\shell\zap-2-recycle",
+        r"AllFilesystemObjects\shell\zap-3-delete",
+    ]
+    .iter()
+    .any(|key| registry::key_exists(&format!(r"{CLASSES}\{key}")))
 }
 
 #[cfg(windows)]
@@ -516,6 +498,7 @@ mod tests {
         MenuTargets {
             zapg: PathBuf::from(r"C:\Zap\bin\zapg.exe"),
             zapw: PathBuf::from(r"C:\Zap\bin\zapw.exe"),
+            zap_shell: PathBuf::from(r"C:\Zap\bin\zap_shell.dll"),
         }
     }
 
@@ -536,45 +519,97 @@ mod tests {
     }
 
     #[test]
-    fn default_submenu_has_three_actions_with_icons() {
+    fn plan_registers_inproc_shell_extension_and_no_static_allfilesystemobjects() {
         let keys = plan(&english(MenuSettings::default()), &targets());
-        let parent = find(&keys, r"AllFilesystemObjects\shell\zap").unwrap();
+
+        let clsid = find(&keys, &format!(r"CLSID\{CLSID_SHELL_EXT}")).unwrap();
         assert_eq!(
-            value(parent, "SubCommands"),
-            Some(&RegValue::Str(String::new()))
+            value(clsid, ""),
+            Some(&RegValue::Str("Zap Shell Extension".into()))
         );
-        assert!(value(parent, "Icon").is_some());
-        for suffix in ["1-dialog", "2-recycle", "3-delete"] {
-            assert!(
-                find(&keys, &format!(r"zap\shell\{suffix}")).is_some(),
-                "{suffix}"
-            );
-        }
-        let quick = find(&keys, r"zap\shell\3-delete").unwrap();
+
+        let inproc = find(&keys, &format!(r"CLSID\{CLSID_SHELL_EXT}\InprocServer32")).unwrap();
         assert_eq!(
-            value(quick, "CommandFlags"),
-            Some(&RegValue::Dword(SEPARATOR_BEFORE))
+            value(inproc, ""),
+            Some(&RegValue::Str(r"C:\Zap\bin\zap_shell.dll".into()))
         );
+        assert_eq!(
+            value(inproc, "ThreadingModel"),
+            Some(&RegValue::Str("Apartment".into()))
+        );
+
+        let star = find(&keys, STAR_HANDLER).unwrap();
+        assert_eq!(
+            value(star, ""),
+            Some(&RegValue::Str(CLSID_SHELL_EXT.into()))
+        );
+        let dir = find(&keys, DIR_HANDLER).unwrap();
+        assert_eq!(value(dir, ""), Some(&RegValue::Str(CLSID_SHELL_EXT.into())));
+
+        assert!(find(&keys, r"AllFilesystemObjects\shell\zap").is_none());
         assert!(!keys.iter().any(|k| k.path == EXPLORER_KEY));
     }
 
     #[test]
-    fn icons_can_be_turned_off_everywhere() {
-        let keys = plan(
-            &english(MenuSettings {
-                icons: false,
-                ..MenuSettings::default()
-            }),
-            &targets(),
+    fn preview_default_submenu_has_three_actions_with_separator_and_icons() {
+        let entries = preview(&english(MenuSettings::default()));
+        assert_eq!(entries.len(), 4);
+        assert_eq!(
+            entries[0],
+            PreviewEntry {
+                label: "Zap".to_owned(),
+                depth: 0,
+                icon: true,
+                submenu: true,
+                separator_before: false,
+            }
         );
-        assert!(keys.iter().all(|k| value(k, "Icon").is_none()));
-        // Labels stay.
-        assert!(keys.iter().any(|k| value(k, "MUIVerb").is_some()));
+        assert_eq!(entries[1].depth, 1);
+        assert_eq!(entries[1].label, "Delete with confirmation…");
+        assert!(!entries[1].separator_before);
+        assert_eq!(entries[2].label, "Move to Recycle Bin");
+        assert!(!entries[2].separator_before);
+        assert_eq!(entries[3].label, "Quick delete (no confirmation)");
+        assert!(entries[3].separator_before);
+    }
+
+    #[test]
+    fn preview_icons_can_be_turned_off() {
+        let entries = preview(&english(MenuSettings {
+            icons: false,
+            ..MenuSettings::default()
+        }));
+        assert!(entries.iter().all(|e| !e.icon));
+        assert_eq!(entries[0].label, "Zap");
+    }
+
+    #[test]
+    fn preview_flat_layout_and_russian_labels() {
+        let entries = preview(&Settings {
+            language: Language::Russian,
+            menu: MenuSettings {
+                layout: MenuLayout::Flat,
+                show_recycle: false,
+                ..MenuSettings::default()
+            },
+            ..Settings::default()
+        });
+        assert_eq!(entries.len(), 2);
+        assert_eq!(entries[0].depth, 0);
+        assert!(!entries[0].submenu);
+        assert_eq!(entries[0].label, "Zap: удалить с подтверждением…");
+        assert_eq!(
+            entries[1].label,
+            "Zap: быстрое удаление (без подтверждения)"
+        );
+        assert!(!entries[1].separator_before);
     }
 
     #[test]
     fn background_entry_only_opens_the_dialog() {
         let keys = plan(&english(MenuSettings::default()), &targets());
+        let bg = find(&keys, r"Directory\Background\shell\zap").unwrap();
+        assert!(value(bg, "MultiSelectModel").is_none());
         let command = find(&keys, r"Directory\Background\shell\zap\command").unwrap();
         let RegValue::Str(cmd) = value(command, "").unwrap() else {
             panic!("command must be a string");
@@ -588,7 +623,7 @@ mod tests {
     }
 
     #[test]
-    fn flat_layout_and_shift_only() {
+    fn shift_only_marks_background_extended_and_unregister_covers_everything() {
         let keys = plan(
             &english(MenuSettings {
                 layout: MenuLayout::Flat,
@@ -598,17 +633,11 @@ mod tests {
             }),
             &targets(),
         );
-        assert!(find(&keys, r"AllFilesystemObjects\shell\zap").is_none());
-        let dialog = find(&keys, r"shell\zap-1-dialog").unwrap();
-        assert_eq!(
-            value(dialog, "MUIVerb"),
-            Some(&RegValue::Str("Zap: Delete with confirmation…".into()))
-        );
-        assert!(value(dialog, "Extended").is_some());
-        assert!(find(&keys, r"shell\zap-2-recycle").is_none());
-        // Every created key is covered by unregister().
+        let bg = find(&keys, r"Directory\Background\shell\zap").unwrap();
+        assert!(value(bg, "Extended").is_some());
+
         for key in &keys {
-            if key.path == EXPLORER_KEY || key.path.ends_with(r"\command") {
+            if key.path == EXPLORER_KEY {
                 continue;
             }
             let relative = key.path.trim_start_matches(&format!(r"{CLASSES}\"));
@@ -620,103 +649,46 @@ mod tests {
     }
 
     #[test]
-    fn disabled_menu_registers_nothing() {
+    fn disabled_menu_registers_and_previews_nothing() {
+        let s = english(MenuSettings {
+            enabled: false,
+            ..MenuSettings::default()
+        });
+        assert!(plan(&s, &targets()).is_empty());
+        assert!(preview(&s).is_empty());
+    }
+
+    #[test]
+    fn only_background_skips_com_registration() {
         let keys = plan(
             &english(MenuSettings {
-                enabled: false,
+                show_dialog: false,
+                show_recycle: false,
+                show_quick_delete: false,
+                show_background: true,
                 ..MenuSettings::default()
             }),
             &targets(),
         );
-        assert!(keys.is_empty());
-    }
-
-    #[test]
-    fn russian_labels() {
-        let settings = Settings {
-            language: Language::Russian,
-            ..Settings::default()
-        };
-        let keys = plan(&settings, &targets());
-        let dialog = find(&keys, r"zap\shell\1-dialog").unwrap();
-        assert_eq!(
-            value(dialog, "MUIVerb"),
-            Some(&RegValue::Str("Удалить с подтверждением…".into()))
-        );
-    }
-
-    #[test]
-    fn plan_uses_drop_target_not_command() {
-        let keys = plan(&english(MenuSettings::default()), &targets());
-        for (suffix, clsid) in [
-            ("1-dialog", CLSID_DIALOG),
-            ("2-recycle", CLSID_RECYCLE),
-            ("3-delete", CLSID_DELETE),
-        ] {
-            let item = find(&keys, &format!(r"zap\shell\{suffix}")).unwrap();
-            assert_eq!(
-                value(item, "MultiSelectModel"),
-                Some(&RegValue::Str("Player".into()))
-            );
-            let drop_target = find(&keys, &format!(r"zap\shell\{suffix}\DropTarget")).unwrap();
-            assert_eq!(
-                value(drop_target, "Clsid"),
-                Some(&RegValue::Str(clsid.into()))
-            );
-            assert!(
-                find(&keys, &format!(r"zap\shell\{suffix}\command")).is_none(),
-                "{suffix} must not have a static command subkey"
-            );
-        }
-    }
-
-    #[test]
-    fn plan_registers_local_servers() {
-        let keys = plan(&english(MenuSettings::default()), &targets());
-        let expected = [
-            (CLSID_DIALOG, r#""C:\Zap\bin\zapg.exe" --com-server dialog"#),
-            (
-                CLSID_RECYCLE,
-                r#""C:\Zap\bin\zapw.exe" --com-server recycle"#,
-            ),
-            (CLSID_DELETE, r#""C:\Zap\bin\zapw.exe" --com-server delete"#),
-        ];
-        for (clsid, cmd) in expected {
-            let server = find(&keys, &format!(r"CLSID\{clsid}\LocalServer32")).unwrap();
-            assert_eq!(value(server, ""), Some(&RegValue::Str(cmd.into())));
-        }
-    }
-
-    #[test]
-    fn background_entry_unchanged() {
-        let keys = plan(&english(MenuSettings::default()), &targets());
-        let bg = find(&keys, r"Directory\Background\shell\zap").unwrap();
-        assert!(value(bg, "MultiSelectModel").is_none());
-        let command = find(&keys, r"Directory\Background\shell\zap\command").unwrap();
-        assert_eq!(
-            value(command, ""),
-            Some(&RegValue::Str(r#""C:\Zap\bin\zapg.exe" "%V""#.into()))
-        );
+        assert!(find(&keys, STAR_HANDLER).is_none());
+        assert!(find(&keys, DIR_HANDLER).is_none());
+        assert!(find(&keys, r"Directory\Background\shell\zap").is_some());
     }
 
     #[test]
     fn unregister_covers_clsids() {
-        for clsid in [CLSID_DIALOG, CLSID_RECYCLE, CLSID_DELETE] {
-            let expected = format!(r"CLSID\{clsid}");
+        for expected in [
+            format!(r"CLSID\{CLSID_SHELL_EXT}"),
+            r"CLSID\{2A7821B3-9307-4DBB-9AF0-F2716E22B637}".to_owned(),
+            r"CLSID\{B677B570-29D2-4BD8-91F6-4895E54DAAB8}".to_owned(),
+            r"CLSID\{8BBF7D6E-160A-4099-B3A3-9A74277386F7}".to_owned(),
+            STAR_HANDLER.to_owned(),
+            DIR_HANDLER.to_owned(),
+        ] {
             assert!(
                 ALL_KNOWN_KEYS.contains(&expected.as_str()),
                 "missing {expected} in ALL_KNOWN_KEYS"
             );
         }
-    }
-
-    #[cfg(windows)]
-    #[test]
-    fn clsid_constants_match_shell_verb() {
-        use crate::shell_verb::VerbKind;
-        assert_eq!(CLSID_DIALOG, VerbKind::Dialog.clsid_str());
-        assert_eq!(CLSID_RECYCLE, VerbKind::Recycle.clsid_str());
-        assert_eq!(CLSID_DELETE, VerbKind::Delete.clsid_str());
-        assert_eq!(COM_SERVER_FLAG, crate::shell_verb::COM_SERVER_FLAG);
     }
 }

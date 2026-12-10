@@ -177,6 +177,27 @@ pub fn parse_args(args: impl IntoIterator<Item = OsString>) -> io::Result<CliAct
             Some("--recycle") => recycle = true,
             Some("--no-size-preview") => no_size_preview = true,
             Some("--no-journal") => no_journal = true,
+            Some("--paths-file") => {
+                let value = iter.next().ok_or_else(|| {
+                    io::Error::new(
+                        io::ErrorKind::InvalidInput,
+                        "--paths-file requires a file path",
+                    )
+                })?;
+                let loaded = crate::batch::read_paths_file(std::path::Path::new(&value))?;
+                paths.extend(loaded);
+            }
+            Some("--consume-paths-file") => {
+                let value = iter.next().ok_or_else(|| {
+                    io::Error::new(
+                        io::ErrorKind::InvalidInput,
+                        "--consume-paths-file requires a file path",
+                    )
+                })?;
+                let loaded =
+                    crate::batch::read_and_remove_paths_file(std::path::Path::new(&value))?;
+                paths.extend(loaded);
+            }
             Some("--force") | Some("--yes") => force = true,
             Some("--impact") => {
                 let value = iter.next().ok_or_else(|| {
@@ -874,5 +895,49 @@ mod tests {
             }
             _ => panic!("expected run actions"),
         }
+    }
+
+    #[test]
+    fn parse_args_supports_paths_file_and_consume_paths_file() {
+        let dir = std::env::temp_dir().join(format!("zap-cli-paths-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let paths_file = dir.join("list.paths");
+        let sample = vec![
+            PathBuf::from(r"C:\tmp\one.txt"),
+            PathBuf::from(r"C:\tmp\two"),
+        ];
+        crate::batch::write_paths_file(&paths_file, &sample).unwrap();
+
+        let read_only = parse_args([
+            OsString::from("--yes"),
+            OsString::from("--paths-file"),
+            paths_file.as_os_str().to_os_string(),
+        ])
+        .unwrap();
+        match read_only {
+            CliAction::Run(opts) => assert_eq!(opts.paths, sample),
+            other => panic!("expected run action, got {other:?}"),
+        }
+        assert!(paths_file.exists());
+
+        let consumed = parse_args([
+            OsString::from("--yes"),
+            OsString::from("--consume-paths-file"),
+            paths_file.as_os_str().to_os_string(),
+        ])
+        .unwrap();
+        match consumed {
+            CliAction::Run(opts) => assert_eq!(opts.paths, sample),
+            other => panic!("expected run action, got {other:?}"),
+        }
+        assert!(!paths_file.exists());
+
+        assert!(parse_args([OsString::from("--yes"), OsString::from("--paths-file")]).is_err());
+        assert!(parse_args([
+            OsString::from("--yes"),
+            OsString::from("--consume-paths-file")
+        ])
+        .is_err());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

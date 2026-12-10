@@ -37,6 +37,7 @@ fn zapw_batch_deletes_50_explorer_style_processes() {
         children.push(
             Command::new(exe)
                 .env("ZAP_BATCH_ROOT", &batch_root)
+                .env("ZAP_HEADLESS", "1")
                 .args(["--batch", "--silent", "--yes"])
                 .arg(path)
                 .spawn()
@@ -77,6 +78,7 @@ fn zapw_batch_does_not_merge_different_verbs() {
     let launch = |extra: &[&str], path: &PathBuf| {
         let status = Command::new(exe)
             .env("ZAP_BATCH_ROOT", &batch_root)
+            .env("ZAP_HEADLESS", "1")
             .args(["--batch", "--silent", "--yes"])
             .args(extra)
             .arg(path)
@@ -122,6 +124,7 @@ fn zapw_batch_deletes_50_processes_with_slow_explorer_launch() {
     for path in &files {
         let status = Command::new(exe)
             .env("ZAP_BATCH_ROOT", &batch_root)
+            .env("ZAP_HEADLESS", "1")
             .args(["--batch", "--silent", "--yes"])
             .arg(path)
             .status()

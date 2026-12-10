@@ -163,6 +163,7 @@ function Stage-Binaries {
     Copy-RequiredFile (Join-Path $OptimizedTargetDir "zap.exe") (Join-Path $BinDir "zap.exe")
     Copy-RequiredFile (Join-Path $OptimizedTargetDir "zapw.exe") (Join-Path $BinDir "zapw.exe")
     Copy-RequiredFile (Join-Path $OptimizedTargetDir "zapg.exe") (Join-Path $BinDir "zapg.exe")
+    Copy-RequiredFile (Join-Path $OptimizedTargetDir "zap_shell.dll") (Join-Path $BinDir "zap_shell.dll")
     Copy-RequiredFile (Join-Path $Root "assets\manifests\zapg.exe.manifest") (Join-Path $BinDir "zapg.exe.manifest")
     Copy-RequiredFile (Join-Path $Root "assets\manifests\zapw.exe.manifest") (Join-Path $BinDir "zapw.exe.manifest")
     Copy-RequiredFile (Join-Path $Root "assets\branding\zap.ico") (Join-Path $BinDir "zap.ico")
@@ -170,7 +171,8 @@ function Stage-Binaries {
     Sign-Files @(
         (Join-Path $BinDir "zap.exe"),
         (Join-Path $BinDir "zapw.exe"),
-        (Join-Path $BinDir "zapg.exe")
+        (Join-Path $BinDir "zapg.exe"),
+        (Join-Path $BinDir "zap_shell.dll")
     )
 }
 

@@ -196,6 +196,7 @@ pub fn delete_partitioned_files_bulk_with_progress(
     }
     #[cfg(not(windows))]
     {
+        let _ = progress;
         let paths: Vec<std::path::PathBuf> = files.iter().map(|f| f.path.clone()).collect();
         delete_paths_legacy(&paths, shred, allow_dangerous, bar, impact)
     }
@@ -229,10 +230,20 @@ fn delete_partitioned_files_windows(
     let remover = crate::tree_delete::EntryRemover::new(impact, shred);
 
     let mark_cancelled = |skipped: &[&FileRoot]| {
+        if skipped.is_empty() {
+            return;
+        }
         if let Ok(mut guard) = errors.lock() {
             for item in skipped {
                 guard.push((item.path.clone(), "cancelled by user".to_owned()));
             }
+        }
+        let p = processed.fetch_add(skipped.len() as u64, Ordering::Relaxed) + skipped.len() as u64;
+        if let Some(b) = bar {
+            b.set_position(p);
+        }
+        if let Some(callback) = progress {
+            callback(p);
         }
     };
 
@@ -252,7 +263,9 @@ fn delete_partitioned_files_windows(
         let opened = parent_opt.and_then(|parent| {
             let canonical_parent =
                 crate::protect::validate_parent_dir(parent, allow_dangerous).ok()?;
-            let dir_handle = crate::winapi::DirHandle::open(parent).ok()?;
+            // Open the same canonical identity that passed protection checks;
+            // reopening the original spelling leaves a junction-swap window.
+            let dir_handle = crate::winapi::DirHandle::open(&canonical_parent).ok()?;
             Some((canonical_parent, dir_handle))
         });
 
@@ -357,10 +370,19 @@ fn delete_partitioned_files_windows(
                         }
                     }
                 }
-                processed.fetch_add(1, Ordering::Relaxed);
+                let p = processed.fetch_add(1, Ordering::Relaxed) + 1;
+                if p.is_multiple_of(64) {
+                    if let Some(callback) = progress {
+                        callback(p);
+                    }
+                }
             }
+            let p = processed.load(Ordering::Relaxed);
             if let Some(b) = bar {
-                b.set_position(processed.load(Ordering::Relaxed));
+                b.set_position(p);
+            }
+            if let Some(callback) = progress {
+                callback(p);
             }
             crate::parallelism::yield_between_batches(impact);
         });
@@ -396,6 +418,7 @@ pub fn delete_partitioned_dirs_bulk_with_progress(
     }
     #[cfg(not(windows))]
     {
+        let _ = progress;
         let opts_template = |allow: bool| {
             let mut o = DeleteOptions::default().with_impact(impact).silent();
             if shred {
@@ -449,6 +472,7 @@ fn delete_partitioned_dirs_windows(
     use std::collections::HashMap;
 
     let errors = Mutex::new(Vec::<(std::path::PathBuf, io::Error)>::new());
+    let base_removed = AtomicU64::new(0);
     let mut groups: HashMap<Option<&Path>, Vec<&std::path::PathBuf>> = HashMap::new();
     for dir in dirs {
         groups.entry(normalize_parent(dir)).or_default().push(dir);
@@ -482,7 +506,9 @@ fn delete_partitioned_dirs_windows(
         let opened = parent_opt.and_then(|parent| {
             let canonical_parent =
                 crate::protect::validate_parent_dir(parent, allow_dangerous).ok()?;
-            let dir_handle = crate::winapi::DirHandle::open(parent).ok()?;
+            // Open the same canonical identity that passed protection checks;
+            // reopening the original spelling leaves a junction-swap window.
+            let dir_handle = crate::winapi::DirHandle::open(&canonical_parent).ok()?;
             Some((canonical_parent, dir_handle))
         });
 
@@ -503,7 +529,18 @@ fn delete_partitioned_dirs_windows(
         let sink = BulkDirSink {
             errors: Mutex::new(Vec::new()),
         };
-        let deleter = crate::tree_delete::TreeDeleter::new(shred, impact, &sink, progress);
+        let group_base = base_removed.load(Ordering::Relaxed);
+        let wrapped_progress = |done: u64| {
+            if let Some(cb) = progress {
+                cb(group_base.saturating_add(done));
+            }
+        };
+        let deleter = crate::tree_delete::TreeDeleter::new(
+            shred,
+            impact,
+            &sink,
+            progress.map(|_| &wrapped_progress as &(dyn Fn(u64) + Sync)),
+        );
 
         let delete_one_dir = |dir: &std::path::PathBuf| {
             let Some(name) = dir.file_name() else {
@@ -544,6 +581,13 @@ fn delete_partitioned_dirs_windows(
             for dir in group {
                 delete_one_dir(dir);
             }
+        }
+        let group_total = deleter.removed.load(Ordering::Relaxed);
+        let total_now = base_removed
+            .fetch_add(group_total, Ordering::Relaxed)
+            .saturating_add(group_total);
+        if let Some(cb) = progress {
+            cb(total_now);
         }
     }
 
@@ -642,7 +686,9 @@ fn delete_roots_bulk_windows(
             if !skip_child_check {
                 return None;
             }
-            let dir_handle = crate::winapi::DirHandle::open(parent).ok()?;
+            // Open the same canonical identity that passed protection checks;
+            // reopening the original spelling leaves a junction-swap window.
+            let dir_handle = crate::winapi::DirHandle::open(&canonical_parent).ok()?;
             Some(dir_handle)
         });
 

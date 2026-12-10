@@ -80,6 +80,15 @@ pub fn record(action: JournalAction, outcomes: &[PathOutcome]) -> io::Result<()>
 /// intentionally omitted; failures remain individually auditable. This keeps
 /// Explorer/GUI runs from turning the journal into thousands of duplicate rows.
 pub fn record_compact(action: JournalAction, outcomes: &[PathOutcome]) -> io::Result<()> {
+    record_compact_to(&journal_path(), action, outcomes)
+}
+
+/// Testable core of [`record_compact`].
+pub fn record_compact_to(
+    path: &Path,
+    action: JournalAction,
+    outcomes: &[PathOutcome],
+) -> io::Result<()> {
     if outcomes.is_empty() {
         return Ok(());
     }
@@ -88,19 +97,22 @@ pub fn record_compact(action: JournalAction, outcomes: &[PathOutcome]) -> io::Re
         .iter()
         .filter(|(_, error)| error.is_some())
         .collect();
+    if failures.is_empty() {
+        return record_to(
+            path,
+            action,
+            &[(PathBuf::from(format!("<batch: {ok} succeeded>")), None)],
+        );
+    }
     let mut summary = format!("batch: {ok} succeeded, {} failed", failures.len());
-    for (path, error) in failures.iter().take(20) {
+    for (failed_path, error) in failures.iter().take(20) {
         summary.push_str(&format!(
             "; {}: {}",
-            path.display(),
+            failed_path.display(),
             error.as_deref().unwrap_or("error")
         ));
     }
-    record_to(
-        &journal_path(),
-        action,
-        &[(PathBuf::from("<batch>"), Some(summary))],
-    )
+    record_to(path, action, &[(PathBuf::from("<batch>"), Some(summary))])
 }
 
 /// Testable core: append `outcomes` to the journal at `path`, rotating first
@@ -375,6 +387,42 @@ mod tests {
         let fresh = fs::read_to_string(&journal).unwrap();
         assert_eq!(fresh.lines().count(), 1);
         assert!(fresh.contains("C:\\after-rotate"));
+        cleanup(&journal);
+    }
+
+    #[test]
+    fn record_compact_clean_batch_logs_ok() {
+        let journal = test_journal_file();
+        let outcomes = vec![
+            (PathBuf::from("C:\\one"), None),
+            (PathBuf::from("C:\\two"), None),
+        ];
+        record_compact_to(&journal, JournalAction::Delete, &outcomes).unwrap();
+        let content = fs::read_to_string(&journal).unwrap();
+        let line = content.lines().next().unwrap();
+        assert!(
+            line.contains("\tdelete\tok\t<batch: 2 succeeded>"),
+            "{line}"
+        );
+        cleanup(&journal);
+    }
+
+    #[test]
+    fn record_compact_failed_batch_logs_error_summary() {
+        let journal = test_journal_file();
+        let outcomes = vec![
+            (PathBuf::from("C:\\ok"), None),
+            (PathBuf::from("C:\\bad"), Some("access denied".to_owned())),
+        ];
+        record_compact_to(&journal, JournalAction::Recycle, &outcomes).unwrap();
+        let content = fs::read_to_string(&journal).unwrap();
+        let line = content.lines().next().unwrap();
+        assert!(
+            line.contains(
+                "\trecycle\terror: batch: 1 succeeded, 1 failed; C:\\bad: access denied\t<batch>"
+            ),
+            "{line}"
+        );
         cleanup(&journal);
     }
 }

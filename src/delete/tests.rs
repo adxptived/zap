@@ -800,3 +800,32 @@ fn bulk_protected_parent_refused() {
     drop(_guard);
     let _ = fs::remove_dir_all(&temp);
 }
+
+#[test]
+fn delete_path_directory_with_progress_reports_removed_count() {
+    let temp = create_test_dir();
+    let dir = temp.join("progress-tree");
+    fs::create_dir_all(dir.join("sub")).unwrap();
+    for i in 0..80 {
+        fs::write(dir.join("sub").join(format!("f-{i}.txt")), b"data").unwrap();
+    }
+
+    let last = Arc::new(AtomicU64::new(0));
+    let calls = Arc::new(AtomicU64::new(0));
+    let last_cb = Arc::clone(&last);
+    let calls_cb = Arc::clone(&calls);
+
+    let opts = DeleteOptions::default()
+        .silent()
+        .with_progress(Arc::new(move |n| {
+            calls_cb.fetch_add(1, Ordering::Relaxed);
+            last_cb.store(n, Ordering::Relaxed);
+        }));
+    delete_path(&dir, opts).unwrap();
+
+    assert!(!dir.exists());
+    assert!(calls.load(Ordering::Relaxed) >= 2);
+    // 80 files + `sub` directory + `progress-tree` root >= 81.
+    assert!(last.load(Ordering::Relaxed) >= 81);
+    let _ = fs::remove_dir_all(&temp);
+}

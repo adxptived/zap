@@ -42,6 +42,7 @@ Name: "english"; MessagesFile: "compiler:Default.isl"
 Source: "..\bin\zap.exe"; DestDir: "{app}\bin"; Flags: ignoreversion
 Source: "..\bin\zapw.exe"; DestDir: "{app}\bin"; Flags: ignoreversion
 Source: "..\bin\zapg.exe"; DestDir: "{app}\bin"; Flags: ignoreversion
+Source: "..\bin\zap_shell.dll"; DestDir: "{app}\bin"; Flags: ignoreversion restartreplace uninsrestartdelete; BeforeInstall: MoveOldShellDll
 Source: "..\bin\zapg.exe.manifest"; DestDir: "{app}\bin"; Flags: ignoreversion
 Source: "..\bin\zapw.exe.manifest"; DestDir: "{app}\bin"; Flags: ignoreversion
 Source: "..\bin\zap.ico"; DestDir: "{app}\bin"; Flags: ignoreversion
@@ -51,6 +52,8 @@ Source: "..\bin\zap.ico"; DestDir: "{app}\bin"; Flags: ignoreversion
 ; Python helpers replaced by zapg.exe --register-menu / --unregister-menu
 Type: files; Name: "{app}\bin\register-context-menu.exe"
 Type: files; Name: "{app}\bin\unregister-context-menu.exe"
+; Staged renames of in-use shell extension DLL from prior upgrades
+Type: files; Name: "{app}\bin\zap_shell.dll.old*"
 ; Start Menu group of the pre-rename "Turbo Delete" installs
 Type: filesandordirs; Name: "{userprograms}\Turbo Delete"
 
@@ -59,6 +62,25 @@ Name: "{group}\Zap"; Filename: "{app}\bin\zapg.exe"
 Name: "{group}\Zap Settings"; Filename: "{app}\bin\zapg.exe"; Parameters: "--settings"
 
 [Code]
+procedure MoveOldShellDll();
+var
+    DllPath, TempPath: String;
+    I: Integer;
+begin
+    DllPath := ExpandConstant('{app}\bin\zap_shell.dll');
+    if not FileExists(DllPath) then
+        exit;
+    if DeleteFile(DllPath) then
+        exit;
+    for I := 0 to 99 do begin
+        TempPath := DllPath + '.old' + IntToStr(I);
+        if not FileExists(TempPath) then begin
+            if RenameFile(DllPath, TempPath) then
+                exit;
+        end;
+    end;
+end;
+
 procedure CurStepChanged(CurStep: TSetupStep);
 begin
     if CurStep = ssPostInstall 

@@ -264,6 +264,22 @@ fn parse_args_from(args: impl IntoIterator<Item = std::ffi::OsString>) -> GuiArg
             Some("--recycle") => parsed.recycle = true,
             Some("--shred") => parsed.shred = true,
             Some("--no-journal") => parsed.no_journal = true,
+            Some("--paths-file") => {
+                if let Some(value) = args.next() {
+                    if let Ok(loaded) = batch::read_paths_file(std::path::Path::new(&value)) {
+                        parsed.paths.extend(loaded);
+                    }
+                }
+            }
+            Some("--consume-paths-file") => {
+                if let Some(value) = args.next() {
+                    if let Ok(loaded) =
+                        batch::read_and_remove_paths_file(std::path::Path::new(&value))
+                    {
+                        parsed.paths.extend(loaded);
+                    }
+                }
+            }
             Some("--settings") => parsed.settings = true,
             Some("--register-menu") => parsed.register_menu = true,
             Some("--unregister-menu") => parsed.unregister_menu = true,
@@ -428,5 +444,33 @@ mod tests {
         assert!(args.no_journal);
         assert!(args.recycle);
         assert_eq!(args.paths, vec![PathBuf::from("target.txt")]);
+    }
+
+    #[test]
+    fn parse_args_supports_consume_paths_file() {
+        let dir = std::env::temp_dir().join(format!("zapg-cli-paths-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let paths_file = dir.join("dialog.paths");
+        let sample = vec![
+            PathBuf::from(r"C:\tmp\first.txt"),
+            PathBuf::from(r"C:\tmp\second.txt"),
+            PathBuf::from(r"C:\tmp\first.txt"),
+        ];
+        batch::write_paths_file(&paths_file, &sample).unwrap();
+
+        let args = parse_args_from([
+            OsString::from("--consume-paths-file"),
+            paths_file.as_os_str().to_os_string(),
+        ]);
+
+        assert_eq!(
+            args.paths,
+            vec![
+                PathBuf::from(r"C:\tmp\first.txt"),
+                PathBuf::from(r"C:\tmp\second.txt"),
+            ]
+        );
+        assert!(!paths_file.exists());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

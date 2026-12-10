@@ -171,6 +171,7 @@ impl StatusPlacement {
 pub struct StatusSettings {
     pub enabled: bool,
     pub placement: StatusPlacement,
+    pub dwell_seconds: u8,
     pub monitor: String,
     pub x: i32,
     pub y: i32,
@@ -180,6 +181,7 @@ impl Default for StatusSettings {
         Self {
             enabled: true,
             placement: StatusPlacement::BottomCenter,
+            dwell_seconds: 4,
             monitor: "invocation".to_owned(),
             x: 0,
             y: 0,
@@ -199,6 +201,8 @@ pub struct Settings {
     pub journal: bool,
     /// Show a message when a silent context-menu deletion fails.
     pub notify_failures: bool,
+    /// Continue silently when individual items cannot be removed.
+    pub ignore_errors: bool,
     /// Worker threads; `None` = automatic.
     pub threads: Option<usize>,
     /// Computer load profile used when threads are automatic.
@@ -215,6 +219,7 @@ impl Default for Settings {
             auto_close: true,
             journal: true,
             notify_failures: true,
+            ignore_errors: false,
             threads: None,
             impact: crate::parallelism::Impact::Balanced,
             status: StatusSettings::default(),
@@ -283,10 +288,18 @@ impl Settings {
                 "auto_close" => s.auto_close = flag.unwrap_or(s.auto_close),
                 "journal" => s.journal = flag.unwrap_or(s.journal),
                 "notify_failures" => s.notify_failures = flag.unwrap_or(s.notify_failures),
+                "ignore_errors" => s.ignore_errors = flag.unwrap_or(s.ignore_errors),
                 "impact" => s.impact = crate::parallelism::Impact::parse(value).unwrap_or(s.impact),
                 "status.enabled" => s.status.enabled = flag.unwrap_or(s.status.enabled),
                 "status.placement" => {
                     s.status.placement = StatusPlacement::parse(value).unwrap_or(s.status.placement)
+                }
+                "status.dwell_seconds" => {
+                    s.status.dwell_seconds = value
+                        .parse::<u8>()
+                        .ok()
+                        .filter(|n| (1..=30).contains(n))
+                        .unwrap_or(s.status.dwell_seconds)
                 }
                 "status.monitor" => s.status.monitor = value.to_owned(),
                 "status.x" => s.status.x = value.parse().unwrap_or(s.status.x),
@@ -334,6 +347,7 @@ impl Settings {
         kv("auto_close", bool_str(self.auto_close));
         kv("journal", bool_str(self.journal));
         kv("notify_failures", bool_str(self.notify_failures));
+        kv("ignore_errors", bool_str(self.ignore_errors));
         kv(
             "threads",
             &self
@@ -343,6 +357,10 @@ impl Settings {
         kv("impact", self.impact.key());
         kv("status.enabled", bool_str(self.status.enabled));
         kv("status.placement", self.status.placement.key());
+        kv(
+            "status.dwell_seconds",
+            &self.status.dwell_seconds.to_string(),
+        );
         kv("status.monitor", &self.status.monitor);
         kv("status.x", &self.status.x.to_string());
         kv("status.y", &self.status.y.to_string());
@@ -402,6 +420,7 @@ mod tests {
             auto_close: false,
             journal: false,
             notify_failures: false,
+            ignore_errors: true,
             threads: Some(6),
             impact: crate::parallelism::Impact::Fast,
             status: StatusSettings::default(),

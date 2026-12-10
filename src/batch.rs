@@ -14,6 +14,8 @@ pub const BATCH_MAX_POLLS: usize = 120;
 const MAX_BATCH_FILES: usize = 16_384;
 const MAX_BATCH_FILE_BYTES: u64 = 8 * 1024 * 1024;
 const MAX_BATCH_PATHS: usize = 100_000;
+const MAX_PATHS_FILE_BYTES: u64 = 128 * 1024 * 1024;
+const MAX_PATHS_FILE_COUNT: usize = 500_000;
 /// Longest Windows path (32 767 UTF-16 units) at four hex digits per unit.
 const MAX_ENCODED_PATH_BYTES: usize = 4 * 32_768;
 
@@ -273,6 +275,62 @@ fn read_claimed_file(claimed: &Path, paths: &mut Vec<PathBuf>) {
     }
 }
 
+/// Write encoded paths to a single one-shot handoff file.
+pub fn write_paths_file(path: &Path, paths: &[PathBuf]) -> io::Result<()> {
+    if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
+        fs::create_dir_all(parent)?;
+    }
+    let file = OpenOptions::new()
+        .create(true)
+        .truncate(true)
+        .write(true)
+        .open(path)?;
+    let mut writer = BufWriter::with_capacity(64 * 1024, file);
+    for p in paths {
+        writeln!(writer, "{}", encode_path(p))?;
+    }
+    writer.flush()
+}
+
+/// Read encoded paths from a one-shot handoff file (`--paths-file`).
+pub fn read_paths_file(path: &Path) -> io::Result<Vec<PathBuf>> {
+    let meta = fs::metadata(path)?;
+    if !meta.is_file() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "paths file is not a regular file",
+        ));
+    }
+    if meta.len() > MAX_PATHS_FILE_BYTES {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "paths file exceeds size limit",
+        ));
+    }
+    let file = File::open(path)?;
+    let mut paths = Vec::new();
+    for line in BufReader::with_capacity(64 * 1024, file).lines() {
+        if paths.len() >= MAX_PATHS_FILE_COUNT {
+            break;
+        }
+        let line = line?;
+        if line.is_empty() || line.len() > MAX_ENCODED_PATH_BYTES {
+            continue;
+        }
+        if let Some(decoded) = decode_path(&line) {
+            paths.push(decoded);
+        }
+    }
+    Ok(paths)
+}
+
+/// Read encoded paths from a one-shot handoff file and remove the file (`--consume-paths-file`).
+pub fn read_and_remove_paths_file(path: &Path) -> io::Result<Vec<PathBuf>> {
+    let result = read_paths_file(path);
+    let _ = fs::remove_file(path);
+    result
+}
+
 /// End a leader's session without losing late arrivals.
 ///
 /// The lock goes first, so every launch from now on becomes a new leader
@@ -280,9 +338,30 @@ fn read_claimed_file(claimed: &Path, paths: &mut Vec<PathBuf>) {
 /// before that is claimed and returned for processing. The directory is
 /// removed only if empty: files of a new leader must survive.
 pub fn release_and_collect(paths_dir: &Path, lock_file: &Path, lock: Option<File>) -> Vec<PathBuf> {
-    drop(lock);
-    let _ = fs::remove_file(lock_file);
+    // Claim everything while we still own the lock. If the lock is released
+    // first, a new leader can commit a file between unlock and read and the
+    // old leader can steal it (or remove its directory).
     let rest = read_batch_paths(paths_dir);
+    // Rename the lock before dropping it. This makes the handoff atomic from
+    // the next leader's perspective: it can create the canonical lock without
+    // a subsequent cleanup removing that new lock file.
+    let retired = lock_file.with_extension(format!(
+        "released-{}-{}.lock",
+        std::process::id(),
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos()
+    ));
+    if fs::rename(lock_file, &retired).is_ok() {
+        drop(lock);
+        let _ = fs::remove_file(retired);
+    } else {
+        drop(lock);
+        let _ = fs::remove_file(lock_file);
+    }
+    // Do not recursively remove this directory: a new leader may already have
+    // created files after the lock handoff. Empty-directory cleanup is safe.
     let _ = fs::remove_dir(paths_dir);
     rest
 }
@@ -681,5 +760,37 @@ mod tests {
         assert_eq!(actual, expected);
 
         let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn test_write_read_and_consume_paths_file_roundtrip() {
+        let dir = temp_dir();
+        let file_path = dir.join("nested").join("handoff.paths");
+        let long_name = "a".repeat(280);
+        #[cfg_attr(not(windows), allow(unused_mut))]
+        let mut expected = vec![
+            PathBuf::from(r"C:\Users\Тест\файлы\пример.txt"),
+            PathBuf::from(format!(r"C:\long\{long_name}.bin")),
+        ];
+        #[cfg(windows)]
+        {
+            use std::os::windows::ffi::OsStringExt;
+            expected.push(PathBuf::from(std::ffi::OsString::from_wide(&[
+                b'C' as u16,
+                b':' as u16,
+                b'\\' as u16,
+                0xD800,
+                b'z' as u16,
+            ])));
+        }
+
+        write_paths_file(&file_path, &expected).unwrap();
+        assert_eq!(read_paths_file(&file_path).unwrap(), expected);
+        assert!(file_path.exists());
+
+        assert_eq!(read_and_remove_paths_file(&file_path).unwrap(), expected);
+        assert!(!file_path.exists());
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

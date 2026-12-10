@@ -30,8 +30,8 @@ name = "zapw"
 path = "src/bin/zapw.rs"
 
 [workspace]
-members = ["src/bin/zapg"]
-default-members = [".", "src/bin/zapg"]
+members = ["src/bin/zapg", "src/shell_ext"]
+default-members = [".", "src/bin/zapg", "src/shell_ext"]
 resolver = "2"
 
 [dependencies]

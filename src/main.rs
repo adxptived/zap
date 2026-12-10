@@ -832,6 +832,9 @@ mod tests {
     fn test_paths_skipped_by_stop_are_reported_cancelled() {
         // Regression: paths never started after Ctrl+C produced no error,
         // so the journal recorded them as successfully deleted.
+        let _guard = stop::TEST_FLAG_SERIAL
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
         let cli::CliAction::Run(options) = cli::parse_args(
             [
                 "--yes",

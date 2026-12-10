@@ -46,8 +46,13 @@ impl ZapRootView {
                     self.tr("All items processed", "Все объекты обработаны")
                         .to_owned()
                 } else {
-                    self.tr("Completed with errors", "Завершено с ошибками")
-                        .to_owned()
+                    format!(
+                        "{}: {} · {}: {}",
+                        self.tr("Completed", "Выполнено"),
+                        counts.done,
+                        self.tr("Failed", "Не выполнено"),
+                        counts.failed
+                    )
                 }
             });
 
@@ -55,6 +60,8 @@ impl ZapRootView {
             theme.accent_bg
         } else if counts.failed == 0 {
             theme.success
+        } else if counts.done > 0 {
+            theme.text_secondary
         } else {
             theme.danger
         };
@@ -70,7 +77,11 @@ impl ZapRootView {
         } else if counts.failed == 0 {
             self.tr("Completed", "Завершено")
         } else {
-            self.tr("Completed with issues", "Завершено с ошибками")
+            if counts.done > 0 {
+                self.tr("Partially completed", "Выполнено частично")
+            } else {
+                self.tr("Could not complete", "Не удалось выполнить")
+            }
         };
 
         let mut root = div()
@@ -248,6 +259,44 @@ impl ZapRootView {
             root = root.child(summary);
         }
 
+        // Partial-success summary keeps the overall result separate from the
+        // individual objects that could not be removed.
+        if !running && counts.failed > 0 && counts.done > 0 {
+            root = root.child(
+                div()
+                    .px(px(12.))
+                    .py(px(10.))
+                    .rounded(theme.radius_md)
+                    .bg(theme.danger.opacity(0.10))
+                    .border_1()
+                    .border_color(theme.danger.opacity(0.30))
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .child(
+                        div()
+                            .text_size(px(12.5))
+                            .text_color(theme.danger)
+                            .child(self.tr(
+                                "Completed with skipped items",
+                                "Выполнено с пропущенными объектами",
+                            )),
+                    )
+                    .child(
+                        div()
+                            .font_family(theme.font_mono.clone())
+                            .text_size(px(12.))
+                            .text_color(theme.text_primary)
+                            .child(format!(
+                                "{} OK · {} {}",
+                                counts.done,
+                                counts.failed,
+                                self.tr("failed", "ошибок")
+                            )),
+                    ),
+            );
+        }
+
         // Error list
         if counts.failed > 0 {
             let failures: Vec<_> = self
@@ -410,6 +459,8 @@ impl ZapRootView {
                     .on_click(cx.listener(|this, _, _, cx| {
                         this.app.clear_items();
                         this.selected_index = None;
+                        #[cfg(windows)]
+                        this.app.update_taskbar(0.0, &this.app.status_counts());
                         cx.notify();
                     })),
             );

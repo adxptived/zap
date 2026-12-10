@@ -102,7 +102,28 @@ const DROPEFFECT_COPY: u32 = 1;
 const CF_HDROP: u16 = 15;
 const DVASPECT_CONTENT: u32 = 1;
 const TYMED_HGLOBAL: u32 = 1;
-const CFSTR_SHELLIDLIST: &[u16] = &[67, 70, 95, 83, 72, 69, 76, 76, 73, 68, 76, 73, 83, 84, 0];
+const CFSTR_SHELLIDLIST: &[u16] = &[
+    b'S' as u16,
+    b'h' as u16,
+    b'e' as u16,
+    b'l' as u16,
+    b'l' as u16,
+    b' ' as u16,
+    b'I' as u16,
+    b'D' as u16,
+    b'L' as u16,
+    b'i' as u16,
+    b's' as u16,
+    b't' as u16,
+    b' ' as u16,
+    b'A' as u16,
+    b'r' as u16,
+    b'r' as u16,
+    b'a' as u16,
+    b'y' as u16,
+    0,
+];
+const CP_ACP: u32 = 0;
 const WM_TIMER: u32 = 0x0113;
 
 #[repr(C)]
@@ -158,6 +179,14 @@ extern "system" {
     fn GlobalLock(h_mem: Ptr) -> Ptr;
     fn GlobalUnlock(h_mem: Ptr) -> i32;
     fn GlobalSize(h_mem: Ptr) -> usize;
+    fn MultiByteToWideChar(
+        code_page: u32,
+        dw_flags: u32,
+        lp_multi_byte_str: *const u8,
+        cb_multi_byte: i32,
+        lp_wide_char_str: *mut u16,
+        cch_wide_char: i32,
+    ) -> i32;
 }
 
 #[link(name = "user32")]
@@ -179,15 +208,71 @@ extern "system" {
 #[link(name = "shell32")]
 extern "system" {
     fn SHGetPathFromIDListW(pidl: Ptr, path: *mut u16) -> i32;
+    fn ILCombine(pidl1: Ptr, pidl2: Ptr) -> Ptr;
+    fn ILFree(pidl: Ptr);
 }
 
 /// Parse a `CF_HDROP` (`DROPFILES` + double-NUL list) buffer into `PathBuf`s.
 ///
 /// Supports `fWide != 0` (UTF-16LE, lossless for unpaired surrogates and
-/// paths longer than `MAX_PATH`). Returns an empty `Vec` for `fWide == 0`
-/// (ANSI) or malformed/out-of-bounds headers.
+/// paths longer than `MAX_PATH`) as well as `fWide == 0` (ANSI code page).
+/// Returns an empty `Vec` for malformed/out-of-bounds headers.
 pub fn parse_hdrop(buf: &[u8]) -> Vec<PathBuf> {
     parse_hdrop_checked(buf).unwrap_or_default()
+}
+
+fn pidl_within_buf(buf: &[u8], offset: usize) -> bool {
+    let mut pos = offset;
+    while pos + 2 <= buf.len() {
+        let cb = u16::from_le_bytes([buf[pos], buf[pos + 1]]) as usize;
+        if cb == 0 {
+            return true;
+        }
+        if cb < 2 || pos.checked_add(cb).is_none_or(|next| next > buf.len()) {
+            return false;
+        }
+        pos += cb;
+    }
+    false
+}
+
+unsafe fn parse_cida_paths(buf: &[u8]) -> Option<Vec<PathBuf>> {
+    if buf.len() < 8 {
+        return None;
+    }
+    // CIDA::cidl is the number of children; aoffset[0] is the parent PIDL
+    // and aoffset[1..=cidl] are child PIDLs relative to the parent.
+    let child_count = u32::from_le_bytes(buf[0..4].try_into().ok()?) as usize;
+    let offset_count = child_count.checked_add(1)?;
+    if child_count == 0
+        || child_count > 1_000_000
+        || 4usize.checked_add(offset_count.checked_mul(4)?)? > buf.len()
+    {
+        return None;
+    }
+    let parent_off = u32::from_le_bytes(buf[4..8].try_into().ok()?) as usize;
+    if !pidl_within_buf(buf, parent_off) {
+        return None;
+    }
+    let parent_pidl = buf[parent_off..].as_ptr() as Ptr;
+    let mut wide = vec![0u16; 32768];
+    let mut paths = Vec::with_capacity(child_count);
+    for i in 1..=child_count {
+        let child_off = u32::from_le_bytes(buf[4 + i * 4..8 + i * 4].try_into().ok()?) as usize;
+        if !pidl_within_buf(buf, child_off) {
+            return None;
+        }
+        let child_pidl = buf[child_off..].as_ptr() as Ptr;
+        let full_pidl = ILCombine(parent_pidl, child_pidl);
+        if !full_pidl.is_null() {
+            if SHGetPathFromIDListW(full_pidl, wide.as_mut_ptr()) != 0 {
+                let len = wide.iter().position(|u| *u == 0).unwrap_or(wide.len());
+                paths.push(PathBuf::from(OsString::from_wide(&wide[..len])));
+            }
+            ILFree(full_pidl);
+        }
+    }
+    (!paths.is_empty()).then_some(paths)
 }
 
 unsafe fn shellidlist_paths(data_obj: Ptr) -> Option<Vec<PathBuf>> {
@@ -210,39 +295,20 @@ unsafe fn shellidlist_paths(data_obj: Ptr) -> Option<Vec<PathBuf>> {
     let vtbl = *(data_obj as *const *const usize);
     let get_data: unsafe extern "system" fn(Ptr, *const FormatEtc, *mut StgMedium) -> Hresult =
         std::mem::transmute_copy::<usize, _>(&*vtbl.add(3));
-    if get_data(data_obj, &fmt, &mut medium) < 0
-        || medium.tymed != TYMED_HGLOBAL
-        || medium.union_ptr.is_null()
-    {
+    let hr = get_data(data_obj, &fmt, &mut medium);
+    if hr < 0 {
+        return None;
+    }
+    if medium.tymed != TYMED_HGLOBAL || medium.union_ptr.is_null() {
+        // IDataObject owns the medium after a successful GetData call.
+        ReleaseStgMedium(&mut medium);
         return None;
     }
     let size = GlobalSize(medium.union_ptr);
     let ptr = GlobalLock(medium.union_ptr) as *const u8;
-    let result = if !ptr.is_null() && size >= 4 {
+    let result = if !ptr.is_null() && size >= 8 {
         let buf = std::slice::from_raw_parts(ptr, size);
-        let count = u32::from_le_bytes(buf[0..4].try_into().ok()?) as usize;
-        if count == 0 || count > 4096 || 4usize.checked_add(count.checked_mul(4)?)? > buf.len() {
-            None
-        } else {
-            let mut paths = Vec::with_capacity(count);
-            for i in 0..count {
-                let start = u32::from_le_bytes(buf[4 + i * 4..8 + i * 4].try_into().ok()?) as usize;
-                let end = if i + 1 < count {
-                    u32::from_le_bytes(buf[8 + i * 4..12 + i * 4].try_into().ok()?) as usize
-                } else {
-                    buf.len()
-                };
-                if start >= end || end > buf.len() {
-                    return None;
-                }
-                let mut wide = vec![0u16; 32768];
-                if SHGetPathFromIDListW(buf[start..].as_ptr() as Ptr, wide.as_mut_ptr()) != 0 {
-                    let len = wide.iter().position(|u| *u == 0).unwrap_or(wide.len());
-                    paths.push(PathBuf::from(OsString::from_wide(&wide[..len])));
-                }
-            }
-            (!paths.is_empty()).then_some(paths)
-        }
+        parse_cida_paths(buf)
     } else {
         None
     };
@@ -253,6 +319,28 @@ unsafe fn shellidlist_paths(data_obj: Ptr) -> Option<Vec<PathBuf>> {
     result
 }
 
+fn ansi_bytes_to_path(bytes: &[u8]) -> Option<PathBuf> {
+    let len = i32::try_from(bytes.len()).ok()?;
+    if len == 0 {
+        return None;
+    }
+    // SAFETY: Valid slice and length; MultiByteToWideChar queries required UTF-16 buffer length.
+    let needed =
+        unsafe { MultiByteToWideChar(CP_ACP, 0, bytes.as_ptr(), len, std::ptr::null_mut(), 0) };
+    if needed <= 0 {
+        return None;
+    }
+    let mut wide = vec![0u16; needed as usize];
+    // SAFETY: `wide` is allocated to `needed` u16 units.
+    let written =
+        unsafe { MultiByteToWideChar(CP_ACP, 0, bytes.as_ptr(), len, wide.as_mut_ptr(), needed) };
+    if written <= 0 {
+        return None;
+    }
+    wide.truncate(written as usize);
+    Some(PathBuf::from(OsString::from_wide(&wide)))
+}
+
 fn parse_hdrop_checked(buf: &[u8]) -> Option<Vec<PathBuf>> {
     // DROPFILES: pFiles (u32), pt.x (i32), pt.y (i32), fNC (i32), fWide (i32) = 20 bytes.
     const HEADER_LEN: usize = 20;
@@ -261,15 +349,33 @@ fn parse_hdrop_checked(buf: &[u8]) -> Option<Vec<PathBuf>> {
     }
     let p_files = u32::from_le_bytes([buf[0], buf[1], buf[2], buf[3]]) as usize;
     let f_wide = i32::from_le_bytes([buf[16], buf[17], buf[18], buf[19]]);
-    if f_wide == 0
-        || p_files < HEADER_LEN
-        || p_files >= buf.len()
-        || !(buf.len() - p_files).is_multiple_of(2)
-    {
+    if p_files < HEADER_LEN || p_files >= buf.len() {
         return None;
     }
 
     let data = &buf[p_files..];
+    if f_wide == 0 {
+        let mut paths = Vec::new();
+        let mut start = 0usize;
+        let mut terminated = false;
+        for (idx, &b) in data.iter().enumerate() {
+            if b == 0 {
+                if idx == start {
+                    terminated = true;
+                    break;
+                }
+                if let Some(p) = ansi_bytes_to_path(&data[start..idx]) {
+                    paths.push(p);
+                }
+                start = idx + 1;
+            }
+        }
+        if !terminated || paths.is_empty() {
+            return None;
+        }
+        return Some(paths);
+    }
+
     let mut paths = Vec::new();
     let mut current: Vec<u16> = Vec::new();
     let mut terminated = false;
@@ -747,9 +853,9 @@ mod tests {
         let bad_offset = build_hdrop(999, 1, &[0, 0, 0, 0]);
         assert!(parse_hdrop(&bad_offset).is_empty());
 
-        // fWide = 0 (ANSI)
-        let ansi = build_hdrop(20, 0, b"C:\\a.txt\0\0");
-        assert!(parse_hdrop(&ansi).is_empty());
+        // Truncated ANSI list without double NUL
+        let bad_ansi = build_hdrop(20, 0, b"C:\\a.txt");
+        assert!(parse_hdrop(&bad_ansi).is_empty());
 
         // Missing trailing NUL after first entry
         let truncated: Vec<u8> = r"C:\a.txt"
@@ -758,6 +864,33 @@ mod tests {
             .collect();
         let no_nul = build_hdrop(20, 1, &truncated);
         assert!(parse_hdrop(&no_nul).is_empty());
+    }
+
+    #[test]
+    fn parse_hdrop_ansi_roundtrip() {
+        let ansi = build_hdrop(20, 0, b"C:\\a.txt\0C:\\b.txt\0\0");
+        assert_eq!(
+            parse_hdrop(&ansi),
+            vec![PathBuf::from(r"C:\a.txt"), PathBuf::from(r"C:\b.txt")]
+        );
+    }
+
+    #[test]
+    fn cfstr_shellidlist_constant_matches_windows_format_name() {
+        let len = CFSTR_SHELLIDLIST.len() - 1;
+        assert_eq!(CFSTR_SHELLIDLIST[len], 0);
+        let decoded = String::from_utf16(&CFSTR_SHELLIDLIST[..len]).unwrap();
+        assert_eq!(decoded, "Shell IDList Array");
+    }
+
+    #[test]
+    fn pidl_bounds_validation_checks_terminator() {
+        let valid = [4, 0, 1, 2, 0, 0];
+        assert!(pidl_within_buf(&valid, 0));
+        let truncated = [4, 0, 1, 2];
+        assert!(!pidl_within_buf(&truncated, 0));
+        let bad_cb = [1, 0, 0, 0];
+        assert!(!pidl_within_buf(&bad_cb, 0));
     }
 
     #[test]
