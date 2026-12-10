@@ -15,7 +15,7 @@
 </p>
 
 <p align="center">
-  <img src="assets/screenshots/dialog-1.4.0.png" width="462" alt="Zap deletion dialog" />
+  <img src="assets/screenshots/gpui-main.png" width="407" alt="Zap GPUI main window" />
 </p>
 
 Deleting `node_modules`, build output or a huge checkout with Explorer can take
@@ -52,6 +52,19 @@ Right-click files or folders in Explorer and open **Zap**:
 Right-clicking the empty space of a folder offers **Delete current folder…**,
 which always asks first.
 
+### Operation results
+
+Zap separates the overall result from individual failures. A run that removes
+41 of 42 items is shown as **Partially completed**, not as a total failure. The
+result view lists each item that could not be removed and explains why it was
+skipped, for example because another process is using the file or access was
+denied. You can retry only failed items, retry them as administrator, copy a
+full report, or open the journal.
+
+If **Ignore individual errors** is enabled in Settings, Zap continues after
+per-item failures. Those objects are marked as skipped and remain available in
+the report; the setting never turns a failed deletion into a success.
+
 Multi-selects of any size (thousands of files and folders) are delivered to a
 single Zap process via an Explorer COM `DropTarget` handler, so Explorer stays
 responsive and nothing is lost. When upgrading from an older version without the
@@ -71,7 +84,10 @@ Open **Zap Settings** from the Start menu, the dialog, or `zapg --settings`:
 - language (system, English, Russian);
 - the Explorer menu: submenu or flat, icons, which actions, Shift-only;
 - the default action, auto-close after success, failure messages, worker threads;
-- the operation journal — every run is logged to `%LOCALAPPDATA%\zap\journal.log`.
+- the status HUD: enabled state, monitor, corner/custom position, and dismissal delay;
+- **Ignore individual errors**, which continues the run while keeping skipped items in the report;
+- the operation journal — every run is logged to `%LOCALAPPDATA%\zap\journal.log`;
+- diagnostic tracing — `%LOCALAPPDATA%\zap\diagnostics.log`, rotated automatically when it reaches 5 MB.
 
 ## Safety
 
@@ -130,7 +146,18 @@ Requirements: Rust (MSVC toolchain) and, for the installer, Inno Setup 6.
 
 ```shell
 cargo build --release      # zap.exe, zapg.exe, zapw.exe in target\release
-rebuild.bat                # optimized build + installer in dist\output
+rebuild.bat                # optimized build + installer and portable ZIP
+```
+
+The release pipeline writes both artifacts to `dist/output`:
+
+- `Zap-Setup.exe` — per-user installer with Explorer integration;
+- `Zap-Portable.zip` — self-contained portable binaries and manifests.
+
+For packaging-only work, use:
+
+```powershell
+.\rebuild.ps1 -Installer
 ```
 
 Before sending changes:

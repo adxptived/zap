@@ -1,3 +1,13 @@
+# Keep repository guidance and agent rules tracked.
+!/.gitignore
+!/AGENTS.md
+!/CONTRIBUTING.md
+!/.github/
+!/.github/commit-convention.md
+!/.claude/
+!/.claude/agents/
+
+# Ignore local generated files.
 /target
 /target-*
 /.codex-target
