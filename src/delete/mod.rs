@@ -8,26 +8,22 @@
 //! * `retry` - single-entry removal with read-only and lock recovery;
 //! * `report` - the capped failure list and its summary text.
 
-use std::collections::HashSet;
 use std::{
     io,
     path::{Path, PathBuf},
     sync::{
-        atomic::{AtomicBool, AtomicU64, Ordering},
+        atomic::{AtomicU64, Ordering},
         Arc, Mutex,
     },
 };
 
 use indicatif::{ProgressBar, ProgressStyle};
-use rayon::iter::{ParallelBridge, ParallelIterator};
+use rayon::iter::ParallelIterator;
 use rayon::slice::ParallelSlice;
 
 use crate::filter::FilterConfig;
 use crate::protect::validate_delete_target;
-use crate::scan::{
-    scan_directory, scan_directory_plan_for_filter, scan_directory_plan_with_bar_for_filter,
-    scan_into_channel, EntryKind, ScannedEntry,
-};
+use crate::scan::{EntryKind, ScannedEntry};
 use crate::size::TreeStats;
 
 mod bulk;
@@ -48,19 +44,12 @@ pub use bulk::{
 #[cfg(test)]
 pub use directory::delete_directory;
 use directory::delete_directory_inner;
-pub use preview::preview_path;
+pub use preview::{preview_only_empty, preview_path};
+pub use report::FailureCodes;
 pub use retry::{
     delete_symlink, remove_dir_with_retry, remove_file_with_retry, remove_file_with_retry_impact,
     set_writable,
 };
-
-/// Adaptive chunk size: keeps every Rayon thread busy with roughly 256
-/// entries while clamped to [64, 65536] to avoid extremes.
-#[inline]
-fn chunk_size(total: usize) -> usize {
-    let threads = rayon::current_num_threads().max(1);
-    (total / (threads * 4)).clamp(64, 65536)
-}
 
 #[cfg(test)]
 static TEST_REMOVE_FILE_FAILURE: Mutex<Option<PathBuf>> = Mutex::new(None);
@@ -146,8 +135,8 @@ impl DeleteOptions {
 
 /// Move several top-level paths to the Recycle Bin in a single shell call.
 ///
-/// Each path goes through the same validation as `delete_path` (symlinks are
-/// unlinked directly, filesystem roots and protected paths are refused).
+/// Each path goes through the same validation as `delete_path` (links and
+/// filesystem roots are refused; protected paths require confirmation).
 /// Valid paths are then recycled in one shell operation so Explorer shows a
 /// single "Undo" entry; the shell reports each item's result separately.
 #[cfg(windows)]
@@ -176,10 +165,8 @@ pub fn recycle_paths_validated_with_progress(
                 continue;
             }
         };
-        if target.metadata.file_type().is_symlink() {
-            if let Err(err) = delete_symlink(path) {
-                errors.push((path.clone(), err));
-            }
+        if let Err(err) = ensure_recyclable(&target.metadata) {
+            errors.push((path.clone(), err));
             continue;
         }
         to_recycle.push(path);
@@ -202,20 +189,54 @@ pub fn recycle_paths_validated_with_progress(
     errors
 }
 
+// Recycle must never degrade to unlink, including for junctions.
+#[cfg(windows)]
+fn ensure_recyclable(metadata: &std::fs::Metadata) -> io::Result<()> {
+    use std::os::windows::fs::MetadataExt;
+    if metadata.file_attributes() & crate::winapi::FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+        return Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            "cannot safely recycle this link or reparse point; left untouched",
+        ));
+    }
+    Ok(())
+}
+
 pub fn delete_path(path: &Path, opts: DeleteOptions) -> io::Result<()> {
-    if opts.only_empty && !path.is_dir() {
-        if !opts.silent {
-            eprintln!("Skipping non-directory (--only-empty): {}", path.display());
-        }
-        return Ok(());
+    delete_path_outcome(path, opts).map(|_| ())
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DeleteOutcome {
+    Completed,
+    Skipped,
+}
+
+pub fn delete_path_outcome(path: &Path, opts: DeleteOptions) -> io::Result<DeleteOutcome> {
+    if opts.recycle && (opts.shred || opts.only_empty || !opts.filter.is_empty()) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "Recycle Bin mode cannot be combined with filters, --shred or --only-empty",
+        ));
+    }
+    if opts.only_empty && !opts.filter.is_empty() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "--only-empty cannot be combined with filters",
+        ));
+    }
+    #[cfg(not(windows))]
+    if opts.recycle {
+        return Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            "Recycle Bin is available only on Windows; nothing was removed",
+        ));
     }
 
     #[cfg(windows)]
     if opts.recycle {
         let target = validate_delete_target(path, opts.allow_dangerous)?;
-        if target.metadata.file_type().is_symlink() {
-            return delete_symlink_for(path, opts.impact);
-        }
+        ensure_recyclable(&target.metadata)?;
         let bar = opts.bar.clone();
         let progress = move |done: u64, total: u64| {
             if let Some(ref b) = bar {
@@ -223,18 +244,35 @@ pub fn delete_path(path: &Path, opts: DeleteOptions) -> io::Result<()> {
                 b.set_position(done);
             }
         };
-        return crate::recycle::recycle_path(path, Some(&progress));
+        return crate::recycle::recycle_path(path, Some(&progress))
+            .map(|_| DeleteOutcome::Completed);
     }
 
     delete_path_inner(path, opts)
 }
 
-fn delete_path_inner(path: &Path, opts: DeleteOptions) -> io::Result<()> {
+fn delete_path_inner(path: &Path, mut opts: DeleteOptions) -> io::Result<DeleteOutcome> {
     let target = validate_delete_target(path, opts.allow_dangerous)?;
     let metadata = target.metadata;
 
-    if metadata.file_type().is_symlink() {
-        return delete_symlink_for(path, opts.impact);
+    if opts.only_empty && !metadata.is_dir() {
+        if !opts.silent {
+            eprintln!("Skipping non-directory (--only-empty): {}", path.display());
+        }
+        return Ok(DeleteOutcome::Skipped);
+    }
+    #[cfg(windows)]
+    let is_link = {
+        use std::os::windows::fs::MetadataExt;
+        metadata.file_attributes() & crate::winapi::FILE_ATTRIBUTE_REPARSE_POINT != 0
+    };
+    #[cfg(not(windows))]
+    let is_link = metadata.file_type().is_symlink();
+    if is_link {
+        if opts.only_empty || !link_matches(path, &metadata, &opts.filter) {
+            return Ok(DeleteOutcome::Skipped);
+        }
+        return delete_symlink_for(path, opts.impact).map(|_| DeleteOutcome::Completed);
     }
 
     if metadata.is_dir() {
@@ -247,7 +285,7 @@ fn delete_path_inner(path: &Path, opts: DeleteOptions) -> io::Result<()> {
                     if let Some(ref b) = opts.bar {
                         b.finish_with_message("Deleted");
                     }
-                    Ok(())
+                    Ok(DeleteOutcome::Completed)
                 }
                 Err(e) if e.kind() == io::ErrorKind::DirectoryNotEmpty => {
                     if let Some(ref b) = opts.bar {
@@ -255,11 +293,27 @@ fn delete_path_inner(path: &Path, opts: DeleteOptions) -> io::Result<()> {
                     } else if !opts.silent {
                         eprintln!("Skipping non-empty directory: {}", path.display());
                     }
-                    Ok(())
+                    Ok(DeleteOutcome::Skipped)
                 }
                 Err(e) => Err(e),
             };
         }
+        // The streaming walker reports a final count even for zero matches.
+        // Do not re-probe the path after deletion: it may have been replaced.
+        let removed = if opts.filter.is_empty() {
+            None
+        } else {
+            let count = Arc::new(std::sync::atomic::AtomicU64::new(0));
+            let saved = count.clone();
+            let callback = opts.progress.take();
+            opts.progress = Some(Arc::new(move |done| {
+                saved.store(done, std::sync::atomic::Ordering::Relaxed);
+                if let Some(cb) = &callback {
+                    cb(done);
+                }
+            }));
+            Some(count)
+        };
         delete_directory_inner(
             path,
             opts.threads,
@@ -269,6 +323,13 @@ fn delete_path_inner(path: &Path, opts: DeleteOptions) -> io::Result<()> {
             &opts.filter,
             opts.shred,
             opts.impact,
+        )?;
+        Ok(
+            if removed.is_some_and(|n| n.load(std::sync::atomic::Ordering::Relaxed) == 0) {
+                DeleteOutcome::Skipped
+            } else {
+                DeleteOutcome::Completed
+            },
         )
     } else if metadata.is_file() {
         // Top-level file roots must respect --include/--exclude/--min-size
@@ -288,7 +349,7 @@ fn delete_path_inner(path: &Path, opts: DeleteOptions) -> io::Result<()> {
                 } else if !opts.silent {
                     eprintln!("Skipping (excluded by filter): {}", path.display());
                 }
-                return Ok(());
+                return Ok(DeleteOutcome::Skipped);
             }
         }
         if opts.shred {
@@ -296,10 +357,22 @@ fn delete_path_inner(path: &Path, opts: DeleteOptions) -> io::Result<()> {
         } else {
             remove_file_with_retry_impact(path, opts.impact)
         }
+        .map(|_| DeleteOutcome::Completed)
     } else {
         Err(io::Error::new(
             io::ErrorKind::InvalidInput,
             format!("unsupported filesystem entry: {}", path.display()),
         ))
     }
+}
+
+fn link_matches(path: &Path, metadata: &std::fs::Metadata, filter: &FilterConfig) -> bool {
+    filter.is_empty()
+        || filter.matches_relative(
+            path,
+            path.parent().unwrap_or_else(|| Path::new("")),
+            false,
+            None,
+            metadata.modified().ok(),
+        )
 }

@@ -32,6 +32,16 @@ impl FilterConfig {
         self.min_size.is_some() || self.newer_than.is_some() || self.older_than.is_some()
     }
 
+    pub(crate) fn excludes_path(&self, path: &Path, root: &Path) -> bool {
+        if self.excludes.is_empty() {
+            return false;
+        }
+        let relative = path.strip_prefix(root).unwrap_or(path).to_string_lossy();
+        self.excludes
+            .iter()
+            .any(|pattern| pattern.matches_with(&relative, glob_opts()))
+    }
+
     pub fn matches_relative(
         &self,
         full_path: &Path,
@@ -48,14 +58,18 @@ impl FilterConfig {
             }
         }
 
+        // Unknown timestamps must not turn a restrictive rule into a match.
+        if modified_time.is_none() && (self.newer_than.is_some() || self.older_than.is_some()) {
+            return false;
+        }
         if let Some(modified) = modified_time {
             if let Some(cutoff) = self.newer_than {
-                if modified < cutoff {
+                if modified <= cutoff {
                     return false;
                 }
             }
             if let Some(cutoff) = self.older_than {
-                if modified > cutoff {
+                if modified >= cutoff {
                     return false;
                 }
             }
@@ -96,15 +110,55 @@ mod tests {
 
     fn create_test_dir() -> PathBuf {
         let id = TEST_COUNTER.fetch_add(1, Ordering::Relaxed);
-        let dir = std::env::temp_dir().join(format!("zap-filter-test-{id}"));
-        let _ = fs::remove_dir_all(&dir);
-        fs::create_dir_all(&dir).unwrap();
+        let dir = std::env::temp_dir().join(format!(
+            "zap-filter-test-{}-{id}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        fs::create_dir(&dir).unwrap();
         dir
     }
 
     fn file_info(path: &Path) -> (u64, Option<SystemTime>) {
         let meta = fs::metadata(path).unwrap();
         (meta.len(), meta.modified().ok())
+    }
+
+    #[test]
+    fn date_bounds_are_strict() {
+        let cutoff = SystemTime::UNIX_EPOCH + Duration::from_secs(10);
+        for newer in [true, false] {
+            let cfg = FilterConfig {
+                newer_than: newer.then_some(cutoff),
+                older_than: (!newer).then_some(cutoff),
+                ..Default::default()
+            };
+            let matches = |time| {
+                cfg.matches_relative(Path::new("file"), Path::new(""), true, None, Some(time))
+            };
+            assert!(!matches(cutoff));
+            assert_eq!(matches(cutoff + Duration::from_secs(1)), newer);
+            assert_eq!(matches(cutoff - Duration::from_secs(1)), !newer);
+        }
+    }
+
+    #[test]
+    fn unknown_timestamp_is_not_a_match_for_date_filters() {
+        for cfg in [
+            FilterConfig {
+                newer_than: Some(SystemTime::UNIX_EPOCH),
+                ..Default::default()
+            },
+            FilterConfig {
+                older_than: Some(SystemTime::now()),
+                ..Default::default()
+            },
+        ] {
+            assert!(!cfg.matches_relative(Path::new("x"), Path::new(""), true, Some(1), None));
+        }
     }
 
     #[test]

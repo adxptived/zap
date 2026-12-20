@@ -1,6 +1,7 @@
-//! Stealth Mono design tokens for the GPUI frontend.
+//! Zap matte design tokens for the GPUI frontend.
 
-use gpui::{px, rgb, rgba, Global, Hsla, Pixels, SharedString};
+use super::controls::palette::{DARK, LAVENDER, LAVENDER_TEXT, LIGHT};
+use gpui::{px, rgb, rgba, Global, Hsla, Pixels, SharedString, WindowAppearance};
 
 #[derive(Clone)]
 pub struct Theme {
@@ -26,27 +27,32 @@ pub struct Theme {
     pub font_mono: SharedString,
 }
 
-impl Default for Theme {
-    fn default() -> Self {
+impl Theme {
+    pub fn from_appearance(appearance: WindowAppearance) -> Self {
+        let dark = matches!(
+            appearance,
+            WindowAppearance::Dark | WindowAppearance::VibrantDark
+        );
+        let s = if dark { DARK } else { LIGHT };
         Self {
-            bg_base: rgb(0x09090B).into(),
-            bg_surface: rgb(0x111114).into(),
-            bg_hover: rgb(0x18181B).into(),
-            bg_active: rgb(0x202025).into(),
-            border_subtle: rgba(0xFFFFFF14).into(),
-            border_strong: rgba(0xFFFFFF2E).into(),
-            text_primary: rgb(0xFAFAFA).into(),
-            text_secondary: rgb(0xA1A1AA).into(),
-            text_muted: rgb(0x71717A).into(),
-            accent_bg: rgb(0xFAFAFA).into(),
-            accent_fg: rgb(0x09090B).into(),
-            danger: rgb(0xEF4444).into(),
-            danger_soft: rgba(0xEF44441F).into(),
-            success: rgb(0x22C55E).into(),
-            success_soft: rgba(0x22C55E24).into(),
+            bg_base: rgb(s.base).into(),
+            bg_surface: rgb(s.card).into(),
+            bg_hover: rgb(s.hover).into(),
+            bg_active: rgb(s.selected).into(),
+            border_subtle: rgba(if dark { 0xFFFFFF14 } else { 0x17181D20 }).into(),
+            border_strong: rgba(if dark { 0xFFFFFF2E } else { 0x17181D55 }).into(),
+            text_primary: rgb(s.text).into(),
+            text_secondary: rgb(s.secondary).into(),
+            text_muted: rgb(s.muted).into(),
+            accent_bg: rgb(LAVENDER[1]).into(),
+            accent_fg: rgb(LAVENDER_TEXT).into(),
+            danger: rgb(s.danger).into(),
+            danger_soft: rgb(s.warning).into(),
+            success: rgb(s.success).into(),
+            success_soft: rgb(s.positive).into(),
             radius_sm: px(6.),
             radius_md: px(8.),
-            radius_lg: px(10.),
+            radius_lg: px(25.),
             font_sans: SharedString::from("Segoe UI Variable"),
             font_mono: SharedString::from("Cascadia Mono"),
         }

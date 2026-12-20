@@ -2,6 +2,7 @@ pub mod batch;
 pub mod cli;
 pub mod context_menu;
 pub mod delete;
+pub mod failure_report;
 pub mod filter;
 pub mod journal;
 pub mod messages;

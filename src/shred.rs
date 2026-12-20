@@ -48,34 +48,207 @@ impl Drop for ShredPermit {
 }
 
 pub fn shred_file(path: &Path, passes: usize) -> io::Result<()> {
-    let meta = fs::metadata(path)?;
+    let original = capture_original(path)?;
+    shred_selected(path, passes, &original)
+}
 
-    if meta.len() == 0 {
-        if meta.permissions().readonly() {
-            let _ = crate::delete::set_writable(path);
-        }
-        return fs::remove_file(path);
+fn changed() -> io::Error {
+    io::Error::new(
+        io::ErrorKind::InvalidData,
+        "shred target identity unavailable or changed",
+    )
+}
+
+#[cfg(windows)]
+fn open_entry(path: &Path, access: u32) -> io::Result<fs::File> {
+    use std::os::windows::fs::OpenOptionsExt;
+    const FILE_READ_ATTRIBUTES: u32 = 0x80;
+    const OPEN_REPARSE_POINT: u32 = 0x0020_0000;
+    let file = OpenOptions::new()
+        .access_mode(access | FILE_READ_ATTRIBUTES)
+        .custom_flags(OPEN_REPARSE_POINT)
+        .open(path)?;
+    validate_shred_metadata(&file.metadata()?)?;
+    Ok(file)
+}
+
+#[cfg(windows)]
+fn capture_original(path: &Path) -> io::Result<fs::File> {
+    // Pin the original before inspecting it, including empty and multi-link files.
+    open_entry(path, 0)
+}
+
+#[cfg(windows)]
+fn identity(file: &fs::File) -> io::Result<(u64, [u8; 16])> {
+    use std::os::windows::io::AsRawHandle;
+    #[repr(C)]
+    struct FileIdInfo {
+        volume: u64,
+        id: [u8; 16],
     }
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn GetFileInformationByHandleEx(
+            handle: *mut std::ffi::c_void,
+            class: i32,
+            info: *mut std::ffi::c_void,
+            size: u32,
+        ) -> i32;
+    }
+    let mut info = FileIdInfo {
+        volume: 0,
+        id: [0; 16],
+    };
+    // SAFETY: class 18 returns FILE_ID_INFO into this correctly sized live buffer.
+    if unsafe {
+        GetFileInformationByHandleEx(
+            file.as_raw_handle(),
+            18,
+            std::ptr::addr_of_mut!(info).cast(),
+            std::mem::size_of::<FileIdInfo>() as u32,
+        )
+    } == 0
+    {
+        return Err(io::Error::last_os_error());
+    }
+    if info.id == [0; 16] {
+        return Err(changed());
+    }
+    Ok((info.volume, info.id))
+}
 
-    let mut file = match OpenOptions::new().write(true).open(path) {
-        Ok(f) => f,
-        Err(e) if e.kind() == io::ErrorKind::PermissionDenied => {
-            if meta.permissions().readonly() {
-                crate::delete::set_writable(path)?;
-                OpenOptions::new().write(true).open(path)?
-            } else {
+#[cfg(windows)]
+fn shred_selected(path: &Path, passes: usize, original: &fs::File) -> io::Result<()> {
+    use crate::winapi;
+    use std::os::windows::io::OwnedHandle;
+    let expected = identity(original)?;
+    let verified = |access| {
+        let file = open_entry(path, access)?;
+        if identity(&file)? != expected {
+            return Err(changed());
+        }
+        Ok(file)
+    };
+    let shared = link_count(original)? > 1;
+    let access = winapi::ACCESS_DELETE | if shared { 0 } else { winapi::ACCESS_WRITE_DATA };
+    let mut file = match verified(access) {
+        Err(e)
+            if e.kind() == io::ErrorKind::PermissionDenied
+                && !shared
+                && original.metadata()?.permissions().readonly() =>
+        {
+            let attrs = OwnedHandle::from(verified(winapi::ACCESS_WRITE_ATTRIBUTES)?);
+            if link_count(original)? != 1 || !winapi::clear_readonly(&attrs)? {
                 return Err(e);
             }
+            verified(access)?
         }
-        Err(e) => return Err(e),
+        result => result?,
     };
-
-    let outcome = overwrite(&mut file, passes)?;
-    drop(file);
-    match outcome {
-        Overwrite::HardLinked => crate::delete::remove_file_with_retry(path),
-        Overwrite::Done => remove_with_scrubbed_name(path),
+    let scrub = !shared && matches!(overwrite(&mut file, passes)?, Overwrite::Done);
+    let handle = OwnedHandle::from(file);
+    if scrub {
+        let name: Vec<u16> = random_name().encode_utf16().collect();
+        let _ = winapi::rename_in_place(&handle, &name);
     }
+    match winapi::delete_posix(&handle) {
+        Err(e) if winapi::is_posix_delete_unsupported(&e) => winapi::delete_legacy(&handle),
+        result => result,
+    }
+}
+
+#[cfg(not(windows))]
+fn capture_original(path: &Path) -> io::Result<fs::Metadata> {
+    let meta = fs::symlink_metadata(path)?;
+    validate_shred_metadata(&meta)?;
+    Ok(meta)
+}
+
+#[cfg(unix)]
+fn verify(expected: &fs::Metadata, current: &fs::Metadata) -> io::Result<()> {
+    use std::os::unix::fs::MetadataExt;
+    validate_shred_metadata(current)?;
+    if expected.ino() == 0 || expected.dev() != current.dev() || expected.ino() != current.ino() {
+        return Err(changed());
+    }
+    Ok(())
+}
+
+#[cfg(unix)]
+fn shred_selected(path: &Path, passes: usize, expected: &fs::Metadata) -> io::Result<()> {
+    use std::os::unix::fs::{MetadataExt, PermissionsExt};
+    if expected.nlink() > 1 {
+        verify(expected, &fs::symlink_metadata(path)?)?;
+        return fs::remove_file(path);
+    }
+    let mut options = OpenOptions::new();
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        // Linux exposes O_NOFOLLOW so the open itself is race-safe. Without
+        // this, a link swap after symlink_metadata() could redirect writes.
+        const O_NOFOLLOW: i32 = 0x20_000;
+        options.custom_flags(O_NOFOLLOW);
+    }
+    #[cfg(any(target_os = "macos", target_os = "ios"))]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        const O_NOFOLLOW: i32 = 0x100;
+        options.custom_flags(O_NOFOLLOW);
+    }
+    let mut file = match options.write(true).open(path) {
+        Err(e)
+            if e.kind() == io::ErrorKind::PermissionDenied && expected.permissions().readonly() =>
+        {
+            let attrs = options.write(false).read(true).open(path)?;
+            let meta = attrs.metadata()?;
+            verify(expected, &meta)?;
+            if meta.nlink() != 1 {
+                return Err(e);
+            }
+            attrs.set_permissions(fs::Permissions::from_mode(meta.mode() | 0o200))?;
+            options.read(false).write(true).open(path)?
+        }
+        result => result?,
+    };
+    verify(expected, &file.metadata()?)?;
+    let outcome = overwrite(&mut file, passes)?;
+    verify(expected, &fs::symlink_metadata(path)?)?;
+    match outcome {
+        Overwrite::HardLinked => fs::remove_file(path),
+        Overwrite::Done => remove_with_scrubbed_name(path, expected),
+    }
+}
+
+#[cfg(not(any(windows, unix)))]
+fn shred_selected(_: &Path, _: usize, _: &fs::Metadata) -> io::Result<()> {
+    Err(changed())
+}
+
+fn validate_shred_metadata(meta: &fs::Metadata) -> io::Result<()> {
+    if meta.file_type().is_symlink() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "refusing to shred a symbolic link; link left untouched",
+        ));
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        if meta.file_attributes() & 0x0400 != 0 {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "refusing to shred a reparse point; entry left untouched",
+            ));
+        }
+    }
+    if !meta.is_file() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "shred requires a regular file",
+        ));
+    }
+    Ok(())
 }
 
 /// Result of [`overwrite`].
@@ -94,8 +267,10 @@ pub(crate) enum Overwrite {
 /// `passes - 1` random passes, then zeros, each synced to the device.
 pub(crate) fn overwrite(file: &mut fs::File, passes: usize) -> io::Result<Overwrite> {
     let _permit = ShredPermit::acquire()?;
-    if link_count(file)? > 1 {
-        return Ok(Overwrite::HardLinked);
+    match link_count(file)? {
+        0 => return Err(changed()),
+        1 => (),
+        _ => return Ok(Overwrite::HardLinked),
     }
     let passes = passes.max(MIN_SHRED_PASSES);
     let len = file.metadata()?.len();
@@ -175,19 +350,23 @@ fn link_count(_file: &fs::File) -> io::Result<u32> {
 /// entry no longer reveals what the file was called. Best-effort: if the
 /// rename fails (e.g. a name collision or permissions), fall back to
 /// deleting under the original name — content destruction already happened.
-fn remove_with_scrubbed_name(path: &Path) -> io::Result<()> {
+#[cfg(unix)]
+fn remove_with_scrubbed_name(path: &Path, expected: &fs::Metadata) -> io::Result<()> {
     if let Some(parent) = path.parent() {
         for _ in 0..3 {
+            verify(expected, &fs::symlink_metadata(path)?)?;
             let scrubbed = parent.join(random_name());
-            if scrubbed.exists() {
+            if fs::symlink_metadata(&scrubbed).is_ok() {
                 continue;
             }
             if fs::rename(path, &scrubbed).is_ok() {
+                verify(expected, &fs::symlink_metadata(&scrubbed)?)?;
                 return fs::remove_file(&scrubbed);
             }
             break;
         }
     }
+    verify(expected, &fs::symlink_metadata(path)?)?;
     fs::remove_file(path)
 }
 
@@ -201,10 +380,31 @@ mod tests {
 
     fn temp_dir() -> std::path::PathBuf {
         let id = COUNTER.fetch_add(1, Ordering::Relaxed);
-        let dir = std::env::temp_dir().join(format!("zap-shred-test-{}", id));
-        let _ = fs::remove_dir_all(&dir);
-        fs::create_dir_all(&dir).unwrap();
+        let dir = std::env::temp_dir().join(format!("zap-shred-test-{}-{}", id, random_name()));
+        fs::create_dir(&dir).unwrap();
         dir
+    }
+
+    #[test]
+    fn replacement_survives_shred_open() {
+        for data in [b"original".as_slice(), b""] {
+            let dir = temp_dir();
+            let path = dir.join("selected");
+            let moved = dir.join("moved");
+            fs::write(&path, data).unwrap();
+            {
+                let original = capture_original(&path).unwrap();
+                fs::rename(&path, &moved).unwrap();
+                fs::write(&path, b"survivor").unwrap();
+                assert_eq!(
+                    shred_selected(&path, 1, &original).unwrap_err().kind(),
+                    io::ErrorKind::InvalidData
+                );
+                assert_eq!(fs::read(&path).unwrap(), b"survivor");
+                assert_eq!(fs::read(&moved).unwrap(), data);
+            }
+            fs::remove_dir_all(dir).unwrap();
+        }
     }
 
     #[test]
@@ -228,6 +428,27 @@ mod tests {
 
         shred_file(&path, 7).unwrap();
         assert!(!path.exists());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn test_shred_file_rejects_symlink_without_touching_target() {
+        use std::os::unix::fs::symlink;
+
+        let dir = temp_dir();
+        let target = dir.join("outside.txt");
+        let link = dir.join("selected.txt");
+        fs::write(&target, b"must survive").unwrap();
+        symlink(&target, &link).unwrap();
+
+        let err = shred_file(&link, 3).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
+        assert_eq!(fs::read(&target).unwrap(), b"must survive");
+        assert!(fs::symlink_metadata(&link)
+            .unwrap()
+            .file_type()
+            .is_symlink());
         let _ = fs::remove_dir_all(&dir);
     }
 
@@ -266,6 +487,21 @@ mod tests {
         assert!(!link.exists());
         assert_eq!(fs::read(&outside).unwrap(), b"IMPORTANT DATA");
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn shred_readonly_files() {
+        let dir = temp_dir();
+        let path = dir.join("readonly");
+        for data in [b"original".as_slice(), b""] {
+            fs::write(&path, data).unwrap();
+            let mut permissions = fs::metadata(&path).unwrap().permissions();
+            permissions.set_readonly(true);
+            fs::set_permissions(&path, permissions).unwrap();
+            shred_file(&path, 1).unwrap();
+            assert!(!path.exists());
+        }
+        fs::remove_dir(dir).unwrap();
     }
 
     #[test]

@@ -20,7 +20,6 @@ impl SettingRow {
         }
     }
 
-    #[allow(dead_code)]
     pub fn description(mut self, desc: impl Into<SharedString>) -> Self {
         self.description = Some(desc.into());
         self
@@ -53,9 +52,10 @@ impl RenderOnce for SettingRow {
 
         let row = div()
             .w_full()
-            .min_h(px(40.))
-            .px(px(12.))
-            .py(px(8.))
+            .min_h(px(41.))
+            .flex_none()
+            .px(px(2.))
+            .py(px(6.))
             .flex()
             .items_center()
             .justify_between()
@@ -64,7 +64,7 @@ impl RenderOnce for SettingRow {
             .child(self.control);
 
         if self.disabled {
-            row.opacity(0.4)
+            row.opacity(0.62)
         } else {
             row
         }

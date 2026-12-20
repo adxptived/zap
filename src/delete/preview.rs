@@ -10,9 +10,27 @@ pub fn preview_path(
     filter: &FilterConfig,
     allow_dangerous: bool,
 ) -> io::Result<TreeStats> {
+    if crate::scan::stop_checkpoint() {
+        return Err(crate::scan::interrupted());
+    }
     let metadata = validate_delete_target(path, allow_dangerous)?.metadata;
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        if metadata.file_attributes() & crate::winapi::FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+            return Ok(if link_matches(path, &metadata, filter) {
+                TreeStats::link()
+            } else {
+                TreeStats::default()
+            });
+        }
+    }
     if metadata.file_type().is_symlink() {
-        return Ok(TreeStats::link());
+        return Ok(if link_matches(path, &metadata, filter) {
+            TreeStats::link()
+        } else {
+            TreeStats::default()
+        });
     }
     if metadata.is_file() {
         let base = path.parent().unwrap_or_else(|| Path::new(""));
@@ -36,58 +54,28 @@ pub fn preview_path(
             format!("unsupported filesystem entry: {}", path.display()),
         ));
     }
-    if filter.is_empty() {
-        // Listing-based on Windows: no per-file open.
-        return Ok(crate::size::tree_stats(path));
-    }
-    preview_filtered_dir(path, filter)
+    crate::size::selected_stats(path, filter, crate::scan::stop_checkpoint)
 }
 
-fn preview_filtered_dir(root: &Path, filter: &FilterConfig) -> io::Result<TreeStats> {
-    /// Mark `start` and its ancestors up to `root` as kept. Stops at the
-    /// first one already marked: its ancestors were marked with it.
-    fn keep_ancestors(kept: &mut HashSet<PathBuf>, start: Option<&Path>, root: &Path) {
-        let mut current = start;
-        while let Some(dir) = current {
-            if !kept.insert(dir.to_path_buf()) || dir == root {
-                break;
-            }
-            current = dir.parent();
+/// --only-empty never removes a file, a directory link, or a non-empty directory.
+pub fn preview_only_empty(path: &Path, allow_dangerous: bool) -> io::Result<TreeStats> {
+    if crate::scan::stop_checkpoint() {
+        return Err(crate::scan::interrupted());
+    }
+    let metadata = validate_delete_target(path, allow_dangerous)?.metadata;
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        if metadata.file_attributes() & crate::winapi::FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+            return Ok(TreeStats::default());
         }
     }
-
-    let entries = scan_directory(root)?;
-    let mut kept: HashSet<PathBuf> = HashSet::new();
-    let mut candidate_dirs: Vec<&Path> = Vec::new();
-    let mut stats = TreeStats::default();
-    for entry in &entries {
-        let is_file = matches!(entry.kind, EntryKind::File);
-        let matches = filter.matches_relative(
-            &entry.path,
-            root,
-            is_file,
-            entry.file_size,
-            entry.modified_time,
-        );
-        match entry.kind {
-            // The root is removed only when nothing below it is kept.
-            EntryKind::Dir { depth: 0 } => {}
-            EntryKind::Dir { .. } if matches => candidate_dirs.push(&entry.path),
-            EntryKind::Dir { .. } => keep_ancestors(&mut kept, Some(&entry.path), root),
-            EntryKind::File if matches => stats += TreeStats::file(entry.file_size.unwrap_or(0)),
-            EntryKind::Symlink if matches => stats += TreeStats::link(),
-            EntryKind::File | EntryKind::Symlink => {
-                keep_ancestors(&mut kept, entry.path.parent(), root)
-            }
-        }
+    if !metadata.is_dir()
+        || metadata.file_type().is_symlink()
+        || std::fs::read_dir(path)?.next().transpose()?.is_some()
+    {
+        Ok(TreeStats::default())
+    } else {
+        Ok(TreeStats::dir())
     }
-    for dir in candidate_dirs {
-        if !kept.contains(dir) {
-            stats += TreeStats::dir();
-        }
-    }
-    if !kept.contains(root) {
-        stats += TreeStats::dir();
-    }
-    Ok(stats)
 }

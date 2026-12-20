@@ -49,6 +49,7 @@ impl RenderOnce for Stepper {
         let bg_hover = theme.bg_hover;
         let bg_active = theme.bg_active;
 
+        let focus_color = theme.success;
         let container = div()
             .id(self.id)
             .flex()
@@ -60,7 +61,8 @@ impl RenderOnce for Stepper {
             .child(
                 div()
                     .id("stepper-dec")
-                    .size(px(26.))
+                    .size(px(30.))
+                    .border_1()
                     .flex()
                     .items_center()
                     .justify_center()
@@ -70,6 +72,8 @@ impl RenderOnce for Stepper {
                         el.cursor_pointer()
                             .hover(move |s| s.bg(bg_hover))
                             .active(move |s| s.bg(bg_active))
+                            .tab_index(0)
+                            .focus(move |s| s.border_color(focus_color))
                             .on_click(move |_, window, cx| {
                                 if let Some(ref cb) = on_change_dec {
                                     cb(&-1, window, cx);
@@ -99,7 +103,8 @@ impl RenderOnce for Stepper {
             .child(
                 div()
                     .id("stepper-inc")
-                    .size(px(26.))
+                    .size(px(30.))
+                    .border_1()
                     .flex()
                     .items_center()
                     .justify_center()
@@ -109,6 +114,8 @@ impl RenderOnce for Stepper {
                         el.cursor_pointer()
                             .hover(move |s| s.bg(bg_hover))
                             .active(move |s| s.bg(bg_active))
+                            .tab_index(0)
+                            .focus(move |s| s.border_color(focus_color))
                             .on_click(move |_, window, cx| {
                                 if let Some(ref cb) = on_change_inc {
                                     cb(&1, window, cx);

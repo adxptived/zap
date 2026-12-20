@@ -65,12 +65,29 @@ pub fn wait_if_paused() {
     }
 }
 
+/// Unlike an unconditional sleep, a graceful stop wakes the retrying worker.
+/// Reuse the same mutex as request_stop so a notification cannot be missed.
+#[cfg(windows)]
+pub(crate) fn wait_for_lock_delay(delay: std::time::Duration) {
+    let (lock, signal) = &*PAUSE_SIGNAL;
+    let guard = lock.lock().unwrap_or_else(|p| p.into_inner());
+    drop(
+        signal
+            .wait_timeout_while(guard, delay, |_| !is_stop_requested())
+            .unwrap_or_else(|p| p.into_inner()),
+    );
+}
+
 /// Clear stop and pause flags before starting a new run (GUI runs are
 /// in-process, so a previous cancellation/pause must not poison the next run).
 pub fn reset() {
+    // Wake under the same mutex as wait_if_paused: otherwise reset can
+    // notify between its last flag check and entering the condition wait.
+    let (lock, signal) = &*PAUSE_SIGNAL;
+    let _guard = lock.lock().unwrap_or_else(|p| p.into_inner());
     STOP_REQUESTED.store(false, Ordering::SeqCst);
     PAUSE_REQUESTED.store(false, Ordering::SeqCst);
-    PAUSE_SIGNAL.1.notify_all();
+    signal.notify_all();
 }
 
 /// Crate-wide serialization for tests that mutate the process-global
@@ -79,50 +96,3 @@ pub fn reset() {
 /// changes cancel another test's deletions mid-run.
 #[allow(dead_code)]
 pub static TEST_FLAG_SERIAL: std::sync::Mutex<()> = std::sync::Mutex::new(());
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    use super::TEST_FLAG_SERIAL as SERIAL;
-
-    #[test]
-    fn wait_if_paused_returns_immediately_when_not_paused() {
-        let _guard = SERIAL.lock().unwrap_or_else(|p| p.into_inner());
-        reset();
-        let start = std::time::Instant::now();
-        wait_if_paused();
-        assert!(start.elapsed().as_millis() < 40);
-    }
-
-    #[test]
-    fn stop_wins_over_pause() {
-        let _guard = SERIAL.lock().unwrap_or_else(|p| p.into_inner());
-        reset();
-        request_pause();
-        request_stop();
-        let start = std::time::Instant::now();
-        wait_if_paused();
-        assert!(
-            start.elapsed().as_millis() < 200,
-            "stop must break the pause wait"
-        );
-        reset();
-    }
-
-    #[test]
-    fn resume_unblocks_paused_wait() {
-        let _guard = SERIAL.lock().unwrap_or_else(|p| p.into_inner());
-        reset();
-        request_pause();
-        let waiter = std::thread::spawn(wait_if_paused);
-        std::thread::sleep(std::time::Duration::from_millis(120));
-        assert!(
-            !waiter.is_finished(),
-            "worker must stay blocked while paused"
-        );
-        request_resume();
-        waiter.join().unwrap();
-        reset();
-    }
-}

@@ -1,23 +1,47 @@
-use super::report::{failure_summary, lock_failures, push_failure, DeletionFailure};
+use super::report::{lock_failures, push_failure, FailureReport};
 use super::*;
+use crate::scan::SelectedEntry;
 
-/// Dispatch a single file/symlink entry to the appropriate delete fn.
-#[inline]
-fn delete_entry(
-    entry: &ScannedEntry,
+struct BatchRemover {
+    #[cfg(windows)]
+    native: crate::tree_delete::EntryRemover,
+    #[cfg(not(windows))]
     shred: bool,
+    #[cfg(not(windows))]
     impact: crate::parallelism::Impact,
-) -> io::Result<()> {
-    match &entry.kind {
-        EntryKind::Symlink => delete_symlink_for(&entry.path, impact),
-        EntryKind::File => {
-            if shred {
-                crate::shred::shred_file(&entry.path, 3)
-            } else {
-                remove_file_with_retry_impact(&entry.path, impact)
+}
+impl BatchRemover {
+    fn remove(&self, item: &SelectedEntry) -> io::Result<()> {
+        let entry: &ScannedEntry = &item.entry;
+        #[cfg(windows)]
+        {
+            if matches!(entry.kind, EntryKind::Dir { .. }) {
+                return self.native.delete_open_dir(&item.handle);
+            }
+            self.native.remove(
+                &item.handle,
+                &item.name,
+                item.is_dir,
+                matches!(entry.kind, EntryKind::Symlink),
+            )
+        }
+        #[cfg(not(windows))]
+        {
+            let impact = self.impact;
+            let shred = self.shred;
+
+            match &entry.kind {
+                EntryKind::Symlink => delete_symlink_for(&entry.path, impact),
+                EntryKind::File => {
+                    if shred {
+                        crate::shred::shred_file(&entry.path, 3)
+                    } else {
+                        remove_file_with_retry_impact(&entry.path, impact)
+                    }
+                }
+                EntryKind::Dir { .. } => remove_dir_with_retry_impact(&entry.path, impact),
             }
         }
-        EntryKind::Dir { .. } => Ok(()),
     }
 }
 
@@ -28,14 +52,13 @@ fn delete_entry(
 #[allow(clippy::too_many_arguments)]
 #[inline]
 fn process_file_batch(
-    chunk: &[ScannedEntry],
-    shred: bool,
+    chunk: &[SelectedEntry],
+    remover: &BatchRemover,
     error_count: &AtomicU64,
-    failures: &Mutex<Vec<DeletionFailure>>,
+    failures: &Mutex<FailureReport>,
     bar: Option<&ProgressBar>,
     processed_count: Option<&AtomicU64>,
     progress: Option<&(dyn Fn(u64) + Send + Sync)>,
-    impact: crate::parallelism::Impact,
 ) {
     // Honour pause and Ctrl+C between batches so huge deletions pause/stop
     // promptly. `wait_if_paused` is a single atomic load when not paused.
@@ -47,12 +70,12 @@ fn process_file_batch(
         if crate::stop::is_stop_requested() {
             return;
         }
-        if let Err(err) = delete_entry(entry, shred, impact) {
+        if let Err(err) = remover.remove(entry) {
             if crate::stop::is_stop_requested() {
                 return;
             }
             error_count.fetch_add(1, Ordering::Relaxed);
-            push_failure(failures, &entry.path, &err);
+            push_failure(failures, &entry.entry.path, &err);
         }
     }
     let processed = chunk.len() as u64;
@@ -67,61 +90,11 @@ fn process_file_batch(
     }
 }
 
-/// `keep_non_empty`: a filtered run deliberately leaves files behind, so a
-/// directory that still holds them is kept, not reported as a failure.
-#[allow(clippy::too_many_arguments)]
-fn delete_dir_batches(
-    batches: &[crate::scan::DirBatch],
-    error_count: &AtomicU64,
-    failures: &Mutex<Vec<DeletionFailure>>,
-    bar: Option<&ProgressBar>,
-    processed_count: Option<&AtomicU64>,
-    progress: Option<&(dyn Fn(u64) + Send + Sync)>,
-    keep_non_empty: bool,
-    impact: crate::parallelism::Impact,
-) {
-    for batch in batches {
-        if crate::stop::is_stop_requested() {
-            return;
-        }
-        let cs = chunk_size(batch.entries.len().max(1));
-        batch.entries.par_chunks(cs).for_each(|chunk| {
-            crate::stop::wait_if_paused();
-            if crate::stop::is_stop_requested() {
-                return;
-            }
-            for entry in chunk {
-                match remove_dir_with_retry_impact(&entry.path, impact) {
-                    Ok(()) => {}
-                    Err(err)
-                        if keep_non_empty && err.kind() == io::ErrorKind::DirectoryNotEmpty => {}
-                    Err(_) if crate::stop::is_stop_requested() => return,
-                    Err(err) => {
-                        error_count.fetch_add(1, Ordering::Relaxed);
-                        push_failure(failures, &entry.path, &err);
-                    }
-                }
-            }
-            let chunk_len = chunk.len() as u64;
-            if let Some(b) = bar {
-                b.inc(chunk_len);
-            }
-            if let Some(count) = processed_count {
-                let total = count.fetch_add(chunk_len, Ordering::Relaxed) + chunk_len;
-                if let Some(cb) = progress {
-                    cb(total);
-                }
-            }
-        });
-    }
-}
-
-/// `keep_non_empty_root`: see [`delete_dir_batches`]; the root of a filtered
-/// run is removed only when nothing was kept inside it.
+/// A filtered run deliberately leaves unmatched entries behind.
 fn finalize(
     root: &Path,
     total_errors: u64,
-    failures: &Mutex<Vec<DeletionFailure>>,
+    failures: &Mutex<FailureReport>,
     bar: Option<ProgressBar>,
     keep_non_empty_root: bool,
     impact: crate::parallelism::Impact,
@@ -131,7 +104,7 @@ fn finalize(
             b.finish_with_message(format!("Failed ({total_errors} entries)"));
         }
         let failures = lock_failures(failures);
-        return Err(io::Error::other(failure_summary(total_errors, &failures)));
+        return Err(io::Error::other(failures.summary()));
     }
 
     if crate::stop::is_stop_requested() {
@@ -173,7 +146,7 @@ fn finalize(
 #[cfg(windows)]
 struct CountingSink<'a> {
     errors: &'a AtomicU64,
-    failures: &'a Mutex<Vec<DeletionFailure>>,
+    failures: &'a Mutex<FailureReport>,
 }
 
 #[cfg(windows)]
@@ -208,7 +181,7 @@ fn delete_directory_fast(
     }
 
     let errors = AtomicU64::new(0);
-    let failures = Mutex::new(Vec::<DeletionFailure>::new());
+    let failures = Mutex::new(FailureReport::default());
     let sink = CountingSink {
         errors: &errors,
         failures: &failures,
@@ -225,14 +198,16 @@ fn delete_directory_fast(
         }
     };
     let final_removed = {
+        let removed = AtomicU64::new(0);
         let deleter = crate::tree_delete::TreeDeleter::new(
             shred,
             impact,
             &sink,
+            &removed,
             has_progress.then_some(&on_progress as &(dyn Fn(u64) + Sync)),
         );
         deleter.clear(&root);
-        deleter.removed.load(Ordering::Relaxed)
+        removed.load(Ordering::Relaxed)
     };
     if has_progress {
         on_progress(final_removed);
@@ -253,157 +228,11 @@ fn delete_directory_fast(
 }
 
 // ---------------------------------------------------------------------------
-// Pipeline delete (no filter active, non-Windows)
-// ---------------------------------------------------------------------------
-
-#[cfg_attr(windows, allow(dead_code))]
-fn delete_directory_pipeline(
-    path: &Path,
-    bar: Option<ProgressBar>,
-    progress: Option<Arc<dyn Fn(u64) + Send + Sync>>,
-    shred: bool,
-    impact: crate::parallelism::Impact,
-) -> io::Result<()> {
-    // Both queues derive from the common worker budget. This keeps memory
-    // bounded even when a machine exposes hundreds of logical CPUs.
-    let workers = rayon::current_num_threads().min(crate::parallelism::MAX_WORKERS);
-    let queue_cap = crate::parallelism::queue_capacity_for(workers, impact);
-    let (scan_tx, scan_rx) = crossbeam_channel::bounded::<ScannedEntry>(queue_cap);
-
-    // Keep only a small number of ready batches ahead of Rayon. An unbounded
-    // queue could retain the whole tree when scanning outran a slow disk or
-    // locked-file retries, defeating the bounded scan channel above.
-    let ready_batches = workers.saturating_mul(2).clamp(4, 32);
-    let (batch_tx, batch_rx) = crossbeam_channel::bounded::<Vec<ScannedEntry>>(ready_batches);
-
-    // ── thread A: jwalk scan ──────────────────────────────────────────────
-    let scan_path = path.to_path_buf();
-    let scan_bar = bar.clone();
-    let scan_thread = std::thread::spawn(move || -> io::Result<crate::scan::StreamScanResult> {
-        scan_into_channel(&scan_path, &scan_tx, scan_bar.as_ref(), false)
-        // scan_tx drops here → scan_rx will drain and close
-    });
-
-    // ── thread B: consumer — collects entries and pushes batches ─────────
-    // This thread does NO blocking rayon work; it just accumulates and sends.
-    let batch_size = impact.batch_size().min(queue_cap);
-    let consumer_thread = std::thread::spawn(move || {
-        let mut batch: Vec<ScannedEntry> = Vec::with_capacity(batch_size);
-        for entry in &scan_rx {
-            batch.push(entry);
-            if batch.len() >= batch_size {
-                let ready = std::mem::replace(&mut batch, Vec::with_capacity(batch_size));
-                let _ = batch_tx.send(ready);
-            }
-        }
-        if !batch.is_empty() {
-            let _ = batch_tx.send(batch);
-        }
-        // batch_tx drops here → batch_rx closes
-    });
-
-    // ── rayon pool: drain batch_rx in parallel ────────────────────────────
-    let file_errors = AtomicU64::new(0);
-    let failures = Mutex::new(Vec::<DeletionFailure>::new());
-    let file_done = Arc::new(AtomicU64::new(0));
-    let monitor_stop = Arc::new(AtomicBool::new(false));
-    let progress_monitor = bar.as_ref().map(|b| {
-        let bar = b.clone();
-        let file_done = Arc::clone(&file_done);
-        let monitor_stop = Arc::clone(&monitor_stop);
-        std::thread::spawn(move || {
-            while !monitor_stop.load(Ordering::Acquire) {
-                let deleted = file_done.load(Ordering::Relaxed);
-                if deleted > 0 {
-                    bar.set_message(format!("Scanning / deleting files ({deleted} deleted)"));
-                }
-                std::thread::sleep(std::time::Duration::from_millis(100));
-            }
-        })
-    });
-
-    // Stream batches into the rayon pool as they arrive so file deletion
-    // overlaps with the scan (true pipelining). `par_bridge` keeps all
-    // workers busy while the scan thread is still producing entries.
-    let file_done_for_workers = Arc::clone(&file_done);
-    let progress_ref = progress.as_deref();
-    batch_rx.into_iter().par_bridge().for_each(|batch| {
-        // Files are deleted while the scan bar is still active, so don't
-        // touch the bar here — its position tracks scanned entries.
-        process_file_batch(
-            &batch,
-            shred,
-            &file_errors,
-            &failures,
-            None,
-            Some(file_done_for_workers.as_ref()),
-            progress_ref,
-            impact,
-        );
-        crate::parallelism::yield_between_batches(impact);
-    });
-    monitor_stop.store(true, Ordering::Release);
-    if let Some(handle) = progress_monitor {
-        let _ = handle.join();
-    }
-    consumer_thread.join().ok();
-
-    let scan_result = scan_thread
-        .join()
-        .map_err(|_| io::Error::other("scan thread panicked"))??;
-
-    if let Some(ref b) = bar {
-        b.set_message(format!(
-            "Deleted files ({})",
-            file_done.load(Ordering::Relaxed)
-        ));
-        b.set_style(
-            ProgressStyle::default_bar()
-                .template("{prefix} [{bar:40}] {pos}/{len} {per_sec} ETA {eta} {msg}")
-                .unwrap()
-                .progress_chars("#>-"),
-        );
-        b.set_length(scan_result.stats.dirs as u64 + 1);
-        b.set_position(0);
-        b.set_message(format!("Deleting dirs ({})", scan_result.stats.dirs));
-    }
-
-    // A file that could not be removed keeps its ancestors non-empty. That
-    // failure is already reported once; counting every ancestor too would
-    // bury it in a cascade (the Windows tree delete avoids it the same way).
-    let dir_errors = AtomicU64::new(0);
-    delete_dir_batches(
-        &scan_result.dirs_by_depth,
-        &dir_errors,
-        &failures,
-        bar.as_ref(),
-        Some(file_done.as_ref()),
-        progress_ref,
-        file_errors.load(Ordering::Relaxed) > 0,
-        impact,
-    );
-
-    let res = finalize(
-        path,
-        file_errors.load(Ordering::Relaxed) + dir_errors.load(Ordering::Relaxed),
-        &failures,
-        bar,
-        false,
-        impact,
-    );
-    if res.is_ok() {
-        if let Some(cb) = progress_ref {
-            cb(file_done.load(Ordering::Relaxed).saturating_add(1));
-        }
-    }
-    res
-}
-
-// ---------------------------------------------------------------------------
-// Filtered path (collect full plan first)
-// ---------------------------------------------------------------------------
-
-fn delete_directory_filtered(
+// Portable tree deletion and all filtered runs use the same post-order
+// walker as preview. Drain bounded leaf batches before removing a directory.
+// No unbounded full-tree plan; siblings never accumulate beyond one batch.
+// The Windows unfiltered path keeps its native handle-relative fast path.
+fn delete_directory_streaming(
     path: &Path,
     bar: Option<ProgressBar>,
     progress: Option<Arc<dyn Fn(u64) + Send + Sync>>,
@@ -411,77 +240,146 @@ fn delete_directory_filtered(
     shred: bool,
     impact: crate::parallelism::Impact,
 ) -> io::Result<()> {
-    let plan = if let Some(ref b) = bar {
-        scan_directory_plan_with_bar_for_filter(path, b, filter)?
-    } else {
-        scan_directory_plan_for_filter(path, filter)?
-    };
-    let plan = plan.apply_filter(path, filter);
-
-    if let Some(ref b) = bar {
-        b.set_style(
-            ProgressStyle::default_bar()
-                .template("{prefix} [{bar:40}] {pos}/{len} {per_sec} ETA {eta} {msg}")
-                .unwrap()
-                .progress_chars("#>-"),
-        );
-        b.set_length((plan.stats.total_deletable() + 1) as u64);
-        b.set_position(0);
-        b.set_message(format!("Deleting files ({})", plan.files_and_links.len()));
-    }
-
-    let file_errors = AtomicU64::new(0);
-    let failures = Mutex::new(Vec::<DeletionFailure>::new());
-    let processed_count = AtomicU64::new(0);
-    let progress_ref = progress.as_deref();
-
-    let cs = chunk_size(plan.files_and_links.len().max(1));
-    plan.files_and_links.par_chunks(cs).for_each(|chunk| {
-        process_file_batch(
-            chunk,
-            shred,
-            &file_errors,
-            &failures,
-            bar.as_ref(),
-            Some(&processed_count),
-            progress_ref,
-            impact,
-        );
-    });
-
-    if let Some(ref b) = bar {
-        b.set_message(format!("Deleting dirs ({})", plan.stats.dirs));
-    }
-
-    let dir_errors = AtomicU64::new(0);
-    delete_dir_batches(
-        &plan.dirs_by_depth,
-        &dir_errors,
-        &failures,
-        bar.as_ref(),
-        Some(&processed_count),
-        progress_ref,
-        true,
+    const MAX_BATCH_PATH_BYTES: usize = 1024 * 1024;
+    let remover = BatchRemover {
+        #[cfg(windows)]
+        native: crate::tree_delete::EntryRemover::new(impact, shred),
+        #[cfg(not(windows))]
+        shred,
+        #[cfg(not(windows))]
         impact,
-    );
-
-    let res = finalize(
+    };
+    let workers = rayon::current_num_threads().max(1);
+    let capacity = crate::parallelism::queue_capacity_for(workers, impact);
+    let failures = Mutex::new(FailureReport::default());
+    let errors = AtomicU64::new(0);
+    let processed = AtomicU64::new(0);
+    let mut pending = Vec::with_capacity(capacity);
+    let mut dirs = Vec::new();
+    let mut bytes = 0usize;
+    let progress_ref = progress.as_deref();
+    if let Some(b) = &bar {
+        b.unset_length();
+        b.set_message("Deleting");
+    }
+    let files = |items: &mut Vec<SelectedEntry>| {
+        if items.is_empty() {
+            return;
+        }
+        let process = |chunk: &[SelectedEntry]| {
+            process_file_batch(
+                chunk,
+                &remover,
+                &errors,
+                &failures,
+                bar.as_ref(),
+                Some(&processed),
+                progress_ref,
+            )
+        };
+        if workers > 1 && items.len() >= 32 {
+            items
+                .par_chunks(items.len().div_ceil(workers).clamp(16, impact.batch_size()))
+                .for_each(process);
+        } else {
+            process(items);
+        }
+        items.clear();
+    };
+    // Pool tiny folders into the same bounded page. All files in this
+    // page finish first. Directories remain in post-order, so no parent
+    // is removed before a child (even across consecutive pages).
+    let flush =
+        |pending: &mut Vec<SelectedEntry>, dirs: &mut Vec<SelectedEntry>| -> io::Result<()> {
+            files(pending);
+            for entry in dirs.drain(..) {
+                if crate::scan::stop_checkpoint() {
+                    return Err(crate::scan::interrupted());
+                }
+                if matches!(entry.entry.kind, EntryKind::Dir { depth: 0 })
+                    && errors.load(Ordering::Relaxed) != 0
+                {
+                    continue;
+                }
+                match remover.remove(&entry) {
+                    Ok(()) => {
+                        let n = processed.fetch_add(1, Ordering::Relaxed) + 1;
+                        if let Some(b) = &bar {
+                            b.inc(1);
+                        }
+                        if let Some(cb) = progress_ref {
+                            cb(n);
+                        }
+                    }
+                    Err(err) if err.kind() == io::ErrorKind::NotFound => {}
+                    Err(err)
+                        if err.kind() == io::ErrorKind::DirectoryNotEmpty
+                            && (!filter.is_empty() || errors.load(Ordering::Relaxed) > 0) => {}
+                    Err(err) => {
+                        errors.fetch_add(1, Ordering::Relaxed);
+                        push_failure(&failures, &entry.entry.path, &err);
+                    }
+                }
+            }
+            Ok(())
+        };
+    let remove_root = crate::scan::visit_for_delete(path, filter, |entry| {
+        if crate::scan::stop_checkpoint() {
+            return Err(crate::scan::interrupted());
+        }
+        let cost = entry.entry.path.as_os_str().len();
+        if bytes.saturating_add(cost) > MAX_BATCH_PATH_BYTES {
+            flush(&mut pending, &mut dirs)?;
+            bytes = 0;
+        }
+        bytes += cost;
+        match entry.entry.kind {
+            EntryKind::Dir { .. } => dirs.push(entry),
+            EntryKind::File | EntryKind::Symlink => pending.push(entry),
+        }
+        if pending.len() + dirs.len() >= capacity {
+            flush(&mut pending, &mut dirs)?;
+            bytes = 0;
+            crate::parallelism::yield_between_batches(impact);
+        }
+        Ok(())
+    })
+    .map_err(|e| {
+        if e.kind() == io::ErrorKind::NotFound && !matches!(path.try_exists(), Ok(false)) {
+            io::Error::other("an entry disappeared while scanning; check the remaining selection")
+        } else {
+            e
+        }
+    })?;
+    flush(&mut pending, &mut dirs)?;
+    if !remove_root && errors.load(Ordering::Relaxed) == 0 {
+        if crate::scan::stop_checkpoint() {
+            return Err(crate::scan::interrupted());
+        }
+        if let Some(b) = bar {
+            b.finish_with_message("Filtered selection processed");
+        }
+        if let Some(cb) = progress_ref {
+            cb(processed.load(Ordering::Relaxed));
+        }
+        return Ok(());
+    }
+    let result = finalize(
         path,
-        file_errors.load(Ordering::Relaxed) + dir_errors.load(Ordering::Relaxed),
+        errors.load(Ordering::Relaxed),
         &failures,
         bar,
-        true,
+        !filter.is_empty(),
         impact,
     );
-    if res.is_ok() {
+    if result.is_ok() {
         if let Some(cb) = progress_ref {
-            cb(processed_count.load(Ordering::Relaxed).saturating_add(1));
+            cb(processed.load(Ordering::Relaxed).saturating_add(1));
         }
     }
-    res
+    result
 }
 
-// ---------------------------------------------------------------------------
 // Pool dispatcher
 // ---------------------------------------------------------------------------
 
@@ -515,14 +413,11 @@ fn delete_directory_pool_inner(
         b.set_message("Scanning");
     }
 
+    #[cfg(windows)]
     if filter.is_empty() {
-        #[cfg(windows)]
         return delete_directory_fast(path, bar, progress, shred, impact);
-        #[cfg(not(windows))]
-        delete_directory_pipeline(path, bar, progress, shred, impact)
-    } else {
-        delete_directory_filtered(path, bar, progress, filter, shred, impact)
     }
+    delete_directory_streaming(path, bar, progress, filter, shred, impact)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -538,13 +433,8 @@ pub(super) fn delete_directory_inner(
 ) -> io::Result<()> {
     if let Some(count) = threads {
         let total = crate::parallelism::worker_count_for(Some(count), impact);
-        // The Windows tree delete scans inside the pool itself; only the
-        // portable pipeline runs a separate scanner that needs a share.
-        let workers = if cfg!(windows) && filter.is_empty() {
-            total
-        } else {
-            crate::parallelism::delete_worker_count(total)
-        };
+        // The streaming walker runs in the same pool as its bounded batches.
+        let workers = total;
         let pool = crate::parallelism::deletion_pool(Some(workers), impact)
             .map_err(|err| io::Error::other(err.to_string()))?;
         return pool.install(|| {
@@ -566,4 +456,45 @@ pub fn delete_directory(path: &Path, threads: Option<usize>) -> io::Result<()> {
         false,
         crate::parallelism::Impact::Balanced,
     )
+}
+
+#[cfg(all(windows, test))]
+#[test]
+fn filtered_batch_keeps_renamed_parent_pinned() {
+    use std::fs;
+    let fixture = std::env::temp_dir().join(format!(
+        "zap-filter-swap-{}-{}",
+        std::process::id(),
+        rand::random::<u64>()
+    ));
+    fs::create_dir(&fixture).unwrap();
+    let root = fixture.join("root");
+    let moved = fixture.join("moved");
+    fs::create_dir(&root).unwrap();
+    fs::write(root.join("file.bin"), b"selected").unwrap();
+    let mut queue = Vec::new();
+    crate::scan::visit_for_delete(
+        &root,
+        &FilterConfig {
+            min_size: Some(1),
+            ..Default::default()
+        },
+        |item| {
+            queue.push(item);
+            Ok(())
+        },
+    )
+    .unwrap();
+    fs::rename(&root, &moved).unwrap();
+    fs::create_dir(&root).unwrap();
+    fs::write(root.join("file.bin"), b"replacement").unwrap();
+    let remover = BatchRemover {
+        native: crate::tree_delete::EntryRemover::new(crate::parallelism::Impact::Balanced, true),
+    };
+    for item in queue {
+        remover.remove(&item).unwrap();
+    }
+    assert!(!moved.exists());
+    assert_eq!(fs::read(root.join("file.bin")).unwrap(), b"replacement");
+    fs::remove_dir_all(fixture).unwrap();
 }

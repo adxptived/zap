@@ -1,15 +1,16 @@
 #![cfg_attr(windows, windows_subsystem = "windows")]
 
 use rayon::prelude::*;
-use std::collections::HashSet;
 use std::ffi::OsString;
-use std::fs::{self, File};
+use std::fs;
 use std::path::{Path, PathBuf};
 use std::thread;
 use std::time::Duration;
+use zap::failure_report::{FailureReport, Method, RetryIdentities};
 use zap::journal::{self, JournalAction, PathOutcome};
+use zap::messages::is_cancelled as cancelled_outcome;
 use zap::settings::Language;
-use zap::{batch, cli, delete, path_utils};
+use zap::{batch, cli, delete};
 
 /// Internal flag used to distinguish the detached background worker
 /// from the initial Explorer-launched process.
@@ -19,58 +20,113 @@ const WORKER_POLL_INTERVAL: Duration = Duration::from_millis(25);
 const WORKER_QUIET_POLLS: usize = 20; // 500 ms after Explorer stops adding paths
 const WORKER_MAX_POLLS: usize = 120; // 3 s cap if Explorer keeps launching items
 
+#[derive(Default)]
+struct LauncherArgs {
+    args: Vec<OsString>,
+    is_worker: bool,
+    invalid: bool,
+    consume_paths_file: bool,
+    #[cfg(windows)]
+    com_kind: Option<zap::shell_verb::VerbKind>,
+}
+
+fn scan_launcher_args(raw_args: impl IntoIterator<Item = OsString>) -> LauncherArgs {
+    let mut result = LauncherArgs::default();
+    let mut raw_args = raw_args.into_iter();
+    while let Some(arg) = raw_args.next() {
+        match arg.to_str() {
+            Some("--" | "--help" | "-h" | "--version" | "-V" | "--journal") => {
+                result.args.push(arg);
+                result.args.extend(raw_args);
+                break;
+            }
+            Some(WORKER_FLAG) => result.is_worker = true,
+            Some(BATCH_WRITTEN_FLAG | "--batch-written") => result.invalid = true,
+            #[cfg(windows)]
+            Some(zap::shell_verb::COM_SERVER_FLAG) => {
+                result.invalid |= result.com_kind.is_some();
+                let kind = raw_args.next();
+                result.com_kind = kind
+                    .as_deref()
+                    .and_then(|v| v.to_str())
+                    .and_then(zap::shell_verb::VerbKind::from_arg);
+                result.args.push(arg);
+                result.args.extend(kind);
+                result.invalid |= result.com_kind.is_none();
+            }
+            Some(flag) if cli::flag_requires_value(flag) => {
+                result.consume_paths_file |= flag == "--consume-paths-file";
+                result.args.push(arg);
+                result.args.extend(raw_args.next());
+            }
+            _ => result.args.push(arg),
+        }
+    }
+    #[cfg(windows)]
+    if let Some(kind) = result.com_kind {
+        result.invalid |= result.is_worker
+            || kind == zap::shell_verb::VerbKind::Dialog
+            || !(result.args.len() == 2
+                || (result.args.len() == 3
+                    && result.args[2]
+                        .to_str()
+                        .is_some_and(|v| v.eq_ignore_ascii_case("-Embedding"))));
+    }
+    result
+}
+
 fn main() {
     // The short-lived Explorer launcher must not construct a Rayon pool.
-    let raw_args: Vec<OsString> = std::env::args_os().skip(1).collect();
+    let Ok(raw) = batch::checked_arguments(std::env::args_os().skip(1)) else {
+        worker_notice(zap::failure_report::Notice::request_error);
+        std::process::exit(1);
+    };
+    let launch = scan_launcher_args(raw);
 
-    // If --zapw-worker is present, we ARE the background worker -- do the real work.
-    if raw_args.iter().any(|a| a == WORKER_FLAG) {
-        let batch_already_written = raw_args.iter().any(|a| a == BATCH_WRITTEN_FLAG);
-        let args: Vec<OsString> = raw_args.into_iter().filter(|a| a != WORKER_FLAG).collect();
-        let args: Vec<OsString> = args
-            .into_iter()
-            .filter(|a| a != BATCH_WRITTEN_FLAG)
-            .collect();
-        worker_main(args, batch_already_written);
+    if launch.invalid {
+        worker_notice(zap::failure_report::Notice::request_error);
+        std::process::exit(1);
+    }
+    if launch.is_worker {
+        if !worker_main(launch.args) {
+            std::process::exit(1);
+        }
         return;
     }
 
     #[cfg(windows)]
-    if let Some(kind) = parse_com_server_arg(&raw_args) {
-        com_main(kind);
+    if let Some(kind) = launch.com_kind {
+        if !com_main(kind) {
+            std::process::exit(1);
+        }
         return;
     }
 
-    // One-shot handoff from the shell extension: already detached and single-
-    // instance by design, so run worker_main directly without re-spawning (which
-    // would either leak or delete the handoff file before the child reads it).
-    if raw_args.iter().any(|a| a == "--consume-paths-file") {
-        worker_main(raw_args, false);
+    // A one-shot handoff is already detached and single-instance by design.
+    // Do not re-spawn: that could consume the file before the child reads it.
+    if launch.consume_paths_file {
+        if !worker_main(launch.args) {
+            std::process::exit(1);
+        }
         return;
     }
 
-    // Otherwise we are the Explorer-launched process. For batched Explorer
-    // invokes, write this path before spawning the leader worker; this prevents
-    // the worker from deleting early paths before Explorer has launched all verbs.
-    if try_start_batch_leader(&raw_args) {
-        return;
+    // Publish only from the detached worker that will own the group lock.
+    if !relaunch_detached(&launch.args) {
+        worker_notice(zap::failure_report::Notice::launch_error);
+        std::process::exit(1);
     }
-
-    let _ = relaunch_detached(&raw_args, false);
 }
 
 /// Spawn ourselves with --zapw-worker as a fully detached process.
 /// The original process exits in < 10 ms -- Explorer is unblocked immediately.
-fn relaunch_detached(args: &[OsString], batch_already_written: bool) -> bool {
+fn relaunch_detached(args: &[OsString]) -> bool {
     let exe = match std::env::current_exe() {
         Ok(e) => e,
         Err(_) => return false,
     };
     let mut cmd = std::process::Command::new(exe);
     cmd.arg(WORKER_FLAG);
-    if batch_already_written {
-        cmd.arg(BATCH_WRITTEN_FLAG);
-    }
     cmd.args(args);
 
     #[cfg(windows)]
@@ -84,87 +140,41 @@ fn relaunch_detached(args: &[OsString], batch_already_written: bool) -> bool {
     cmd.spawn().is_ok()
 }
 
-fn try_start_batch_leader(raw_args: &[OsString]) -> bool {
-    let action = match cli::parse_args(raw_args.iter().cloned()) {
-        Ok(action) => action,
-        Err(_) => return false,
-    };
-    let cli::CliAction::Run(options) = action else {
-        return false;
-    };
-    if !options.batch {
-        return false;
-    }
-
-    let scope = options.batch_scope("zapw");
-    let paths_dir = batch::batch_paths_dir(&scope);
-    let lock_file = batch::batch_lock_file(&scope);
-
-    batch::cleanup_stale_batch(&paths_dir, &lock_file);
-    if batch::write_batch_paths(&paths_dir, &options.paths).is_err() {
-        return false;
-    }
-
-    match batch::try_acquire_lock(&lock_file) {
-        Ok(lock) => {
-            drop(lock);
-            if relaunch_detached(raw_args, true) {
-                true
-            } else {
-                let _ = fs::remove_file(lock_file);
-                false
-            }
-        }
-        Err(_) => true,
-    }
-}
-
 /// The actual worker logic -- runs in a fully detached process.
-fn worker_main(args: Vec<OsString>, batch_already_written: bool) {
+fn worker_main(args: Vec<OsString>) -> bool {
+    let preview_only = args
+        .iter()
+        .take_while(|arg| *arg != "--")
+        .any(|arg| arg == "--dry-run");
     let action = match cli::parse_args(args) {
         Ok(action) => action,
-        Err(_) => return,
-    };
-
-    let cli::CliAction::Run(mut options) = action else {
-        return;
-    };
-
-    // Before the adjustments below: must match the launcher's scope.
-    let scope = options.batch_scope("zapw");
-    let mut batch_run = None;
-
-    if options.batch {
-        let run = if batch_already_written {
-            collect_existing_batch_paths(&scope)
-        } else {
-            collect_batch_paths(&scope, &options.paths)
-        };
-        match run {
-            Some(mut run) => {
-                options.paths = std::mem::take(&mut run.paths);
-                options.batch = false;
-                batch_run = Some(run);
+        Err(_) => {
+            if !preview_only {
+                worker_notice(zap::failure_report::Notice::request_error);
             }
-            None => return, // follower -- another worker is the leader
+            return false;
+        }
+    };
+    let cli::CliAction::Run(mut options) = action else {
+        return true;
+    };
+    if options.batch {
+        let scope = options.batch_scope("zapw");
+        match collect_batch_paths(&scope, &options.paths) {
+            Ok(None) => return true, // follower
+            Ok(Some(paths)) if !paths.is_empty() => {
+                options.paths = paths;
+                options.batch = false;
+            }
+            _ => {
+                if !preview_only {
+                    worker_notice(zap::failure_report::Notice::request_error);
+                }
+                return false;
+            }
         }
     }
-
-    run_worker_with_batch(options, batch_run);
-}
-
-#[cfg(windows)]
-fn parse_com_server_arg(args: &[OsString]) -> Option<zap::shell_verb::VerbKind> {
-    let mut iter = args.iter();
-    while let Some(arg) = iter.next() {
-        if arg == zap::shell_verb::COM_SERVER_FLAG {
-            return iter
-                .next()
-                .and_then(|v| v.to_str())
-                .and_then(zap::shell_verb::VerbKind::from_arg);
-        }
-    }
-    None
+    run_worker(options)
 }
 
 #[cfg(windows)]
@@ -195,7 +205,7 @@ fn com_options(kind: zap::shell_verb::VerbKind, paths: Vec<PathBuf>) -> Option<c
 }
 
 #[cfg(windows)]
-fn com_main(kind: zap::shell_verb::VerbKind) {
+fn com_main(kind: zap::shell_verb::VerbKind) -> bool {
     let run_id = zap::trace::operation_id();
     zap::trace::stage(&run_id, "activation", &[("verb", kind.arg().to_owned())]);
     let paths = match zap::shell_verb::serve_once(kind, Duration::from_secs(60)) {
@@ -204,13 +214,10 @@ fn com_main(kind: zap::shell_verb::VerbKind) {
             zap::trace::stage(
                 &run_id,
                 "selection_rejected",
-                &[("error", error.to_string())],
+                &[("kind", format!("{:?}", error.kind()))],
             );
-            show_message_box(
-                &format!("Zap не получил список выбранных объектов из Проводника.\n\n{error}\n\nОперация не запускалась. Откройте диагностику: %LOCALAPPDATA%\\zap\\diagnostics.log"),
-                "Zap",
-            );
-            return;
+            worker_notice(zap::failure_report::Notice::selection_error);
+            return false;
         }
     };
     zap::trace::stage(
@@ -219,21 +226,31 @@ fn com_main(kind: zap::shell_verb::VerbKind) {
         &[("count", paths.len().to_string())],
     );
     if paths.is_empty() {
-        return;
+        worker_notice(zap::failure_report::Notice::selection_error);
+        return false;
     }
     if let Some(options) = com_options(kind, paths) {
         zap::trace::stage(&run_id, "worker_start", &[("mode", kind.arg().to_owned())]);
-        run_worker(options);
+        let success = run_worker(options);
         zap::trace::stage(&run_id, "worker_finish", &[]);
+        success
+    } else {
+        false
     }
 }
 
-#[cfg_attr(not(windows), allow(dead_code))]
-fn run_worker(options: cli::CliOptions) {
-    run_worker_with_batch(options, None);
-}
-
-fn run_worker_with_batch(mut options: cli::CliOptions, batch_run: Option<BatchRun>) {
+fn run_worker(mut options: cli::CliOptions) -> bool {
+    let mut seen = std::collections::HashSet::new();
+    options
+        .paths
+        .retain(|p| seen.insert(p.as_os_str().to_owned()));
+    drop(seen);
+    if batch::validate_input(&options.paths).is_err()
+        || zap::path_utils::reject_overlapping_roots(&options.paths).is_err()
+    {
+        worker_notice(zap::failure_report::Notice::request_error);
+        return false;
+    }
     options.silent = true;
 
     // A windowless worker cannot show a confirmation prompt. Without an
@@ -258,72 +275,92 @@ fn run_worker_with_batch(mut options: cli::CliOptions, batch_run: Option<BatchRu
     // known, so followers never create duplicate status windows.
     let lang = settings.language.resolve();
     let ru = lang == Language::Russian;
-    let status_mode = if options.recycle {
+    let status_mode = if options.dry_run {
+        zap::status::StatusMode::Preview
+    } else if options.recycle {
         zap::status::StatusMode::Recycle
     } else if options.shred {
         zap::status::StatusMode::Shred
-    } else if options.dry_run {
-        zap::status::StatusMode::Preview
     } else {
         zap::status::StatusMode::Delete
     };
-    // Root-count progress is meaningful only for plain files. Directory and
-    // recycle callbacks report descendant/shell work units, so exposing them
-    // as a root count made the bar hit 100% while deletion was still running.
-    let status_total = options
-        .paths
-        .iter()
-        .all(|path| fs::symlink_metadata(path).is_ok_and(|m| m.is_file()))
-        .then_some(options.paths.len() as u64);
-    let status =
-        (!options.dry_run && settings.status.enabled && std::env::var_os("ZAP_HEADLESS").is_none())
-            .then(|| zap::status::StatusStore::new(status_mode, status_total));
-    #[cfg(windows)]
-    let status_thread = status
-        .as_ref()
-        .map(|store| zap::status::native::spawn(store.clone(), &settings));
-    #[cfg(not(windows))]
-    let status_thread: Option<std::thread::JoinHandle<()>> = None;
-    if let Some(ref store) = status {
-        let target_label = zap::status::summarize_targets(&options.paths, lang);
-        let message = if ru {
-            "Запуск операции"
-        } else {
-            "Starting operation"
-        };
+    // Implicit no-confirmation fallback remains silent. An explicit preview
+    // has a real progress state and must never be labelled "deleting".
+    let status = (!options.needs_confirm
+        && settings.status.enabled
+        && std::env::var_os("ZAP_HEADLESS").is_none())
+    .then(|| {
+        // Never probe the selection before launching the HUD. Preview counts
+        // roots, recycle supplies shell units, and bulk deletion classifies
+        // roots below before it can report a meaningful total.
+        let total = options.dry_run.then_some(options.paths.len() as u64);
+        let store = zap::status::StatusStore::new(status_mode, total);
         store.update(|s| {
-            s.target_label = target_label;
-            s.message = message.to_owned();
-        });
-    }
-    let mut failures = run_silent_delete_collect_with_status(&options, lang, status.as_ref());
-
-    let mut total_roots = options.paths.len() as u64;
-    if let Some(run) = batch_run {
-        let (late_count, late_failures) =
-            drain_late_batch_paths(&options, run, status.as_ref(), lang);
-        total_roots = total_roots.saturating_add(late_count as u64);
-        failures.extend(late_failures);
-    }
-    if let Some(ref store) = status {
-        let cancelled = zap::stop::is_stop_requested();
-        let first_err = failures.first().map(|(path, err)| {
-            let name = path
-                .file_name()
-                .map(|n| n.to_string_lossy().into_owned())
-                .filter(|s| !s.is_empty())
-                .unwrap_or_else(|| path.display().to_string());
-            let line = err.lines().next().unwrap_or_default();
-            format!("{name}: {}", zap::messages::localize(line, lang))
-        });
-        store.update(|s| {
-            s.processed = total_roots;
-            if s.total.is_some() {
-                s.total = Some(total_roots);
+            s.target_label = zap::status::summarize_targets(&options.paths, lang);
+            s.message = if ru {
+                "Запуск операции"
+            } else {
+                "Starting operation"
             }
-            s.failed = failures.len() as u64;
-            s.succeeded = total_roots.saturating_sub(s.failed);
-            s.cancelled = cancelled;
+            .into();
+        });
+        store
+    });
+    #[cfg(windows)]
+    let status_thread = status.as_ref().map(|store| {
+        let (handle, shown) = zap::status::spawn_hud(store.clone(), &settings);
+        // Give the viewer a head start before bulk I/O competes with loading
+        // zapg and the graphics driver. A failed viewer disconnects immediately.
+        if !options.dry_run
+            && (options.paths.len() > 1
+                || options
+                    .paths
+                    .first()
+                    .is_some_and(|p| fs::symlink_metadata(p).is_ok_and(|m| m.is_dir())))
+        {
+            let _ = shown.recv_timeout(Duration::from_secs(2));
+        }
+        handle
+    });
+    #[cfg(not(windows))]
+    let status_thread: Option<std::thread::JoinHandle<bool>> = None;
+    let notify = report_allowed(
+        &options,
+        &settings,
+        std::env::var_os("ZAP_HEADLESS").is_some(),
+    );
+    let mut observation = Observation::begin(&options, notify);
+    let failures =
+        run_silent_delete_collect_with_status(&options, lang, status.as_ref(), &mut observation);
+    let total_roots = options.paths.len() as u64;
+    let success = failures.is_empty();
+    let show_report = notify && failures.iter().any(|(_, e)| !cancelled_outcome(e));
+    if let Some(ref store) = status {
+        let cancelled =
+            zap::stop::is_stop_requested() || failures.iter().any(|(_, e)| cancelled_outcome(e));
+        let first_err = failures
+            .iter()
+            .find(|(_, e)| !cancelled_outcome(e))
+            .map(|(path, err)| {
+                let name = path
+                    .file_name()
+                    .map(|n| n.to_string_lossy().into_owned())
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or_else(|| path.display().to_string());
+                let line = err.lines().next().unwrap_or_default();
+                format!("{name}: {}", zap::messages::localize(line, lang))
+            });
+        store.update(|s| {
+            let reported = s
+                .succeeded
+                .saturating_add(s.failed)
+                .saturating_add(s.skipped);
+            s.not_started = total_roots.saturating_sub(reported);
+            s.cancelled = cancelled || s.not_started > 0;
+            // Shell progress callbacks may count descendants. Show consistent
+            // root units on completion; never fill in skipped roots as success.
+            s.processed = s.succeeded.saturating_add(s.failed);
+            s.total = Some(total_roots);
             s.message = if let Some(err_msg) = first_err {
                 err_msg
             } else if cancelled {
@@ -333,130 +370,181 @@ fn run_worker_with_batch(mut options: cli::CliOptions, batch_run: Option<BatchRu
                     "Operation cancelled"
                 }
                 .to_owned()
+            } else if options.dry_run {
+                if ru {
+                    "Проверено. Ничего не удалено."
+                } else {
+                    "Checked. No files were deleted."
+                }
+                .to_owned()
             } else if ru {
                 "Готово".to_owned()
             } else {
                 "Completed".to_owned()
             };
         });
-        store.finish();
     }
-    // Keep the process alive until the native status window has displayed the
-    // terminal result and closed itself. Dropping the handle used to let the
-    // process exit immediately, killing the UI thread mid-paint.
-    if let Some(handle) = status_thread {
-        let _ = handle.join();
-    }
-
-    if settings.notify_failures
-        && !settings.ignore_errors
-        && !options.dry_run
-        && !failures.is_empty()
-    {
-        notify_failures(
-            &failures,
-            settings.language.resolve(),
-            options.recycle,
-            total_roots,
-        );
-    }
-}
-
-/// Windowless runs have no other way to report errors: without this a
-/// locked file made "Delete permanently" silently do nothing.
-fn notify_failures(failures: &[(PathBuf, String)], lang: Language, recycle: bool, total: u64) {
-    const SHOWN: usize = 2;
-    let ru = lang == Language::Russian;
-    let mut text = if ru {
-        format!(
-            "Не удалось {} ({}):\n\n",
-            if recycle {
-                "переместить в корзину"
-            } else {
-                "удалить"
-            },
-            failures.len()
-        )
-    } else {
-        format!(
-            "Zap could not {} {} item(s):\n\n",
-            if recycle { "recycle" } else { "delete" },
-            failures.len()
-        )
-    };
-    let ok = total.saturating_sub(failures.len() as u64);
-    if ok > 0 {
-        text.insert_str(
-            0,
-            &if ru {
-                format!(
-                    "Выполнено: {ok} из {total}.
-"
-                )
-            } else {
-                format!(
-                    "Completed: {ok} of {total}.
-"
-                )
-            },
-        );
-    }
-    for (path, err) in failures.iter().take(SHOWN) {
-        // The first line of the error is enough; details are in the journal.
-        let first_line = err.lines().next().unwrap_or_default();
-        text.push_str(&format!(
-            "• {}\n   {}\n",
-            path.file_name()
-                .unwrap_or(path.as_os_str())
-                .to_string_lossy(),
-            zap::messages::localize(first_line, lang)
-        ));
-    }
-    if failures.len() > SHOWN {
-        let more = failures.len() - SHOWN;
-        text.push_str(&if ru {
-            format!("… и ещё {more}\n")
-        } else {
-            format!("… and {more} more\n")
+    let report = show_report
+        .then(|| observation.finish(&options, total_roots, failures))
+        .flatten()
+        .map(std::sync::Arc::new);
+    if let Some(store) = &status {
+        store.update(|s| {
+            s.report = report.clone();
+            s.finished = true;
+            s.finished_at = Some(std::time::Instant::now());
         });
     }
-    text.push_str(if ru {
-        "\nЗакройте программы, использующие эти файлы, и повторите."
-    } else {
-        "\nClose programs that use these files, then try again."
-    });
-    show_message_box(&text, "Zap");
+
+    // A report can be larger than the pipe buffer. A stalled viewer must not
+    // keep a completed worker alive indefinitely.
+    if let Some(handle) = status_thread {
+        if report.is_some() {
+            let start = std::time::Instant::now();
+            while !handle.is_finished() && start.elapsed() < Duration::from_secs(8) {
+                thread::sleep(Duration::from_millis(10));
+            }
+            if !handle.is_finished() {
+                zap::failure_report::diagnostics("viewer_ack_pending", 1);
+                return success;
+            }
+        }
+        if handle.join().unwrap_or(false) {
+            return success;
+        }
+    }
+    if let Some(report) = report {
+        notify_failures(&report, lang);
+    }
+    success
 }
 
-#[cfg(windows)]
-fn show_message_box(text: &str, caption: &str) {
-    extern "system" {
-        fn MessageBoxW(
-            hwnd: *mut std::ffi::c_void,
-            text: *const u16,
-            caption: *const u16,
-            kind: u32,
-        ) -> i32;
+fn record_root_outcomes(store: &zap::status::StatusStore, outcomes: &[PathOutcome]) {
+    let mut ok = 0;
+    let mut errors = 0;
+    let mut skipped = 0;
+    for (_, error) in outcomes {
+        use journal::OperationOutcome;
+        match OperationOutcome::classify(error.as_deref()) {
+            OperationOutcome::Completed => ok += 1,
+            OperationOutcome::Skipped | OperationOutcome::Cancelled => skipped += 1,
+            OperationOutcome::Failed => errors += 1,
+        }
     }
-    const MB_ICONWARNING: u32 = 0x30;
-    const MB_SETFOREGROUND: u32 = 0x1_0000;
-    const MB_TOPMOST: u32 = 0x4_0000;
-    let wide = |s: &str| -> Vec<u16> { s.encode_utf16().chain(std::iter::once(0)).collect() };
-    let (text, caption) = (wide(text), wide(caption));
-    // SAFETY: both buffers are NUL-terminated and outlive the call.
-    unsafe {
-        MessageBoxW(
-            std::ptr::null_mut(),
-            text.as_ptr(),
-            caption.as_ptr(),
-            MB_ICONWARNING | MB_SETFOREGROUND | MB_TOPMOST,
+    store.update(|s| {
+        s.succeeded = s.succeeded.saturating_add(ok);
+        s.failed = s.failed.saturating_add(errors);
+        s.skipped = s.skipped.saturating_add(skipped);
+    });
+}
+
+/// A regular failure result is shown in the same interactive GUI as zapg.
+/// A broken or unavailable viewer never triggers a second UI or fallback action.
+fn report_allowed(
+    options: &cli::CliOptions,
+    settings: &zap::settings::Settings,
+    headless: bool,
+) -> bool {
+    !headless
+        && !options.dry_run
+        && !options.needs_confirm
+        && settings.notify_failures
+        && !settings.ignore_errors
+}
+#[derive(Default)]
+struct Observation {
+    completed: u64,
+    identities: Option<RetryIdentities>,
+}
+impl Observation {
+    fn begin(options: &cli::CliOptions, enabled: bool) -> Self {
+        let eligible = enabled
+            && !options.dry_run
+            && !options.needs_confirm
+            && !options.only_empty
+            && options.filter.is_empty()
+            && options.newer_than_spec.is_none()
+            && options.older_than_spec.is_none()
+            && !(options.recycle && options.shred);
+        Self {
+            completed: 0,
+            identities: eligible.then(RetryIdentities::default),
+        }
+    }
+    fn finish(
+        self,
+        options: &cli::CliOptions,
+        total: u64,
+        rows: Vec<(PathBuf, String)>,
+    ) -> Option<FailureReport> {
+        let error_count = rows.iter().filter(|(_, e)| !cancelled_outcome(e)).count();
+        if error_count == 0 {
+            return None;
+        }
+        let errors = rows.into_iter().filter(|(_, e)| !cancelled_outcome(e));
+        let method = if options.recycle {
+            Method::Recycle
+        } else if options.shred {
+            Method::Shred
+        } else {
+            Method::Delete
+        };
+        // Only explicit terminal success counts. A missing callback is skipped.
+        let skipped = total.saturating_sub(self.completed.saturating_add(error_count as u64));
+        let mut report = FailureReport::from_failures(method, self.completed, skipped, errors);
+        report.no_journal = options.no_journal || journal::is_disabled_by_env();
+        report.threads = options.threads;
+        report.impact = options.impact.unwrap_or_default();
+        if let Some(ids) = self.identities {
+            report = report.with_identities(ids);
+        }
+        Some(report)
+    }
+}
+
+fn notify_failures(report: &FailureReport, lang: Language) {
+    if zap::failure_report::send_report(report).is_err() {
+        // Never emit a path or raw OS error to diagnostics. The viewer did not
+        // start, so do not silently switch to another UI or try another method.
+        zap::failure_report::diagnostics("report_unavailable", report.failed_count() as usize);
+        eprintln!("{}", emergency_message(report, lang));
+    }
+}
+fn worker_notice(factory: fn(Language) -> zap::failure_report::Notice) {
+    if std::env::var_os("ZAP_HEADLESS").is_some() {
+        return;
+    }
+    let settings = zap::settings::Settings::load();
+    // Selection and launch errors are not ordinary deletion notifications.
+    let notice = factory(settings.language.resolve());
+    if zap::failure_report::send_notice(&notice).is_err() {
+        zap::failure_report::diagnostics("notice_unavailable", 1);
+        eprintln!("Zap: {}. {} {}", notice.title, notice.message, notice.hint);
+    }
+}
+
+fn emergency_message(report: &FailureReport, lang: Language) -> String {
+    use std::fmt::Write as _;
+    let mut text = if lang == Language::Russian {
+        format!("{}: выполнено {} из {}.\nОшибки: {}. Пропущено: {}.\n\nНе удалось открыть подробный отчёт Zap.",report.method.title(lang),report.succeeded,report.total,report.failed_count(),report.skipped)
+    } else {
+        format!("{}: completed {} of {}.\nFailed: {}. Skipped: {}.\n\nZap could not open its detailed report.",report.method.title(lang),report.succeeded,report.total,report.failed_count(),report.skipped)
+    };
+    for (reason, n) in report.groups() {
+        let _ = write!(
+            text,
+            "\n\n{}: {}. {}",
+            reason.title(lang),
+            n,
+            reason.hint(lang)
         );
     }
-}
-
-#[cfg(not(windows))]
-fn show_message_box(text: &str, _caption: &str) {
-    eprintln!("{text}");
+    text.push_str(if lang == Language::Russian {
+        "\n\nПроверьте установку zapg.exe. Повтор не запускался."
+    } else {
+        "\n\nCheck your zapg.exe installation. No retry was started."
+    });
+    text
 }
 
 /// Whether top-level paths should be deleted in parallel via `par_iter`.
@@ -474,7 +562,13 @@ fn should_parallelize_top_level(options: &cli::CliOptions) -> bool {
 
 #[cfg(test)]
 fn run_silent_delete(options: &cli::CliOptions) -> bool {
-    run_silent_delete_collect_with_status(options, Language::English, None).is_empty()
+    run_silent_delete_collect_with_status(
+        options,
+        Language::English,
+        None,
+        &mut Observation::default(),
+    )
+    .is_empty()
 }
 
 /// Delete, journal, and return the failed paths with their errors.
@@ -482,12 +576,25 @@ fn run_silent_delete_collect_with_status(
     options: &cli::CliOptions,
     lang: Language,
     status: Option<&zap::status::StatusStore>,
+    observation: &mut Observation,
 ) -> Vec<(PathBuf, String)> {
+    if let Some(ids) = observation.identities.as_mut() {
+        ids.capture(&options.paths);
+    }
     let outcomes = run_silent_delete_outcomes(options, lang, status);
+    observation.completed = observation
+        .completed
+        .saturating_add(outcomes.iter().filter(|(_, error)| error.is_none()).count() as u64);
+    if let Some(store) = status {
+        record_root_outcomes(store, &outcomes);
+    }
     record_journal(options, &outcomes);
     outcomes
         .into_iter()
-        .filter_map(|(path, err)| err.map(|err| (path, err)))
+        .filter_map(|(path, err)| {
+            err.filter(|msg| msg != journal::SKIPPED)
+                .map(|err| (path, err))
+        })
         .collect()
 }
 
@@ -556,6 +663,11 @@ fn run_silent_delete_outcomes(
                 zap::parallelism::init_global_pool_for(impact);
             }
             let partition = delete::partition_roots_no_size(&options.paths);
+            if let Some(store) = status {
+                if partition.files.len() == options.paths.len() {
+                    store.update(|s| s.total = Some(options.paths.len() as u64));
+                }
+            }
             if !use_current_pool && options.paths.len() < 64 && !partition.dirs.is_empty() {
                 zap::parallelism::init_global_pool_for(impact);
             }
@@ -586,7 +698,12 @@ fn run_silent_delete_outcomes(
             for (path, err) in partition.failed {
                 failures.insert(path, err);
             }
-            let file_count = partition.files.len() as u64;
+            // Keep rejected/cancelled files out of the removed-entry counter.
+            let file_count = partition
+                .files
+                .iter()
+                .filter(|file| !failures.contains_key(&file.path))
+                .count() as u64;
             let file_base = base_entries.saturating_add(file_count);
             if let Some(store) = status {
                 store.update(|s| {
@@ -661,8 +778,19 @@ fn run_silent_delete_outcomes(
 
     let prev_entries = std::sync::atomic::AtomicU64::new(base_entries);
     let delete_one = |path: &Path| -> PathOutcome {
+        if zap::stop::is_stop_requested() {
+            return (path.to_path_buf(), Some("cancelled by user".to_owned()));
+        }
         let result = if options.dry_run {
-            delete::preview_path(path, &options.filter, false).map(|_| ())
+            let result = if options.only_empty {
+                delete::preview_only_empty(path, false).map(|_| ())
+            } else {
+                delete::preview_path(path, &options.filter, false).map(|_| ())
+            };
+            if let Some(store) = status {
+                store.update(|s| s.processed = s.processed.saturating_add(1));
+            }
+            result.map(|_| delete::DeleteOutcome::Completed)
         } else {
             // Build options via `to_delete_options` so recycle/shred/
             // only-empty/filters survive: constructing DeleteOptions
@@ -680,7 +808,7 @@ fn run_silent_delete_outcomes(
                     }));
                 }
             }
-            let res = delete::delete_path(path, opts);
+            let res = delete::delete_path_outcome(path, opts);
             if let Some(store) = status {
                 if is_dir {
                     let snap_entries = store.snapshot().entries_removed;
@@ -689,18 +817,26 @@ fn run_silent_delete_outcomes(
                         s.processed = s.processed.saturating_add(1);
                     });
                 } else {
+                    let removed = u64::from(matches!(res, Ok(delete::DeleteOutcome::Completed)));
                     let total_entries = prev_entries
-                        .fetch_add(1, std::sync::atomic::Ordering::Relaxed)
-                        .saturating_add(1);
+                        .fetch_add(removed, std::sync::atomic::Ordering::Relaxed)
+                        .saturating_add(removed);
                     store.update(|s| {
                         s.processed = s.processed.saturating_add(1);
-                        s.entries_removed = total_entries;
+                        s.entries_removed = s.entries_removed.max(total_entries);
                     });
                 }
             }
             res
         };
-        (path.to_path_buf(), result.err().map(|err| err.to_string()))
+        (
+            path.to_path_buf(),
+            match result {
+                Ok(delete::DeleteOutcome::Completed) => None,
+                Ok(delete::DeleteOutcome::Skipped) => Some(journal::SKIPPED.into()),
+                Err(err) => Some(err.to_string()),
+            },
+        )
     };
 
     if !should_parallelize_top_level(options) {
@@ -730,150 +866,17 @@ fn record_journal(options: &cli::CliOptions, outcomes: &[PathOutcome]) {
     };
 }
 
-struct BatchRun {
-    paths: Vec<PathBuf>,
-    paths_dir: PathBuf,
-    lock_file: PathBuf,
-    /// Active lock handle. The leader keeps this alive for the lifetime
-    /// of deletion to prevent `cleanup_stale_batch` from clearing state
-    /// from underneath a long-running batch. The file mtime is refreshed
-    /// by `touch_lock` in the drain loop.
-    lock: Option<File>,
-    /// The scope no longer belongs to this run (never owned, or already
-    /// released): the lock file and directory may be a new leader's now
-    /// and must not be touched.
-    released: bool,
-}
-
-/// Returns `Some(run)` for the leader, `None` for followers.
-/// The lock handle must be kept alive until deletion is complete.
-fn collect_batch_paths(scope: &str, paths: &[PathBuf]) -> Option<BatchRun> {
-    let paths_dir = batch::batch_paths_dir(scope);
+/// Keep the leader lock until all currently published records have been
+/// claimed and validated. New invocations after release form their own
+/// independently checked queue, never an unbounded extension of this job.
+fn collect_batch_paths(scope: &str, own: &[PathBuf]) -> std::io::Result<Option<Vec<PathBuf>>> {
+    let dir = batch::batch_paths_dir(scope);
     let lock_file = batch::batch_lock_file(scope);
-
-    batch::cleanup_stale_batch(&paths_dir, &lock_file);
-    if batch::write_batch_paths(&paths_dir, paths).is_err() {
-        // Fallback: can't write to batch dir, just delete our own paths
-        return Some(BatchRun {
-            paths: paths.to_vec(),
-            paths_dir,
-            lock_file,
-            lock: None,
-            released: true,
-        });
-    }
-
-    match batch::try_acquire_lock(&lock_file) {
-        Ok(lock) => {
-            wait_for_batch_quiet_fast(&paths_dir);
-            let mut collected = batch::read_batch_paths(&paths_dir);
-            path_utils::dedup_paths(&mut collected);
-            Some(BatchRun {
-                paths: collected,
-                paths_dir,
-                lock_file,
-                lock: Some(lock),
-                released: false,
-            })
-        }
-        Err(_) => None,
-    }
-}
-
-/// Called by the detached worker (--zapw-batch-written path). The worker
-/// adopts the lock that was created by the short-lived Explorer process,
-/// refreshing the PID and mtime so `cleanup_stale_batch` doesn't kill an
-/// active batch.
-fn collect_existing_batch_paths(scope: &str) -> Option<BatchRun> {
-    let paths_dir = batch::batch_paths_dir(scope);
-    let lock_file = batch::batch_lock_file(scope);
-
-    wait_for_batch_quiet_fast(&paths_dir);
-    let mut collected = batch::read_batch_paths(&paths_dir);
-    path_utils::dedup_paths(&mut collected);
-    if collected.is_empty() {
-        // An older leader already claimed the launcher's paths. Release the
-        // lock the launcher created — left behind, it would make every
-        // launch in the next 30 s hand its paths to nobody.
-        let mut rest = batch::release_and_collect(&paths_dir, &lock_file, None);
-        path_utils::dedup_paths(&mut rest);
-        return (!rest.is_empty()).then_some(BatchRun {
-            paths: rest,
-            paths_dir,
-            lock_file,
-            lock: None,
-            released: true,
-        });
-    }
-
-    let lock = batch::refresh_lock_owner(&lock_file).ok();
-
-    Some(BatchRun {
-        paths: collected,
-        paths_dir,
-        lock_file,
-        lock,
-        released: false,
-    })
-}
-
-fn drain_late_batch_paths(
-    options: &cli::CliOptions,
-    mut run: BatchRun,
-    status: Option<&zap::status::StatusStore>,
-    lang: Language,
-) -> (usize, Vec<(PathBuf, String)>) {
-    let mut all_paths = options.paths.clone();
-    let mut processed: HashSet<PathBuf> = options.paths.iter().cloned().collect();
-    let mut late_count = 0usize;
-    let mut failures = Vec::new();
-
-    while !run.released {
-        let mut pending = {
-            if let Some(lock) = run.lock.as_mut() {
-                batch::touch_lock(lock);
-            }
-            wait_for_batch_quiet_fast(&run.paths_dir);
-            batch::read_batch_paths(&run.paths_dir)
-        };
-        if pending.is_empty() {
-            // Quiet: hand the scope over. Paths committed before the lock
-            // disappears are still ours; later launches lead themselves.
-            pending = batch::release_and_collect(&run.paths_dir, &run.lock_file, run.lock.take());
-            run.released = true;
-        }
-        path_utils::dedup_paths(&mut pending);
-        pending.retain(|path| processed.insert(path.clone()));
-        if pending.is_empty() {
-            continue;
-        }
-
-        late_count = late_count.saturating_add(pending.len());
-        all_paths.extend(pending.iter().cloned());
-        if let Some(store) = status {
-            let target_label = zap::status::summarize_targets(&all_paths, lang);
-            let all_files = all_paths
-                .iter()
-                .all(|path| fs::symlink_metadata(path).is_ok_and(|m| m.is_file()));
-            let new_total = all_files.then_some(all_paths.len() as u64);
-            store.update(|s| {
-                s.target_label = target_label;
-                if s.total.is_some() {
-                    s.total = new_total;
-                }
-            });
-        }
-
-        let mut late_options = options.clone();
-        late_options.paths = pending;
-        late_options.batch = false;
-        failures.extend(run_silent_delete_collect_with_status(
-            &late_options,
-            lang,
-            status,
-        ));
-    }
-    (late_count, failures)
+    let Some(lock) = batch::publish_group(&dir, &lock_file, own)? else {
+        return Ok(None);
+    };
+    wait_for_batch_quiet_fast(&dir);
+    batch::finish_group(&dir, &lock_file, Some(lock)).map(Some)
 }
 
 fn wait_for_batch_quiet_fast(paths_dir: &Path) {
@@ -918,6 +921,181 @@ mod tests {
             newer_than_spec: None,
             older_than_spec: None,
         }
+    }
+
+    #[test]
+    fn reject_legacy_batch_ownership() {
+        for flag in [BATCH_WRITTEN_FLAG, "--batch-written"] {
+            assert!(scan_launcher_args([flag.into()]).invalid);
+            assert!(!scan_launcher_args(["--".into(), flag.into()]).invalid);
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn com_server_only_accepts_a_single_verb_and_optional_embedding() {
+        let invalid =
+            |args: &str| scan_launcher_args(args.split_whitespace().map(OsString::from)).invalid;
+        assert!(!invalid("--com-server delete -Embedding"));
+        assert!(invalid("--com-server delete --dry-run"));
+        assert!(invalid("--zapw-worker --com-server recycle"));
+        assert!(invalid("--com-server delete --com-server recycle"));
+        assert!(invalid("--com-server dialog"));
+    }
+
+    #[test]
+    fn notices_honor_headless_preview_and_the_saved_switches() {
+        let mut options = test_options(vec!["test".into()]);
+        let mut settings = zap::settings::Settings::default();
+        assert!(report_allowed(&options, &settings, false));
+        assert!(!report_allowed(&options, &settings, true));
+        options.dry_run = true;
+        assert!(!report_allowed(&options, &settings, false));
+        options.dry_run = false;
+        options.needs_confirm = true;
+        assert!(!report_allowed(&options, &settings, false));
+        options.needs_confirm = false;
+        settings.notify_failures = false;
+        assert!(!report_allowed(&options, &settings, false));
+        settings.notify_failures = true;
+        settings.ignore_errors = true;
+        assert!(!report_allowed(&options, &settings, false));
+    }
+    #[test]
+    fn missing_callbacks_and_cancellation_never_become_completed_or_retryable() {
+        let opts = test_options(vec!["test".into()]);
+        let observed = Observation {
+            completed: 41,
+            identities: None,
+        };
+        let mut rows: Vec<_> = (0..36)
+            .map(|i| {
+                (
+                    PathBuf::from(format!("test-{i}.tmp")),
+                    "File in use (os error 32)".to_owned(),
+                )
+            })
+            .collect();
+        rows.push(("skipped".into(), "shred cancelled".into()));
+        let result = observed.finish(&opts, 79, rows).unwrap();
+        assert_eq!(
+            (
+                result.total,
+                result.succeeded,
+                result.entries.len(),
+                result.skipped
+            ),
+            (79, 41, 36, 2)
+        );
+        assert_eq!(result.retry_candidates(), 0);
+        assert!(Observation::default()
+            .finish(&opts, 1, vec![("x".into(), "cancelled by user".into())])
+            .is_none());
+    }
+    #[test]
+    fn filtered_and_only_empty_failures_are_read_only_and_cannot_expand() {
+        let mut opts = test_options(Vec::new());
+        assert!(Observation::begin(&opts, true).identities.is_some());
+        assert!(Observation::begin(&opts, false).identities.is_none());
+        opts.only_empty = true;
+        assert!(Observation::begin(&opts, true).identities.is_none());
+        opts.only_empty = false;
+        opts.filter
+            .includes
+            .push(glob::Pattern::new("*.tmp").unwrap());
+        assert!(Observation::begin(&opts, true).identities.is_none());
+        opts.filter = FilterConfig::default();
+        opts.newer_than_spec = Some("1d".into());
+        assert!(Observation::begin(&opts, true).identities.is_none());
+    }
+    #[test]
+    fn worker_preserves_method_impact_threads_and_journal_on_handoff() {
+        for method in [Method::Recycle, Method::Shred, Method::Delete] {
+            let mut opts = test_options(Vec::new());
+            opts.recycle = method == Method::Recycle;
+            opts.shred = method == Method::Shred;
+            opts.threads = Some(4);
+            opts.impact = Some(zap::parallelism::Impact::Low);
+            let report = Observation::begin(&opts, true)
+                .finish(&opts, 1, vec![("x".into(), "Access denied".into())])
+                .unwrap();
+            assert_eq!(report.method, method);
+            assert_eq!(report.threads, Some(4));
+            assert!(report.no_journal);
+            assert_eq!(report.impact, zap::parallelism::Impact::Low);
+        }
+    }
+    #[test]
+    fn hud_does_not_convert_skipped_roots_to_successes() {
+        use zap::status::{StatusMode, StatusStore};
+        let store = StatusStore::new(StatusMode::Delete, Some(4));
+        record_root_outcomes(
+            &store,
+            &[
+                ("a".into(), None),
+                ("b".into(), Some("cancelled by user".into())),
+            ],
+        );
+        record_root_outcomes(
+            &store,
+            &[
+                ("c".into(), Some("Access denied".into())),
+                ("d".into(), Some("shred cancelled".into())),
+            ],
+        );
+        let s = store.snapshot();
+        assert_eq!((s.succeeded, s.failed, s.skipped), (1, 1, 2));
+    }
+
+    #[test]
+    fn hud_explicit_preview_counts_processed_without_reporting_a_deletion() {
+        use zap::status::{StatusMode, StatusStore};
+        let dir = std::env::temp_dir().join(format!("zapw-check-{:032x}", rand::random::<u128>()));
+        fs::create_dir(&dir).unwrap();
+        let path = dir.join("тест.txt");
+        fs::write(&path, b"keep").unwrap();
+        let mut options = test_options(vec![path.clone()]);
+        options.dry_run = true;
+        let store = StatusStore::new(StatusMode::Preview, Some(1));
+        assert!(run_silent_delete_collect_with_status(
+            &options,
+            Language::Russian,
+            Some(&store),
+            &mut Observation::default()
+        )
+        .is_empty());
+        let s = store.snapshot();
+        assert_eq!(
+            (s.processed, s.succeeded, s.failed, s.entries_removed),
+            (1, 1, 0, 0)
+        );
+        assert_eq!(fs::read(&path).unwrap(), b"keep");
+        fs::remove_file(&path).unwrap();
+        fs::remove_dir(&dir).unwrap();
+    }
+
+    #[test]
+    fn worker_error_dialog_is_localized_and_limits_paths() {
+        let failed: Vec<_> = (0..4)
+            .map(|i| {
+                (
+                    PathBuf::from(format!("case{i}")),
+                    "Access denied".to_owned(),
+                )
+            })
+            .collect();
+        let report = FailureReport::new(Method::Recycle, 3, 0, failed);
+        let ru = emergency_message(&report, Language::Russian);
+        assert!(
+            ru.contains("3 из 7")
+                && ru.contains("Отказано в доступе: 4")
+                && ru.contains("корзину")
+                && !ru.contains("case")
+        );
+        let en = emergency_message(&report, Language::English);
+        assert!(
+            en.contains("Recycle Bin") && en.contains("Access denied: 4") && !en.contains("case")
+        );
     }
 
     #[test]
@@ -987,6 +1165,34 @@ mod tests {
             "filtered-out file must survive"
         );
         assert!(!root.join("drop.log").exists(), "matching file is deleted");
+        let store = zap::status::StatusStore::new(zap::status::StatusMode::Delete, None);
+        let mut observation = Observation::default();
+        for only_empty in [false, true] {
+            if only_empty {
+                options.filter = FilterConfig::default();
+                options.only_empty = true;
+            }
+            for path in [root.clone(), root.join("keep.txt")] {
+                options.paths = vec![path];
+                assert!(run_silent_delete_collect_with_status(
+                    &options,
+                    Language::English,
+                    Some(&store),
+                    &mut observation
+                )
+                .is_empty());
+            }
+        }
+        let snapshot = store.snapshot();
+        assert_eq!(
+            (
+                snapshot.succeeded,
+                snapshot.failed,
+                snapshot.skipped,
+                observation.completed
+            ),
+            (0, 0, 4, 0)
+        );
         let _ = fs::remove_dir_all(&root);
     }
 
@@ -1006,10 +1212,11 @@ mod tests {
         fs::write(&first, b"first").unwrap();
         fs::write(&second, b"second").unwrap();
 
-        assert!(run_silent_delete(&test_options(vec![
-            first.clone(),
-            second.clone()
-        ])));
+        let store = zap::status::StatusStore::new(zap::status::StatusMode::Delete, None);
+        let options = test_options(vec![first.clone(), second.clone()]);
+        let outcomes = run_silent_delete_outcomes(&options, Language::English, Some(&store));
+        assert!(outcomes.iter().all(|(_, error)| error.is_none()));
+        assert_eq!(store.snapshot().total, Some(2));
         assert!(!first.exists());
         assert!(!second.exists());
 
@@ -1017,7 +1224,7 @@ mod tests {
     }
 
     #[test]
-    fn test_drain_late_batch_paths_processes_pending_without_lock_handle() {
+    fn test_batch_leader_collects_follower_before_deletion() {
         let root = std::env::temp_dir().join(format!(
             "zapw-drain-test-{}-{}",
             std::process::id(),
@@ -1029,30 +1236,28 @@ mod tests {
         let paths_dir = root.join("paths");
         let lock_file = root.join("lock");
         fs::create_dir_all(&paths_dir).unwrap();
-        File::create(&lock_file).unwrap();
 
         let initial = root.join("initial.txt");
         let late = root.join("late.txt");
         fs::write(&initial, b"initial").unwrap();
         fs::write(&late, b"late").unwrap();
-        batch::write_batch_paths(&paths_dir, &[initial.clone(), late.clone()]).unwrap();
+        let leader = batch::publish_group(&paths_dir, &lock_file, &[initial.clone(), late.clone()])
+            .unwrap()
+            .unwrap();
 
-        let options = test_options(vec![initial.clone()]);
-        let (late_count, late_failures) = drain_late_batch_paths(
-            &options,
-            BatchRun {
-                paths: Vec::new(),
-                paths_dir: paths_dir.clone(),
-                lock_file: lock_file.clone(),
-                lock: None,
-                released: false,
-            },
-            None,
-            Language::English,
+        // Validate one group before any delete, including a duplicate of the
+        // initial selection. This replaces the old destructive late drain.
+        assert!(
+            batch::publish_group(&paths_dir, &lock_file, std::slice::from_ref(&initial))
+                .unwrap()
+                .is_none()
         );
-        assert_eq!(late_count, 1);
-        assert!(late_failures.is_empty());
-
+        let combined = batch::finish_group(&paths_dir, &lock_file, Some(leader)).unwrap();
+        assert_eq!(combined.len(), 2);
+        assert!(combined.contains(&initial) && combined.contains(&late));
+        assert!(initial.exists() && late.exists());
+        let remaining: Vec<_> = combined.into_iter().filter(|p| p != &initial).collect();
+        assert!(run_silent_delete(&test_options(remaining)));
         assert!(initial.exists());
         assert!(!late.exists());
         assert!(!paths_dir.exists());

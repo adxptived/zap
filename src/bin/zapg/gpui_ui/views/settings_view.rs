@@ -15,9 +15,7 @@ use crate::i18n::{impact_label, language_label, mode_label};
 fn section_card(theme: &Theme, title: &'static str, rows: Vec<AnyElement>) -> AnyElement {
     let mut card = div()
         .w_full()
-        .rounded(theme.radius_md)
-        .bg(theme.bg_surface)
-        .border_1()
+        .border_t_1()
         .border_color(theme.border_subtle)
         .flex()
         .flex_col();
@@ -33,16 +31,17 @@ fn section_card(theme: &Theme, title: &'static str, rows: Vec<AnyElement>) -> An
 
     div()
         .w_full()
+        .flex_none()
         .flex()
         .flex_col()
         .gap(px(6.))
         .child(
             div()
-                .px(px(4.))
-                .text_size(px(11.))
+                .text_size(px(14.))
+                .line_height(px(20.))
                 .font_weight(gpui::FontWeight::SEMIBOLD)
-                .text_color(theme.text_muted)
-                .child(title.to_uppercase()),
+                .text_color(theme.text_primary)
+                .child(title),
         )
         .child(card)
         .into_any_element()
@@ -111,7 +110,8 @@ impl ZapRootView {
                         };
                         cx.notify();
                     }))
-                    .on_select(cx.listener(|this, idx, _, cx| {
+                    .on_select(cx.listener(|this, idx, window, cx| {
+                        this.focus.focus(window);
                         this.toggle_language(*idx);
                         cx.notify();
                     })),
@@ -133,7 +133,8 @@ impl ZapRootView {
                         };
                         cx.notify();
                     }))
-                    .on_select(cx.listener(|this, idx, _, cx| {
+                    .on_select(cx.listener(|this, idx, window, cx| {
+                        this.focus.focus(window);
                         this.toggle_default_mode(*idx);
                         cx.notify();
                     })),
@@ -155,7 +156,7 @@ impl ZapRootView {
                                 2 => Impact::Fast,
                                 _ => Impact::Balanced,
                             };
-                            this.app.save_settings_immediate(false);
+                            this.save_setting(false);
                             cx.notify();
                         }),
                     ),
@@ -204,7 +205,7 @@ impl ZapRootView {
                                         } else {
                                             this.app.settings_draft.threads = None;
                                         }
-                                        this.app.save_settings_immediate(false);
+                                        this.save_setting(false);
                                         cx.notify();
                                     }),
                                 )),
@@ -222,6 +223,7 @@ impl ZapRootView {
             BottomLeft,
             BottomRight,
             Custom,
+            Taskbar,
         ];
         let positions = [
             self.tr("Bottom center", "Снизу по центру"),
@@ -229,12 +231,213 @@ impl ZapRootView {
             self.tr("Top right", "Справа сверху"),
             self.tr("Bottom left", "Слева снизу"),
             self.tr("Bottom right", "Справа снизу"),
-            self.tr("Custom (INI)", "Своя (INI)"),
+            self.tr("Custom offsets", "По координатам"),
+            self.tr("On taskbar", "На панели задач"),
         ];
         let pos = placements
             .iter()
             .position(|p| *p == draft.status.placement)
             .unwrap_or(0);
+        let hud_enabled = draft.status.enabled;
+        let mut hud_rows = vec![SettingRow::new(
+            self.tr(
+                "Show background status",
+                "Показывать статус фоновых операций",
+            ),
+            Switch::new("sw-status-enabled", hud_enabled).on_toggle(cx.listener(
+                |this, _, _, cx| {
+                    this.app.settings_draft.status.enabled ^= true;
+                    this.open_select = None;
+                    this.save_setting(false);
+                    cx.notify();
+                },
+            )),
+        )
+        .into_any_element()];
+        hud_rows.push(
+            SettingRow::new(
+                self.tr(
+                    "Progress on Zap’s taskbar button",
+                    "Прогресс на значке Zap в панели задач",
+                ),
+                Switch::new("sw-taskbar-progress", draft.status.taskbar_progress).on_toggle(
+                    cx.listener(|this, _, _, cx| {
+                        this.app.settings_draft.status.taskbar_progress ^= true;
+                        this.save_setting(false);
+                        cx.notify();
+                    }),
+                ),
+            )
+            .into_any_element(),
+        );
+        if hud_enabled {
+            let primary = draft.status.monitor.eq_ignore_ascii_case("primary");
+            hud_rows.push(
+                SettingRow::new(
+                    self.tr("Display", "Монитор"),
+                    SegmentedControl::new(
+                        "status-display",
+                        vec![
+                            self.tr("At cursor", "У курсора").into(),
+                            self.tr("Primary", "Основной").into(),
+                        ],
+                        usize::from(primary),
+                    )
+                    .on_select(cx.listener(|this, idx, _, cx| {
+                        this.app.settings_draft.status.monitor =
+                            if *idx == 1 { "primary" } else { "invocation" }.to_owned();
+                        this.save_setting(false);
+                        cx.notify();
+                    })),
+                )
+                .into_any_element(),
+            );
+            hud_rows.push(
+                SettingRow::new(
+                    self.tr("Position", "Положение"),
+                    Select::new(
+                        "hud-position",
+                        positions.into_iter().map(SharedString::from).collect(),
+                        pos,
+                        self.open_select == Some(OpenSelect::Placement),
+                    )
+                    .on_toggle(cx.listener(|this, _, _, cx| {
+                        this.open_select = if this.open_select == Some(OpenSelect::Placement) {
+                            None
+                        } else {
+                            Some(OpenSelect::Placement)
+                        };
+                        cx.notify();
+                    }))
+                    .on_select(cx.listener(move |this, idx, window, cx| {
+                        if let Some(&placement) = placements.get(*idx) {
+                            let status = &mut this.app.settings_draft.status;
+                            if placement == Taskbar && status.placement != Taskbar {
+                                status.x = 64;
+                            }
+                            status.placement = placement;
+                            this.save_setting(false);
+                        }
+                        this.focus.focus(window);
+                        this.open_select = None;
+                        cx.notify();
+                    })),
+                )
+                .into_any_element(),
+            );
+            hud_rows.push(
+                SettingRow::new(
+                    if draft.status.placement == Taskbar {
+                        self.tr(
+                            "Drag to a free spot on the taskbar",
+                            "Перетащите на свободное место панели",
+                        )
+                    } else {
+                        self.tr(
+                            "Drag the sample to save its position",
+                            "Перетащите образец, чтобы сохранить позицию",
+                        )
+                    },
+                    Button::new("hud-sample", self.tr("Preview", "Пример"))
+                        .variant(ButtonVariant::Secondary)
+                        .compact(true)
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.open_select = None;
+                            crate::gpui_ui::hud::preview(
+                                this.app.settings_draft.status.clone(),
+                                this.app.lang,
+                                cx,
+                            );
+                            cx.notify();
+                        })),
+                )
+                .into_any_element(),
+            );
+            if draft.status.placement == Custom {
+                for (horizontal, id, name, raw) in [
+                    (
+                        true,
+                        "hud-x",
+                        self.tr("From left · 16 px", "От левого края · 16 пкс"),
+                        draft.status.x,
+                    ),
+                    (
+                        false,
+                        "hud-y",
+                        self.tr("From top · 16 px", "От верхнего края · 16 пкс"),
+                        draft.status.y,
+                    ),
+                ] {
+                    let value = raw.clamp(0, 16384) as usize;
+                    hud_rows.push(
+                        SettingRow::new(
+                            name,
+                            Stepper::new(id, value, 0, 16384).on_change(cx.listener(
+                                move |this, delta, _, cx| {
+                                    let s = &mut this.app.settings_draft.status;
+                                    let n = if horizontal { &mut s.x } else { &mut s.y };
+                                    *n = crate::gpui_ui::controls::adjust_offset(*n, *delta);
+                                    this.save_setting(false);
+                                    cx.notify();
+                                },
+                            )),
+                        )
+                        .into_any_element(),
+                    );
+                }
+            }
+            hud_rows.push(
+                SettingRow::new(
+                    self.tr("Hide result after (s)", "Скрывать итог через (с)"),
+                    Stepper::new("hud-time", draft.status.dwell_seconds as usize, 1, 30).on_change(
+                        cx.listener(|this, delta, _, cx| {
+                            let status = &mut this.app.settings_draft.status;
+                            status.dwell_seconds =
+                                (status.dwell_seconds as i32 + *delta as i32).clamp(1, 30) as u8;
+                            this.save_setting(false);
+                            cx.notify();
+                        }),
+                    ),
+                )
+                .into_any_element(),
+            );
+        }
+        let status_card = section_card(theme, self.tr("Status panel", "Панель статуса"), hud_rows);
+        let notifications = section_card(
+            theme,
+            self.tr("Background errors", "Ошибки фоновых операций"),
+            vec![
+                SettingRow::new(
+                    self.tr("Failure notifications", "Уведомления о сбоях"),
+                    Switch::new("sw-notify", draft.notify_failures).on_toggle(cx.listener(
+                        |this, _, _, cx| {
+                            this.app.settings_draft.notify_failures ^= true;
+                            this.save_setting(false);
+                            cx.notify();
+                        },
+                    )),
+                )
+                .into_any_element(),
+                SettingRow::new(
+                    self.tr("Hide the error dialog", "Не показывать окно с ошибками"),
+                    Switch::new("sw-ignore-errors", draft.ignore_errors)
+                        .disabled(!draft.notify_failures)
+                        .on_toggle(cx.listener(|this, _, _, cx| {
+                            if this.app.settings_draft.notify_failures {
+                                this.app.settings_draft.ignore_errors ^= true;
+                                this.save_setting(false);
+                                cx.notify();
+                            }
+                        })),
+                )
+                .description(self.tr(
+                    "This does not hide failures in the result.",
+                    "Ошибки по-прежнему видны в результате.",
+                ))
+                .disabled(!draft.notify_failures)
+                .into_any_element(),
+            ],
+        );
         let behavior_card = section_card(
             theme,
             self.tr("Behavior", "Поведение"),
@@ -244,46 +447,10 @@ impl ZapRootView {
                     Switch::new("sw-autoclose", draft.auto_close).on_toggle(cx.listener(
                         |this, _, _, cx| {
                             this.app.settings_draft.auto_close ^= true;
-                            this.app.save_settings_immediate(false);
+                            this.save_setting(false);
                             cx.notify();
                         },
                     )),
-                )
-                .into_any_element(),
-                SettingRow::new(
-                    self.tr("Show operation status", "Показывать статус операций"),
-                    Switch::new("sw-status-enabled", draft.status.enabled).on_toggle(cx.listener(
-                        |this, _, _, cx| {
-                            this.app.settings_draft.status.enabled ^= true;
-                            this.app.save_settings_immediate(false);
-                            cx.notify();
-                        },
-                    )),
-                )
-                .into_any_element(),
-                SettingRow::new(
-                    self.tr("Status position", "Положение плашки"),
-                    Button::new("hud-position", positions[pos])
-                        .variant(ButtonVariant::Secondary)
-                        .on_click(cx.listener(move |this, _, _, cx| {
-                            this.app.settings_draft.status.placement =
-                                placements[(pos + 1) % placements.len()];
-                            this.app.save_settings_immediate(false);
-                            cx.notify();
-                        })),
-                )
-                .into_any_element(),
-                SettingRow::new(
-                    self.tr("Hide after (seconds)", "Скрывать через (секунды)"),
-                    Stepper::new("hud-time", draft.status.dwell_seconds as usize, 1, 30).on_change(
-                        cx.listener(|this, delta, _, cx| {
-                            let status = &mut this.app.settings_draft.status;
-                            status.dwell_seconds =
-                                (status.dwell_seconds as i32 + *delta as i32).clamp(1, 30) as u8;
-                            this.app.save_settings_immediate(false);
-                            cx.notify();
-                        }),
-                    ),
                 )
                 .into_any_element(),
                 SettingRow::new(
@@ -291,29 +458,7 @@ impl ZapRootView {
                     Switch::new("sw-journal", draft.journal).on_toggle(cx.listener(
                         |this, _, _, cx| {
                             this.app.settings_draft.journal ^= true;
-                            this.app.save_settings_immediate(false);
-                            cx.notify();
-                        },
-                    )),
-                )
-                .into_any_element(),
-                SettingRow::new(
-                    self.tr("Ignore individual errors", "Игнорировать отдельные ошибки"),
-                    Switch::new("sw-ignore-errors", draft.ignore_errors).on_toggle(cx.listener(
-                        |this, _, _, cx| {
-                            this.app.settings_draft.ignore_errors ^= true;
-                            this.app.save_settings_immediate(false);
-                            cx.notify();
-                        },
-                    )),
-                )
-                .into_any_element(),
-                SettingRow::new(
-                    self.tr("Notify on failures", "Уведомлять об ошибках"),
-                    Switch::new("sw-notify", draft.notify_failures).on_toggle(cx.listener(
-                        |this, _, _, cx| {
-                            this.app.settings_draft.notify_failures ^= true;
-                            this.app.save_settings_immediate(false);
+                            this.save_setting(false);
                             cx.notify();
                         },
                     )),
@@ -325,9 +470,96 @@ impl ZapRootView {
                         .variant(ButtonVariant::Secondary)
                         .compact(true)
                         .on_click(cx.listener(|this, _, _, cx| {
+                            let pending = this.app.settings_status.take();
                             this.app.open_journal(this.app.lang);
+                            if this.settings_retry_menu.is_some() {
+                                if let Some((message, failed)) = this.app.settings_status.take() {
+                                    if failed {
+                                        this.action_error = Some(message);
+                                    } else {
+                                        this.notice = Some(message);
+                                    }
+                                }
+                                this.app.settings_status = pending;
+                            }
                             cx.notify();
                         })),
+                )
+                .into_any_element(),
+                SettingRow::new(
+                    self.tr("Windows Recycle Bin", "Корзина Windows"),
+                    Button::new("settings-recycle-bin", self.tr("Open", "Открыть"))
+                        .variant(ButtonVariant::Secondary)
+                        .compact(true)
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            #[cfg(windows)]
+                            {
+                                let lang = this.app.lang;
+                                this.app.open_recycle_bin(lang);
+                            }
+                            cx.notify();
+                        })),
+                )
+                .description(self.tr(
+                    "Review, restore, or empty recycled items in Explorer.",
+                    "Просматривайте, восстанавливайте и очищайте объекты в Проводнике.",
+                ))
+                .into_any_element(),
+            ],
+        );
+
+        // Keep the keyboard map discoverable in the same place as the other
+        // preferences. The main and queue screens only show a short hint;
+        // this full list is useful for keyboard-only users and translated builds.
+        let shortcuts_card = section_card(
+            theme,
+            self.tr("Keyboard shortcuts", "Горячие клавиши"),
+            vec![
+                SettingRow::new(
+                    self.tr("Add a path", "Добавить путь"),
+                    KbdBadge::new("Ctrl+L"),
+                )
+                .into_any_element(),
+                SettingRow::new(
+                    self.tr("Paste a path", "Вставить путь"),
+                    KbdBadge::new("Ctrl+V"),
+                )
+                .into_any_element(),
+                SettingRow::new(
+                    self.tr("Choose files", "Выбрать файлы"),
+                    KbdBadge::new("Ctrl+O"),
+                )
+                .into_any_element(),
+                SettingRow::new(
+                    self.tr("Choose folders", "Выбрать папки"),
+                    KbdBadge::new("Ctrl+Shift+O"),
+                )
+                .into_any_element(),
+                SettingRow::new(self.tr("Change mode", "Сменить режим"), KbdBadge::new("M"))
+                    .into_any_element(),
+                SettingRow::new(
+                    self.tr("Preview queue", "Проверить очередь"),
+                    KbdBadge::new("Ctrl+P"),
+                )
+                .into_any_element(),
+                SettingRow::new(
+                    self.tr("Start safely", "Запустить с подтверждением"),
+                    KbdBadge::new("Enter"),
+                )
+                .into_any_element(),
+                SettingRow::new(
+                    self.tr("Start directly", "Запустить напрямую"),
+                    KbdBadge::new("Ctrl+Enter"),
+                )
+                .into_any_element(),
+                SettingRow::new(
+                    self.tr("Remove selected row", "Убрать выбранную строку"),
+                    KbdBadge::new("Del"),
+                )
+                .into_any_element(),
+                SettingRow::new(
+                    self.tr("Open settings", "Открыть настройки"),
+                    KbdBadge::new("Ctrl+,"),
                 )
                 .into_any_element(),
             ],
@@ -339,18 +571,22 @@ impl ZapRootView {
             .flex_1()
             .min_h_0()
             .overflow_y_scroll()
-            .px_4()
-            .pt_3()
-            .pb(px(28.))
+            .px_6()
+            .pt_2()
+            .pb(px(24.))
             .flex()
             .flex_col()
-            .gap_4()
-            .child(general_card)
-            .child(perf_card)
-            .child(behavior_card);
-
-        #[cfg(windows)]
-        {
+            .gap_4();
+        if self.settings_tab == 0 {
+            scroll_body = scroll_body
+                .child(general_card)
+                .child(perf_card)
+                .child(behavior_card)
+                .child(shortcuts_card);
+        } else if self.settings_tab == 2 {
+            scroll_body = scroll_body.child(status_card).child(notifications);
+        }
+        if self.settings_tab == 1 {
             let menu = &draft.menu;
             let menu_disabled = !menu.enabled;
             let explorer_card = section_card(
@@ -362,7 +598,7 @@ impl ZapRootView {
                         Switch::new("sw-menu-enabled", menu.enabled).on_toggle(cx.listener(
                             |this, _, _, cx| {
                                 this.app.settings_draft.menu.enabled ^= true;
-                                this.app.save_settings_immediate(true);
+                                this.save_setting(true);
                                 cx.notify();
                             },
                         )),
@@ -385,43 +621,46 @@ impl ZapRootView {
                             .disabled(menu_disabled)
                             .on_toggle(cx.listener(|this, _, _, cx| {
                                 this.app.settings_draft.menu.icons ^= true;
-                                this.app.save_settings_immediate(true);
+                                this.save_setting(true);
                                 cx.notify();
                             })),
                     )
                     .disabled(menu_disabled)
                     .into_any_element(),
                     SettingRow::new(
-                        self.tr("Confirmation dialog", "Диалог подтверждения"),
+                        self.tr("Show review dialog command", "Команда с проверкой очереди"),
                         Switch::new("sw-menu-dialog", menu.show_dialog)
                             .disabled(menu_disabled)
                             .on_toggle(cx.listener(|this, _, _, cx| {
                                 this.app.settings_draft.menu.show_dialog ^= true;
-                                this.app.save_settings_immediate(true);
+                                this.save_setting(true);
                                 cx.notify();
                             })),
                     )
                     .disabled(menu_disabled)
                     .into_any_element(),
                     SettingRow::new(
-                        self.tr("Recycle command", "Команда перемещения в корзину"),
+                        self.tr("Show Recycle Bin command", "Команда «В корзину»"),
                         Switch::new("sw-menu-recycle", menu.show_recycle)
                             .disabled(menu_disabled)
                             .on_toggle(cx.listener(|this, _, _, cx| {
                                 this.app.settings_draft.menu.show_recycle ^= true;
-                                this.app.save_settings_immediate(true);
+                                this.save_setting(true);
                                 cx.notify();
                             })),
                     )
                     .disabled(menu_disabled)
                     .into_any_element(),
                     SettingRow::new(
-                        self.tr("Permanent delete command", "Команда удаления навсегда"),
+                        self.tr(
+                            "Delete permanently (no confirmation)",
+                            "Удалить навсегда (без подтверждения)",
+                        ),
                         Switch::new("sw-menu-delete", menu.show_quick_delete)
                             .disabled(menu_disabled)
                             .on_toggle(cx.listener(|this, _, _, cx| {
                                 this.app.settings_draft.menu.show_quick_delete ^= true;
-                                this.app.save_settings_immediate(true);
+                                this.save_setting(true);
                                 cx.notify();
                             })),
                     )
@@ -433,7 +672,7 @@ impl ZapRootView {
                             .disabled(menu_disabled)
                             .on_toggle(cx.listener(|this, _, _, cx| {
                                 this.app.settings_draft.menu.show_background ^= true;
-                                this.app.save_settings_immediate(true);
+                                this.save_setting(true);
                                 cx.notify();
                             })),
                     )
@@ -445,7 +684,7 @@ impl ZapRootView {
                             .disabled(menu_disabled)
                             .on_toggle(cx.listener(|this, _, _, cx| {
                                 this.app.settings_draft.menu.shift_only ^= true;
-                                this.app.save_settings_immediate(true);
+                                this.save_setting(true);
                                 cx.notify();
                             })),
                     )
@@ -453,20 +692,120 @@ impl ZapRootView {
                     .into_any_element(),
                 ],
             );
-            scroll_body = scroll_body.child(explorer_card);
-        }
-
-        if let Some((status, is_err)) = &self.app.settings_status {
-            if *is_err {
-                scroll_body = scroll_body.child(
+            let entries = zap::context_menu::preview(draft);
+            let mut appearance = div()
+                .flex_none()
+                .rounded(px(12.))
+                .bg(theme.bg_surface)
+                .p_4()
+                .flex()
+                .flex_col()
+                .gap_2()
+                .text_size(px(13.))
+                .text_color(theme.text_secondary)
+                .child(
                     div()
-                        .px(px(4.))
-                        .text_size(px(12.))
-                        .text_color(theme.danger)
-                        .child(status.clone()),
+                        .text_size(px(11.))
+                        .text_color(theme.success)
+                        .font_weight(gpui::FontWeight::SEMIBOLD)
+                        .child(self.tr(
+                            "Menu preview · files and folders",
+                            "Вид меню · файлы и папки",
+                        )),
+                );
+            if entries.is_empty() {
+                appearance = appearance.child(if menu.enabled {
+                    self.tr(
+                        "No commands selected for files and folders.",
+                        "Нет команд для файлов и папок.",
+                    )
+                } else {
+                    self.tr("The menu is disabled.", "Меню отключено.")
+                });
+            }
+            for entry in entries {
+                let icon_color = theme.success;
+                appearance = appearance.child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap_2()
+                        .pl(px(entry.depth as f32 * 18.))
+                        .when(entry.separator_before, |el| {
+                            el.pt_2().border_t_1().border_color(theme.border_strong)
+                        })
+                        .when(entry.icon, move |el| {
+                            el.child(
+                                gpui::svg()
+                                    .path("icons/zap.svg")
+                                    .size(px(14.))
+                                    .text_color(icon_color),
+                            )
+                        })
+                        .child(entry.label)
+                        .when(entry.submenu, |el| el.child("›")),
                 );
             }
+            if menu.enabled && menu.show_background {
+                appearance = appearance.child(
+                    div()
+                        .pt_2()
+                        .border_t_1()
+                        .border_color(theme.border_subtle)
+                        .child(self.tr(
+                            "Folder background · Zap: Delete open folder…",
+                            "Фон папки · Zap: удалить открытую папку…",
+                        )),
+                );
+            }
+            if menu.enabled && menu.shift_only {
+                appearance = appearance.child(div().text_color(theme.success).child(self.tr(
+                    "Hold Shift when opening the menu.",
+                    "Открывайте меню с зажатым Shift.",
+                )));
+            }
+            scroll_body = scroll_body.child(explorer_card).child(appearance);
         }
+
+        let status = self.app.settings_status.as_ref().map(|(status, is_err)| {
+            div()
+                .mx_4()
+                .my_1()
+                .px_3()
+                .py_2()
+                .rounded(px(13.))
+                .bg(if *is_err {
+                    theme.danger_soft
+                } else {
+                    theme.bg_surface
+                })
+                .flex()
+                .items_center()
+                .gap_2()
+                .child(
+                    div()
+                        .flex_1()
+                        .text_size(px(12.))
+                        .text_color(if *is_err { theme.danger } else { theme.success })
+                        .id("settings-status-scroll")
+                        .max_h(px(68.))
+                        .overflow_y_scroll()
+                        .child(crate::gpui_ui::controls::full_path_display(status)),
+                )
+                .when_some(
+                    self.settings_retry_menu.filter(|_| *is_err),
+                    |el, update_menu| {
+                        el.child(
+                            Button::new("settings-retry", self.tr("Retry save", "Сохранить снова"))
+                                .compact(true)
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    this.save_setting(update_menu);
+                                    cx.notify();
+                                })),
+                        )
+                    },
+                )
+        });
 
         div()
             .flex_1()
@@ -476,26 +815,66 @@ impl ZapRootView {
             // Fixed top header
             .child(
                 div()
-                    .px_4()
-                    .py(px(10.))
-                    .border_b_1()
-                    .border_color(theme.border_subtle)
+                    .px_6()
+                    .py(px(4.))
                     .flex()
                     .items_center()
                     .justify_between()
                     .child(
-                        Button::new("settings-back", self.tr("Settings", "Настройки"))
+                        Button::new("settings-back", self.tr("Back", "Назад"))
                             .variant(ButtonVariant::Ghost)
                             .icon("icons/arrow-left.svg")
                             .compact(true)
-                            .on_click(cx.listener(|this, _, _, cx| {
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.focus.focus(window);
                                 this.open_select = None;
                                 this.app.screen = Screen::Main;
                                 cx.notify();
                             })),
                     )
-                    .child(KbdBadge::new("Esc")),
+                    .child(KbdBadge::new("PgUp   PgDn   Esc")),
             )
+            .child(
+                div()
+                    .px_6()
+                    .text_size(px(26.))
+                    .line_height(px(32.))
+                    .font_weight(gpui::FontWeight::SEMIBOLD)
+                    .child(self.tr("Settings", "Настройки")),
+            )
+            .child(
+                div()
+                    .px_6()
+                    .text_size(px(13.))
+                    .text_color(theme.text_secondary)
+                    .child(self.tr(
+                        "Changes are saved automatically.",
+                        "Изменения сохраняются автоматически.",
+                    )),
+            )
+            .child(
+                div().px_6().py_2().child(
+                    SegmentedControl::new(
+                        "settings-tabs",
+                        vec![
+                            self.tr("General", "Общие").into(),
+                            self.tr("Explorer", "Проводник").into(),
+                            self.tr("Status", "Статус").into(),
+                        ],
+                        self.settings_tab,
+                    )
+                    .tabs()
+                    .on_select(cx.listener(|this, idx, _, cx| {
+                        if this.settings_tab != *idx {
+                            this.settings_tab = *idx;
+                            this.open_select = None;
+                            this.settings_scroll = gpui::ScrollHandle::new();
+                            cx.notify();
+                        }
+                    })),
+                ),
+            )
+            .children(status)
             .child(scroll_body)
             .into_any_element()
     }

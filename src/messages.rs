@@ -38,7 +38,7 @@ pub fn entries_failed(count: u64) -> String {
 }
 
 /// Shown under the summary when the individual failures are listed.
-pub const LOCKED_HINT: &str = "Hint: some files are locked or permission-protected. Close apps using these files (Python/Unity/MCP/etc.) or run as Administrator, then retry.";
+pub const LOCKED_HINT: &str = "Hint: Close apps using these files or check permission to modify them, then review the failed items.";
 
 /// Last line of a capped failure list.
 pub fn more_failures(count: usize) -> String {
@@ -50,8 +50,13 @@ pub fn more_failures(count: usize) -> String {
 const PHRASES: &[(&str, &str)] = &[
     (
         LOCKED_HINT,
-        "Подсказка: часть файлов занята другой программой или защищена правами. Закройте программы, которые их используют, или запустите от имени администратора и повторите.",
+        "Подсказка: закройте программы, которые используют файлы, или проверьте права доступа. Затем проверьте оставшиеся файлы.",
     ),
+    ("some entries inside directory failed", "не удалось удалить часть содержимого папки"),
+    ("The process cannot access the file because it is being used by another process.", "Файл используется другой программой."),
+    ("The process cannot access the file because another process has locked a portion of the file.", "Другая программа заблокировала часть файла."),
+    ("Access denied", "Отказано в доступе"),
+    ("Access is denied", "Отказано в доступе"),
     ("cancelled by user", "отменено пользователем"),
     ("deletion cancelled", "удаление отменено"),
     ("shred cancelled", "перезапись отменена"),
@@ -72,6 +77,8 @@ const PHRASES: &[(&str, &str)] = &[
     ),
     ("failed to remove symlink", "не удалось удалить ссылку"),
     ("failed to configure thread pool", "не удалось настроить потоки"),
+    ("Recycle Bin is available only on Windows; nothing was removed", "Корзина доступна только в Windows. Ничего не удалено."),
+    ("cannot safely recycle this link or reparse point; left untouched", "Ссылку или точку повторной обработки нельзя безопасно переместить в корзину. Объект не изменён."),
     ("Recycle Bin operation failed", "Не удалось переместить в корзину"),
     (
         "cannot be moved to the Recycle Bin (too large, or the drive has none); nothing was deleted",
@@ -86,6 +93,7 @@ const PHRASES: &[(&str, &str)] = &[
 /// Translate an engine message for display. English (and every other
 /// language) returns the text unchanged.
 pub fn localize(message: &str, lang: Language) -> String {
+    let message = crate::delete::FailureCodes::visible(message);
     if lang != Language::Russian {
         return message.to_owned();
     }
@@ -100,6 +108,27 @@ fn localize_line(line: &str) -> String {
     let body = line.trim_start();
     let indent = &line[..line.len() - body.len()];
 
+    // Retain any path prefix, and only translate an actual diagnostic
+    // suffix; file names that merely contain a code are not diagnostics.
+    if let Some((prefix, code)) = body
+        .strip_suffix(')')
+        .and_then(|s| s.rsplit_once("(os error "))
+    {
+        let (before, msg) = prefix
+            .rsplit_once(": ")
+            .map_or(("", prefix), |(a, b)| (&prefix[..a.len() + 2], b));
+        let description=match (msg.trim().trim_end_matches('.'),code) {
+            ("File in use"|"File locked"|"The process cannot access the file because it is being used by another process","32")=>Some("Файл используется другой программой"),
+            ("File in use"|"File locked"|"The process cannot access the file because another process has locked a portion of the file","33")=>Some("Часть файла заблокирована другой программой"),
+            ("Access denied"|"Access is denied"|"Permission denied","5")=>Some("Отказано в доступе"),
+            ("File not found"|"The system cannot find the file specified","2")=>Some("Файл не найден"),
+            ("Path not found"|"The system cannot find the path specified","3")=>Some("Путь не найден"),
+            _=>None
+        };
+        if let Some(description) = description {
+            return format!("{indent}{before}{description} (код Windows: {code}).");
+        }
+    }
     if let Some(rest) = body.strip_prefix("... and ") {
         if let Some(count) = rest.strip_suffix(" more") {
             return format!("{indent}... и ещё {count}");
@@ -126,6 +155,13 @@ fn localize_line(line: &str) -> String {
         }
     }
     out
+}
+
+pub fn is_cancelled(message: &str) -> bool {
+    matches!(
+        message.trim(),
+        "cancelled by user" | "deletion cancelled" | "shred cancelled"
+    )
 }
 
 #[cfg(test)]

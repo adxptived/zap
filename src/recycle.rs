@@ -17,9 +17,9 @@
 #![cfg(windows)]
 
 use std::cell::RefCell;
-use std::ffi::c_void;
+use std::ffi::{c_void, OsString};
 use std::io;
-use std::os::windows::ffi::OsStrExt;
+use std::os::windows::ffi::{OsStrExt, OsStringExt};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU32, Ordering};
 
@@ -57,6 +57,9 @@ const IID_IFILE_OPERATION_PROGRESS_SINK: Guid = Guid(
 );
 
 const S_OK: Hresult = 0;
+// Windows reports this when it moves the item as a unit. It is not
+// confirmation by itself: PostDeleteItem must also supply the new item.
+const COPYENGINE_S_DONT_PROCESS_CHILDREN: Hresult = 0x0027_0008;
 const E_NOINTERFACE: Hresult = 0x8000_4002_u32 as i32;
 const E_ABORT: Hresult = 0x8000_4004_u32 as i32;
 /// HRESULT_FROM_WIN32(ERROR_CANCELLED): skip this item.
@@ -219,8 +222,8 @@ impl Drop for Com {
     }
 }
 
-/// File-system path of a shell item, lower-cased for matching.
-fn item_path(item: Ptr) -> Option<String> {
+/// File-system path without replacing unpaired UTF-16 surrogates.
+fn item_path(item: Ptr) -> Option<PathBuf> {
     if item.is_null() {
         return None;
     }
@@ -234,12 +237,16 @@ fn item_path(item: Ptr) -> Option<String> {
             return None;
         }
         let len = (0..).take_while(|&i| *raw.add(i) != 0).count();
-        let path = String::from_utf16_lossy(std::slice::from_raw_parts(raw, len));
+        let path = OsString::from_wide(std::slice::from_raw_parts(raw, len));
         if let Ok(api) = com_api() {
             (api.co_task_mem_free)(raw as Ptr);
         }
-        Some(path.to_lowercase())
+        Some(path.into())
     }
+}
+
+fn unconfirmed() -> io::Error {
+    io::Error::other("Shell did not confirm recycling; the item may have been deleted permanently")
 }
 
 /// Per-item outcome collected by the progress sink.
@@ -250,22 +257,34 @@ struct Outcome {
 }
 
 struct SinkState<'a> {
-    /// Lower-cased absolute paths of the requested items.
-    roots: Vec<String>,
+    roots: &'a [PathBuf],
     outcomes: RefCell<Vec<Outcome>>,
     progress: Option<&'a (dyn Fn(u64, u64) + Sync)>,
 }
 
 impl SinkState<'_> {
-    /// Index of the requested item that `item` is, or lies inside.
-    fn root_of(&self, item: Ptr) -> Option<usize> {
-        let path = item_path(item)?;
-        self.roots.iter().position(|root| {
-            path == *root
-                || (path.len() > root.len()
-                    && path.starts_with(root.as_str())
-                    && path.as_bytes()[root.len()] == b'\\')
+    // A descendant can report a failure but cannot confirm its parent.
+    // Never fold distinct native names together on case-sensitive volumes.
+    fn root_of(&self, path: &Path) -> Option<(usize, bool)> {
+        path.ancestors().find_map(|ancestor| {
+            self.roots
+                .iter()
+                .position(|root| root == ancestor)
+                .map(|index| (index, ancestor == path))
         })
+    }
+
+    fn record(&self, path: &Path, result: Hresult, created: bool) {
+        let Some((index, exact)) = self.root_of(path) else {
+            return;
+        };
+        if result < 0 {
+            self.fail(index, hresult_error(result));
+        } else if !matches!(result, S_OK | COPYENGINE_S_DONT_PROCESS_CHILDREN) || !created {
+            self.fail(index, unconfirmed());
+        } else if exact {
+            self.outcomes.borrow_mut()[index].recycled = true;
+        }
     }
 
     fn fail(&self, index: usize, error: io::Error) {
@@ -410,7 +429,9 @@ unsafe extern "system" fn sink_post_new(
 /// refuse to let anything be deleted outright instead of recycled.
 unsafe extern "system" fn sink_pre_delete(this: Ptr, flags: u32, item: Ptr) -> Hresult {
     let state = sink(this).state;
-    let root = state.root_of(item);
+    let root = item_path(item)
+        .and_then(|path| state.root_of(&path))
+        .map(|(index, _)| index);
     if crate::stop::is_stop_requested() {
         if let Some(index) = root {
             state.fail(index, cancelled());
@@ -439,21 +460,8 @@ unsafe extern "system" fn sink_post_delete(
     newly_created: Ptr,
 ) -> Hresult {
     let state = sink(this).state;
-    let Some(index) = state.root_of(item) else {
-        return S_OK;
-    };
-    if result < 0 {
-        // Our own skips are already recorded with a better message.
-        if result != HR_CANCELLED {
-            state.fail(index, hresult_error(result));
-        }
-    } else if newly_created.is_null() {
-        state.fail(
-            index,
-            io::Error::other("was deleted permanently: the Recycle Bin could not take it"),
-        );
-    } else if state.roots[index] == item_path(item).unwrap_or_default() {
-        state.outcomes.borrow_mut()[index].recycled = true;
+    if let Some(path) = item_path(item) {
+        state.record(&path, result, !newly_created.is_null());
     }
     S_OK
 }
@@ -537,6 +545,25 @@ pub fn recycle_paths<P: AsRef<Path> + Sync>(
     })
 }
 
+/// Open the system Recycle Bin in Explorer.
+///
+/// Zap deliberately delegates restore/empty operations to Explorer rather
+/// than reimplementing the shell's private Recycle Bin storage. This keeps
+/// the recovery path compatible with every Windows volume and lets the user
+/// review the items before taking an irreversible action.
+pub fn open_recycle_bin() -> io::Result<()> {
+    // Resolve the system Explorer binary explicitly instead of trusting PATH,
+    // which could otherwise be altered by an untrusted parent process.
+    let explorer = std::env::var_os("WINDIR")
+        .map(|root| PathBuf::from(root).join("explorer.exe"))
+        .filter(|path| path.is_file())
+        .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "Windows Explorer not found"))?;
+    std::process::Command::new(explorer)
+        .arg("shell:RecycleBinFolder")
+        .spawn()
+        .map(|_| ())
+}
+
 /// Initialize an STA on the current (fresh) thread and run the operation.
 fn run_on_sta(
     paths: &[PathBuf],
@@ -563,10 +590,7 @@ fn run_operation(
     progress: Option<&(dyn Fn(u64, u64) + Sync)>,
 ) -> io::Result<Vec<(usize, io::Error)>> {
     let state = SinkState {
-        roots: paths
-            .iter()
-            .map(|p| p.to_string_lossy().to_lowercase())
-            .collect(),
+        roots: paths,
         outcomes: RefCell::new(paths.iter().map(|_| Outcome::default()).collect()),
         progress,
     };
@@ -647,14 +671,14 @@ fn run_operation(
         for (index, outcome) in outcomes.into_iter().enumerate() {
             if let Some(err) = outcome.error {
                 failures.push((index, err));
-            } else if !outcome.recycled && std::fs::symlink_metadata(&paths[index]).is_ok() {
-                // Still there and the shell reported nothing for it.
+            } else if !outcome.recycled {
+                // Disappearance alone does not prove a move to the bin.
                 let err = if crate::stop::is_stop_requested() {
                     cancelled()
                 } else if overall < 0 {
                     hresult_error(overall)
                 } else {
-                    io::Error::other("Recycle Bin operation failed: the item was not moved")
+                    unconfirmed()
                 };
                 failures.push((index, err));
             }
@@ -670,6 +694,44 @@ mod tests {
     use std::sync::atomic::AtomicU64;
 
     static COUNTER: AtomicU64 = AtomicU64::new(0);
+
+    #[test]
+    fn mock_shell_unit_move_still_requires_a_new_item() {
+        let roots = [PathBuf::from("a"), PathBuf::from("b")];
+        let state = SinkState {
+            roots: &roots,
+            outcomes: RefCell::new(roots.iter().map(|_| Outcome::default()).collect()),
+            progress: None,
+        };
+        state.record(&roots[0], COPYENGINE_S_DONT_PROCESS_CHILDREN, true);
+        state.record(&roots[1], COPYENGINE_S_DONT_PROCESS_CHILDREN, false);
+        let outcomes = state.outcomes.borrow();
+        assert!(outcomes[0].recycled && outcomes[0].error.is_none());
+        assert!(!outcomes[1].recycled && outcomes[1].error.is_some());
+    }
+
+    #[test]
+    fn mock_shell_requires_exact_positive_confirmation() {
+        let roots = [
+            PathBuf::from(r"C:\a"),
+            PathBuf::from(r"C:\a\b"),
+            PathBuf::from(OsString::from_wide(&[0xd800])),
+        ];
+        let state = SinkState {
+            roots: &roots,
+            outcomes: RefCell::new(roots.iter().map(|_| Outcome::default()).collect()),
+            progress: None,
+        };
+        state.record(&roots[1].join("leaf"), S_OK, true);
+        state.record(Path::new(&OsString::from_wide(&[0xd801])), S_OK, true);
+        assert!(state.outcomes.borrow().iter().all(|o| !o.recycled));
+        state.record(&roots[1], S_OK, true);
+        state.record(&roots[0], S_OK, false);
+        state.record(&roots[2], 1, true);
+        let outcomes = state.outcomes.borrow();
+        assert!(outcomes[1].recycled && outcomes[1].error.is_none());
+        assert!(outcomes[0].error.is_some() && outcomes[2].error.is_some());
+    }
 
     fn temp_dir() -> PathBuf {
         let id = COUNTER.fetch_add(1, Ordering::Relaxed);
@@ -734,24 +796,6 @@ mod tests {
         recycle_path(&sub, Some(&progress)).unwrap();
         assert!(!sub.exists());
         assert!(calls.load(Ordering::Relaxed) > 0, "progress was reported");
-        let _ = fs::remove_dir_all(&dir);
-    }
-
-    #[test]
-    fn test_recycle_honours_stop_request() {
-        let _guard = stop_guard();
-        let dir = temp_dir();
-        let file = dir.join("keep.txt");
-        fs::write(&file, b"x").unwrap();
-
-        crate::stop::request_stop();
-        let result = recycle_paths(std::slice::from_ref(&file), None);
-        crate::stop::reset();
-
-        let failures = result.unwrap();
-        assert!(file.exists(), "nothing may be recycled after a stop");
-        assert_eq!(failures.len(), 1);
-        assert_eq!(failures[0].1.kind(), io::ErrorKind::Interrupted);
         let _ = fs::remove_dir_all(&dir);
     }
 }

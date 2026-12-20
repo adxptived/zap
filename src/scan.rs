@@ -3,8 +3,6 @@ use std::{
     path::{Path, PathBuf},
 };
 
-const INITIAL_FILES_CAPACITY: usize = 8192;
-
 #[derive(Debug)]
 pub enum EntryKind {
     File,
@@ -61,7 +59,21 @@ impl ScanPlan {
             return self;
         }
 
+        // Materialized callers have already walked the tree. Apply the same
+        // explicit subtree exclusions as the streaming cursor.
+        let excluded_ancestor = |entry: &ScannedEntry| {
+            !filter.excludes.is_empty()
+                && entry
+                    .path
+                    .ancestors()
+                    .skip(1)
+                    .take_while(|parent| *parent != base_dir)
+                    .any(|parent| filter.excludes_path(parent, base_dir))
+        };
         self.files_and_links.retain(|entry| {
+            if excluded_ancestor(entry) {
+                return false;
+            }
             let is_file = matches!(entry.kind, EntryKind::File);
             filter.matches_relative(
                 &entry.path,
@@ -76,6 +88,9 @@ impl ScanPlan {
         // every entries vector, then drop batches that became empty.
         for batch in &mut self.dirs_by_depth {
             batch.entries.retain(|entry| {
+                if excluded_ancestor(entry) {
+                    return false;
+                }
                 filter.matches_relative(
                     &entry.path,
                     base_dir,
@@ -108,25 +123,434 @@ impl ScanPlan {
     }
 }
 
-/// Use the scan share of the common filesystem concurrency budget. This
-/// prevents every jwalk invocation from independently creating up to eight
-/// workers on top of the deletion pool.
-fn scan_parallelism() -> usize {
-    crate::parallelism::scan_worker_count(
-        rayon::current_num_threads().min(crate::parallelism::MAX_WORKERS),
+/// Width-independent depth-first traversal. At most one open directory
+/// cursor and one selection bit per ancestor. A deep/invalid branch is an
+/// error, never a second attempt that follows a link or reports success.
+pub(crate) const DEPTH_LIMIT: usize = 256;
+const MATERIALIZED_MAX_ENTRIES: usize = 65_536;
+const MATERIALIZED_PATH_BYTES: usize = 16 * 1024 * 1024;
+
+#[derive(Default)]
+struct PlanBudget {
+    count: usize,
+    bytes: usize,
+}
+impl PlanBudget {
+    fn charge(&mut self, path: &Path) -> io::Result<()> {
+        self.count = self.count.saturating_add(1);
+        self.bytes = self.bytes.saturating_add(path.as_os_str().len());
+        if self.count > MATERIALIZED_MAX_ENTRIES || self.bytes > MATERIALIZED_PATH_BYTES {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "scan list too large; use streaming traversal",
+            ));
+        }
+        Ok(())
+    }
+}
+pub(crate) fn interrupted() -> io::Error {
+    io::Error::new(io::ErrorKind::Interrupted, "cancelled by user")
+}
+pub(crate) fn stop_checkpoint() -> bool {
+    crate::stop::wait_if_paused();
+    crate::stop::is_stop_requested()
+}
+
+#[cfg(windows)]
+struct Cursor {
+    dir: std::sync::Arc<crate::winapi::DirHandle>,
+    deleting: bool,
+    leaf_name: Vec<u16>,
+    leaf_is_dir: bool,
+    listing: crate::winapi::DirListing,
+}
+#[cfg(windows)]
+impl Cursor {
+    fn open(path: &Path, deleting: bool) -> io::Result<Self> {
+        Ok(Self {
+            dir: if deleting {
+                crate::winapi::DirHandle::open_for_delete(path)
+                    .or_else(|_| crate::winapi::DirHandle::open(path))?
+            } else {
+                crate::winapi::DirHandle::open(path)?
+            }
+            .into(),
+            deleting,
+            leaf_name: Vec::new(),
+            leaf_is_dir: false,
+            listing: Default::default(),
+        })
+    }
+    fn next(
+        &mut self,
+        parent: &Path,
+        depth: usize,
+        metadata: bool,
+        excluded: impl Fn(&Path) -> bool,
+    ) -> io::Result<Option<(ScannedEntry, Option<Self>)>> {
+        let Some(raw) = self.listing.next(&self.dir)? else {
+            return Ok(None);
+        };
+        let path = crate::winapi::join_wide(parent, raw.name);
+        let skip = excluded(&path);
+        let (kind, child) = if raw.is_reparse_point() {
+            (EntryKind::Symlink, None)
+        } else if raw.is_dir() {
+            if !skip && depth >= DEPTH_LIMIT {
+                return Err(depth_limit());
+            }
+            (
+                EntryKind::Dir { depth },
+                if skip {
+                    None
+                } else {
+                    Some(Self {
+                        dir: if self.deleting {
+                            self.dir
+                                .open_child_for_delete(raw.name)
+                                .or_else(|_| self.dir.open_child(raw.name))?
+                        } else {
+                            self.dir.open_child(raw.name)?
+                        }
+                        .into(),
+                        deleting: self.deleting,
+                        leaf_name: Vec::new(),
+                        leaf_is_dir: false,
+                        listing: Default::default(),
+                    })
+                },
+            )
+        } else {
+            (EntryKind::File, None)
+        };
+        if !matches!(kind, EntryKind::Dir { .. }) {
+            self.leaf_name.clear();
+            self.leaf_name.extend_from_slice(raw.name);
+            self.leaf_is_dir = raw.is_dir();
+        }
+        // Use the directory record for the byte count. Only a condition
+        // that requests additional metadata needs a separate lookup.
+        let modified_time = if metadata && !skip {
+            let handle = self.dir.open_entry(raw.name, 0, raw.is_dir())?;
+            std::fs::File::from(handle).metadata()?.modified().ok()
+        } else {
+            None
+        };
+        Ok(Some((
+            ScannedEntry {
+                path,
+                kind,
+                file_size: Some(raw.size),
+                modified_time,
+            },
+            child,
+        )))
+    }
+}
+
+// A long chain is common in generated trees. Keep at most ONE deferred
+// directory name per deep ancestor, never an open handle for that child.
+// Once all siblings have been visited the parent's fd is closed *before*
+// entering the last branch. No fd table preallocation, system-limit changes
+// or unsafe syscalls. The Windows handle-relative walker is separate.
+#[cfg(not(windows))]
+struct Cursor {
+    stream: Option<std::fs::ReadDir>,
+    tail: Option<(ScannedEntry, std::fs::Metadata)>,
+}
+
+#[cfg(not(windows))]
+impl Cursor {
+    fn open(path: &Path) -> io::Result<Self> {
+        Ok(Self {
+            stream: Some(std::fs::read_dir(path)?),
+            tail: None,
+        })
+    }
+    fn descend(
+        entry: ScannedEntry,
+        expected: Option<&std::fs::Metadata>,
+    ) -> io::Result<Option<(ScannedEntry, Option<Self>)>> {
+        let now = std::fs::symlink_metadata(&entry.path)?;
+        if !now.is_dir() || now.file_type().is_symlink() {
+            return Err(io::Error::other("directory changed during scan"));
+        }
+        #[cfg(unix)]
+        if let Some(prior) = expected {
+            use std::os::unix::fs::MetadataExt;
+            if now.dev() != prior.dev() || now.ino() != prior.ino() {
+                return Err(io::Error::other("directory identity changed during scan"));
+            }
+        }
+        #[cfg(not(unix))]
+        let _ = expected;
+        let child = Self::open(&entry.path)?;
+        Ok(Some((entry, Some(child))))
+    }
+    fn next(
+        &mut self,
+        _parent: &Path,
+        depth: usize,
+        metadata: bool,
+        excluded: impl Fn(&Path) -> bool,
+    ) -> io::Result<Option<(ScannedEntry, Option<Self>)>> {
+        loop {
+            let Some(raw) = self.stream.as_mut().and_then(Iterator::next).transpose()? else {
+                self.stream = None;
+                let Some((entry, prior)) = self.tail.take() else {
+                    return Ok(None);
+                };
+                return Self::descend(entry, Some(&prior));
+            };
+            let path = raw.path();
+            let ft = raw.file_type()?;
+            let kind = if ft.is_symlink() {
+                EntryKind::Symlink
+            } else if ft.is_dir() {
+                if !excluded(&path) && depth >= DEPTH_LIMIT {
+                    return Err(depth_limit());
+                }
+                EntryKind::Dir { depth }
+            } else {
+                EntryKind::File
+            };
+            if matches!(kind, EntryKind::Dir { .. }) && excluded(&path) {
+                return Ok(Some((
+                    ScannedEntry {
+                        path,
+                        kind,
+                        file_size: None,
+                        modified_time: None,
+                    },
+                    None,
+                )));
+            }
+            let deferred = cfg!(unix)
+                && matches!(kind, EntryKind::Dir { .. })
+                && depth >= 16
+                && self.tail.is_none();
+            let meta = if metadata || deferred {
+                Some(raw.metadata()?)
+            } else {
+                None
+            };
+            let file_size = meta.as_ref().map(|m| m.len());
+            let modified_time = meta.as_ref().and_then(|m| m.modified().ok());
+            let entry = ScannedEntry {
+                path,
+                kind,
+                file_size,
+                modified_time,
+            };
+            if deferred {
+                self.tail = Some((entry, meta.expect("metadata requested")));
+                continue;
+            }
+            if matches!(entry.kind, EntryKind::Dir { .. }) {
+                return Self::descend(entry, None);
+            }
+            return Ok(Some((entry, None)));
+        }
+    }
+}
+pub(crate) fn depth_limit() -> io::Error {
+    io::Error::new(
+        io::ErrorKind::InvalidInput,
+        "directory depth limit reached (256); select a smaller subtree",
     )
 }
 
-/// Progress-bar tick interval during scanning (entries between ticks).
-/// 512 keeps the bar responsive without hammering the atomic inside indicatif.
-const SCAN_PROGRESS_UPDATE_INTERVAL: u64 = 512;
+struct Frame {
+    entry: ScannedEntry,
+    cursor: Cursor,
+    removable: bool,
+}
 
-// ---------------------------------------------------------------------------
-// Public scan functions (unchanged API)
-// ---------------------------------------------------------------------------
+/// Visit each selected leaf and then its directory only if all descendants
+/// match. No list of siblings, no global set of ancestors and no per-file
+/// preallocation. The selected root is returned separately, never emitted.
+pub(crate) fn visit_selected(
+    root: &Path,
+    filter: &crate::filter::FilterConfig,
+    need_extra_metadata: bool,
+    cancelled: impl Fn() -> bool,
+    mut visit: impl FnMut(ScannedEntry) -> io::Result<()>,
+) -> io::Result<bool> {
+    walk_selected(
+        root,
+        filter,
+        need_extra_metadata,
+        false,
+        cancelled,
+        |entry, _| visit(entry),
+    )
+    .map(|(remove, _)| remove)
+}
 
+/// On Windows a directory carries its verified handle; a leaf carries its
+/// verified parent and the exact UTF-16 component from that listing.
+pub(crate) struct SelectedEntry {
+    pub entry: ScannedEntry,
+    #[cfg(windows)]
+    pub handle: std::sync::Arc<crate::winapi::DirHandle>,
+    #[cfg(windows)]
+    pub name: Vec<u16>,
+    #[cfg(windows)]
+    pub is_dir: bool,
+}
+
+/// Returns whether the caller must still remove the root by path. Windows
+/// queues the root itself, so it never needs a path-based final deletion.
+pub(crate) fn visit_for_delete(
+    root: &Path,
+    filter: &crate::filter::FilterConfig,
+    mut visit: impl FnMut(SelectedEntry) -> io::Result<()>,
+) -> io::Result<bool> {
+    let mut emit = |entry: ScannedEntry, _cursor: &Cursor| {
+        #[cfg(windows)]
+        let directory = matches!(entry.kind, EntryKind::Dir { .. });
+        visit(SelectedEntry {
+            entry,
+            #[cfg(windows)]
+            handle: _cursor.dir.clone(),
+            #[cfg(windows)]
+            name: if directory {
+                Vec::new()
+            } else {
+                _cursor.leaf_name.clone()
+            },
+            #[cfg(windows)]
+            is_dir: directory || _cursor.leaf_is_dir,
+        })
+    };
+    let (remove, _root) = walk_selected(root, filter, false, true, stop_checkpoint, &mut emit)?;
+    #[cfg(windows)]
+    if remove {
+        emit(_root.entry, &_root.cursor)?;
+    }
+    Ok(remove && !cfg!(windows))
+}
+
+fn walk_selected(
+    root: &Path,
+    filter: &crate::filter::FilterConfig,
+    need_extra_metadata: bool,
+    _deleting: bool,
+    cancelled: impl Fn() -> bool,
+    mut visit: impl FnMut(ScannedEntry, &Cursor) -> io::Result<()>,
+) -> io::Result<(bool, Frame)> {
+    if cancelled() {
+        return Err(interrupted());
+    }
+    let mut stack = vec![Frame {
+        entry: ScannedEntry {
+            path: root.to_owned(),
+            kind: EntryKind::Dir { depth: 0 },
+            file_size: None,
+            modified_time: None,
+        },
+        #[cfg(windows)]
+        cursor: Cursor::open(root, _deleting)?,
+        #[cfg(not(windows))]
+        cursor: Cursor::open(root)?,
+        removable: true,
+    }];
+    let needs_metadata = need_extra_metadata
+        || filter.newer_than.is_some()
+        || filter.older_than.is_some()
+        || (cfg!(not(windows)) && filter.min_size.is_some());
+    let has_filter = !filter.is_empty();
+    loop {
+        if cancelled() {
+            return Err(interrupted());
+        }
+        let depth = stack.len();
+        let current = stack.last_mut().expect("at least the root until return");
+        if let Some((entry, child)) =
+            current
+                .cursor
+                .next(&current.entry.path, depth, needs_metadata, |path| {
+                    filter.excludes_path(path, root)
+                })?
+        {
+            let selected = !has_filter
+                || filter.matches_relative(
+                    &entry.path,
+                    root,
+                    matches!(entry.kind, EntryKind::File),
+                    entry.file_size,
+                    entry.modified_time,
+                );
+            if let Some(cursor) = child {
+                stack.push(Frame {
+                    entry,
+                    cursor,
+                    removable: selected,
+                });
+            } else if selected {
+                visit(entry, &current.cursor)?;
+            } else {
+                current.removable = false;
+            }
+        } else {
+            let finished = stack.pop().expect("current frame exists");
+
+            let Some(parent) = stack.last_mut() else {
+                return Ok((finished.removable, finished));
+            };
+            if finished.removable {
+                visit(finished.entry, &finished.cursor)?;
+            } else {
+                parent.removable = false;
+            }
+        }
+    }
+}
+
+/// Compatibility API for callers that explicitly request a Vec. The engine
+/// itself never materializes an input tree.
 pub fn scan_directory(path: &Path) -> io::Result<Vec<ScannedEntry>> {
-    walk_entries(path, None)
+    collect_entries(path, None, true)
+}
+
+fn collect_entries(
+    path: &Path,
+    bar: Option<&indicatif::ProgressBar>,
+    metadata: bool,
+) -> io::Result<Vec<ScannedEntry>> {
+    let mut budget = PlanBudget::default();
+    let mut entries = Vec::new();
+    let mut append = |mut entry: ScannedEntry| -> io::Result<()> {
+        budget.charge(&entry.path)?;
+        if !metadata {
+            entry.file_size = None;
+            entry.modified_time = None;
+        }
+        entries.push(entry);
+        if let Some(b) = bar.filter(|_| entries.len().is_multiple_of(512)) {
+            b.set_position(entries.len() as u64);
+        }
+        Ok(())
+    };
+    let meta = std::fs::symlink_metadata(path)?;
+    let kind = if meta.file_type().is_symlink() {
+        EntryKind::Symlink
+    } else if meta.is_dir() {
+        EntryKind::Dir { depth: 0 }
+    } else {
+        EntryKind::File
+    };
+    let is_dir = matches!(kind, EntryKind::Dir { .. });
+    append(ScannedEntry {
+        path: path.to_path_buf(),
+        kind,
+        file_size: Some(meta.len()),
+        modified_time: meta.modified().ok(),
+    })?;
+    if is_dir {
+        visit_selected(path, &Default::default(), metadata, stop_checkpoint, append)?;
+    }
+    Ok(entries)
 }
 
 #[cfg(test)]
@@ -134,218 +558,42 @@ fn scan_directory_with_bar(
     path: &Path,
     bar: &indicatif::ProgressBar,
 ) -> io::Result<Vec<ScannedEntry>> {
-    walk_entries(path, Some(bar))
+    collect_entries(path, Some(bar), true)
 }
-
 #[cfg(test)]
-pub(crate) fn scan_directory_plan(path: &Path) -> io::Result<ScanPlan> {
-    scan_directory_plan_inner(path, None, true, false)
+fn scan_directory_plan(path: &Path) -> io::Result<ScanPlan> {
+    plan(path, true)
 }
-
-pub(crate) fn scan_directory_plan_for_filter(
+#[cfg(test)]
+fn scan_directory_plan_for_filter(
     path: &Path,
     filter: &crate::filter::FilterConfig,
 ) -> io::Result<ScanPlan> {
-    scan_directory_plan_inner(path, None, filter.needs_metadata(), false)
+    plan(path, filter.needs_metadata())
 }
-
-pub(crate) fn scan_directory_plan_with_bar_for_filter(
-    path: &Path,
-    bar: &indicatif::ProgressBar,
-    filter: &crate::filter::FilterConfig,
-) -> io::Result<ScanPlan> {
-    scan_directory_plan_inner(path, Some(bar), filter.needs_metadata(), true)
-}
-
-// ---------------------------------------------------------------------------
-// Streaming / pipeline scan API
-//
-// `scan_into_channel` walks `path` and immediately sends every file/symlink
-// entry to `file_tx` as it is discovered, without waiting for the full walk
-// to complete.  Directory entries are accumulated internally and returned as
-// a `ScanPlan` (with an empty `files_and_links`) once the walk finishes.
-//
-// This lets the caller start deleting files while the walk is still running,
-// overlapping I/O-bound scan work with I/O-bound delete work.
-// ---------------------------------------------------------------------------
-
-/// Result of a streaming scan: directory depth-batches only.
-/// Files were already sent to the caller via `file_tx`.
-pub struct StreamScanResult {
-    pub dirs_by_depth: Vec<DirBatch>,
-    pub stats: ScanStats,
-}
-
-/// Walk `path` and stream every `File`/`Symlink` entry into `file_tx`.
-/// Directory entries are collected and returned in `StreamScanResult`.
-///
-/// `bar` is ticked every `SCAN_PROGRESS_UPDATE_INTERVAL` entries when set.
-/// Windows uses `tree_delete` instead; this backs the portable pipeline.
-#[cfg_attr(windows, allow(dead_code))]
-pub(crate) fn scan_into_channel(
-    path: &Path,
-    file_tx: &crossbeam_channel::Sender<ScannedEntry>,
-    bar: Option<&indicatif::ProgressBar>,
-    collect_metadata: bool,
-) -> io::Result<StreamScanResult> {
-    let mut depth_buckets: Vec<Vec<ScannedEntry>> = Vec::new();
+#[cfg(test)]
+fn plan(path: &Path, metadata: bool) -> io::Result<ScanPlan> {
+    let mut files_and_links = Vec::new();
+    let mut dirs = std::collections::BTreeMap::new();
     let mut stats = ScanStats::default();
-    let mut count: u64 = 0;
-
-    for res in jwalk::WalkDir::new(path)
-        .follow_links(false)
-        .skip_hidden(false)
-        .sort(false)
-        .parallelism(jwalk::Parallelism::RayonNewPool(scan_parallelism()))
-        .into_iter()
-    {
-        // Pause checkpoint: blocks the scan (and via channel backpressure the
-        // deletion workers) while the GUI Pause button is active.
-        crate::stop::wait_if_paused();
-        if crate::stop::is_stop_requested() {
-            if let Some(b) = bar {
-                b.finish_with_message("Cancelled");
-            }
-            return Err(io::Error::new(
-                io::ErrorKind::Interrupted,
-                "cancelled by user",
-            ));
-        }
-        // An unreadable entry (permissions, vanished mid-walk) must not abort
-        // the whole run: skip it. If it matters, the parent directory removal
-        // will fail later and be reported in the failure summary.
-        let entry: jwalk::DirEntry<((), ())> = match res {
-            Ok(entry) => entry,
-            Err(_) => continue,
-        };
-        let p = entry.path();
-        let ft = entry.file_type();
-        let cached_meta = collect_metadata.then(|| entry.metadata().ok()).flatten();
-
-        let kind = if ft.is_symlink() {
-            EntryKind::Symlink
-        } else if ft.is_dir() {
-            #[cfg(windows)]
-            {
-                match crate::winapi::is_reparse_point(&p) {
-                    Ok(true) => EntryKind::Symlink,
-                    Ok(false) => EntryKind::Dir { depth: entry.depth },
-                    Err(err) => {
-                        return Err(io::Error::new(
-                            err.kind(),
-                            format!("failed to inspect {}: {}", p.display(), err),
-                        ));
-                    }
-                }
-            }
-            #[cfg(not(windows))]
-            EntryKind::Dir { depth: entry.depth }
-        } else {
-            EntryKind::File
-        };
-
-        let (file_size, modified_time) = if let Some(m) = cached_meta {
-            {
-                let meta: std::fs::Metadata = m;
-                (Some(meta.len()), meta.modified().ok())
-            }
-        } else {
-            (None, None)
-        };
-
-        let scanned = ScannedEntry {
-            path: p,
-            kind,
-            file_size,
-            modified_time,
-        };
-
-        match &scanned.kind {
-            EntryKind::File => {
-                stats.files += 1;
-                let _ = file_tx.send(scanned);
-            }
-            EntryKind::Symlink => {
-                stats.symlinks += 1;
-                let _ = file_tx.send(scanned);
-            }
-            EntryKind::Dir { depth: 0 } => {}
+    for entry in collect_entries(path, None, metadata)? {
+        match entry.kind {
+            EntryKind::Dir { depth: 0 } => continue,
             EntryKind::Dir { depth } => {
                 stats.dirs += 1;
-                if *depth >= depth_buckets.len() {
-                    depth_buckets.resize_with(*depth + 1, Vec::new);
-                }
-                depth_buckets[*depth].push(scanned);
+                dirs.entry(depth).or_insert_with(Vec::new).push(entry);
+                continue;
             }
+            EntryKind::File => stats.files += 1,
+            EntryKind::Symlink => stats.symlinks += 1,
         }
-
-        count += 1;
-        if let Some(b) = bar.filter(|_| count.is_multiple_of(SCAN_PROGRESS_UPDATE_INTERVAL)) {
-            b.set_position(count);
-        }
+        files_and_links.push(entry);
     }
-
-    let dirs_by_depth: Vec<DirBatch> = depth_buckets
+    let dirs_by_depth = dirs
         .into_iter()
-        .enumerate()
         .rev()
-        .filter(|(_, entries)| !entries.is_empty())
         .map(|(depth, entries)| DirBatch { depth, entries })
         .collect();
-
-    Ok(StreamScanResult {
-        dirs_by_depth,
-        stats,
-    })
-}
-
-// ---------------------------------------------------------------------------
-// Internal helpers (batch / non-streaming path)
-// ---------------------------------------------------------------------------
-
-fn scan_directory_plan_inner(
-    path: &Path,
-    external_bar: Option<&indicatif::ProgressBar>,
-    collect_metadata: bool,
-    show_progress: bool,
-) -> io::Result<ScanPlan> {
-    let mut files_and_links: Vec<ScannedEntry> = Vec::with_capacity(INITIAL_FILES_CAPACITY);
-    let mut depth_buckets: Vec<Vec<ScannedEntry>> = Vec::new();
-    let mut stats = ScanStats::default();
-
-    walk_entries_with(
-        path,
-        external_bar,
-        collect_metadata,
-        show_progress,
-        |entry| match &entry.kind {
-            EntryKind::File => {
-                stats.files += 1;
-                files_and_links.push(entry);
-            }
-            EntryKind::Symlink => {
-                stats.symlinks += 1;
-                files_and_links.push(entry);
-            }
-            EntryKind::Dir { depth: 0 } => {}
-            EntryKind::Dir { depth } => {
-                stats.dirs += 1;
-                if *depth >= depth_buckets.len() {
-                    depth_buckets.resize_with(*depth + 1, Vec::new);
-                }
-                depth_buckets[*depth].push(entry);
-            }
-        },
-    )?;
-
-    let dirs_by_depth: Vec<DirBatch> = depth_buckets
-        .into_iter()
-        .enumerate()
-        .rev()
-        .filter(|(_, entries)| !entries.is_empty())
-        .map(|(depth, entries)| DirBatch { depth, entries })
-        .collect();
-
     Ok(ScanPlan {
         files_and_links,
         dirs_by_depth,
@@ -353,118 +601,11 @@ fn scan_directory_plan_inner(
     })
 }
 
-fn walk_entries(
-    path: &Path,
-    external_bar: Option<&indicatif::ProgressBar>,
-) -> io::Result<Vec<ScannedEntry>> {
-    let mut entries = Vec::new();
-    walk_entries_with(path, external_bar, true, true, |entry| entries.push(entry))?;
-    Ok(entries)
+/// Kept for source compatibility with library callers handling scan statistics.
+pub struct StreamScanResult {
+    pub dirs_by_depth: Vec<DirBatch>,
+    pub stats: ScanStats,
 }
-
-fn walk_entries_with(
-    path: &Path,
-    external_bar: Option<&indicatif::ProgressBar>,
-    collect_metadata: bool,
-    show_progress: bool,
-    mut on_entry: impl FnMut(ScannedEntry),
-) -> io::Result<()> {
-    let local_bar;
-    let bar = if let Some(ext) = external_bar {
-        Some(ext)
-    } else if !show_progress {
-        None
-    } else {
-        local_bar = indicatif::ProgressBar::new_spinner();
-        local_bar.set_style(
-            indicatif::ProgressStyle::default_spinner()
-                .template("{prefix} Scanning {pos} entries")
-                .unwrap(),
-        );
-        let name = path
-            .file_name()
-            .map(|n| n.to_string_lossy().to_string())
-            .unwrap_or_else(|| path.to_string_lossy().to_string());
-        local_bar.set_prefix(name);
-        Some(&local_bar)
-    };
-
-    let mut count: u64 = 0;
-    for res in jwalk::WalkDir::new(path)
-        .follow_links(false)
-        .skip_hidden(false)
-        .sort(false)
-        .parallelism(jwalk::Parallelism::RayonNewPool(scan_parallelism()))
-        .into_iter()
-    {
-        if crate::stop::is_stop_requested() {
-            if let Some(bar) = bar {
-                bar.finish_with_message("Cancelled");
-            }
-            return Err(io::Error::new(
-                io::ErrorKind::Interrupted,
-                "cancelled by user",
-            ));
-        }
-        // Skip unreadable entries instead of aborting the scan (see
-        // scan_into_channel for rationale).
-        let entry: jwalk::DirEntry<((), ())> = match res {
-            Ok(entry) => entry,
-            Err(_) => continue,
-        };
-        let p = entry.path();
-        let ft = entry.file_type();
-        let cached_meta = collect_metadata.then(|| entry.metadata().ok()).flatten();
-
-        let kind = if ft.is_symlink() {
-            EntryKind::Symlink
-        } else if ft.is_dir() {
-            #[cfg(windows)]
-            {
-                match crate::winapi::is_reparse_point(&p) {
-                    Ok(true) => EntryKind::Symlink,
-                    Ok(false) => EntryKind::Dir { depth: entry.depth },
-                    Err(err) => {
-                        return Err(io::Error::new(
-                            err.kind(),
-                            format!("failed to inspect {}: {}", p.display(), err),
-                        ));
-                    }
-                }
-            }
-            #[cfg(not(windows))]
-            EntryKind::Dir { depth: entry.depth }
-        } else {
-            EntryKind::File
-        };
-
-        let (file_size, modified_time) = if let Some(m) = cached_meta {
-            {
-                let meta: std::fs::Metadata = m;
-                (Some(meta.len()), meta.modified().ok())
-            }
-        } else {
-            (None, None)
-        };
-
-        on_entry(ScannedEntry {
-            path: p,
-            kind,
-            file_size,
-            modified_time,
-        });
-
-        count += 1;
-        if let Some(bar) = bar.filter(|_| count.is_multiple_of(SCAN_PROGRESS_UPDATE_INTERVAL)) {
-            bar.set_position(count);
-        }
-    }
-    Ok(())
-}
-
-// ---------------------------------------------------------------------------
-// Tests
-// ---------------------------------------------------------------------------
 
 #[cfg(test)]
 mod tests {
@@ -476,11 +617,45 @@ mod tests {
 
     fn create_test_dir() -> PathBuf {
         let id = TEST_COUNTER.fetch_add(1, Ordering::Relaxed);
-        let pid = std::process::id();
-        let dir = std::env::temp_dir().join(format!("zap-scan-test-{pid}-{id}"));
-        let _ = fs::remove_dir_all(&dir);
-        fs::create_dir_all(&dir).unwrap();
+        let dir = std::env::temp_dir().join(format!(
+            "zap-scan-test-{}-{id}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        fs::create_dir(&dir).unwrap();
         dir
+    }
+
+    #[test]
+    fn excluded_subtree_is_pruned_but_unmatched_parent_is_traversed() {
+        let root = create_test_dir();
+        for name in ["keep", "search"] {
+            fs::create_dir(root.join(name)).unwrap();
+            fs::write(root.join(name).join("match.bin"), b"abc").unwrap();
+        }
+        let filter = crate::filter::FilterConfig {
+            includes: vec![glob::Pattern::new("*.bin").unwrap()],
+            excludes: vec![glob::Pattern::new("keep").unwrap()],
+            min_size: Some(3),
+            ..Default::default()
+        };
+        assert_eq!(
+            crate::size::selected_stats(&root, &filter, || false).unwrap(),
+            crate::size::TreeStats::file(3)
+        );
+        let mut paths = Vec::new();
+        assert!(!visit_for_delete(&root, &filter, |selected| {
+            #[cfg(windows)]
+            assert!(selected.entry.modified_time.is_none());
+            paths.push(selected.entry.path);
+            Ok(())
+        })
+        .unwrap());
+        assert_eq!(paths, [root.join("search").join("match.bin")]);
+        fs::remove_dir_all(root).unwrap();
     }
 
     #[test]
@@ -685,23 +860,90 @@ mod tests {
     }
 
     #[test]
-    fn test_scan_into_channel_streams_files_immediately() {
+    fn iterative_scan_streams_and_stops_without_returning_partial_success() {
         let dir = create_test_dir();
-        for i in 0..10 {
-            fs::write(dir.join(format!("file{i}.txt")), b"x").unwrap();
+        fs::create_dir(dir.join("sub")).unwrap();
+        for n in 0..513 {
+            fs::write(dir.join("sub").join(format!("file-{n}")), b"x").unwrap();
         }
-        let sub = dir.join("sub");
-        fs::create_dir(&sub).unwrap();
-        fs::write(sub.join("nested.txt"), b"y").unwrap();
-
-        let (tx, rx) = crossbeam_channel::unbounded();
-        let result = scan_into_channel(&dir, &tx, None, false).unwrap();
-        drop(tx);
-
-        let received: Vec<_> = rx.iter().collect();
-        assert_eq!(received.len(), 11); // 10 + 1 nested
-        assert_eq!(result.stats.files, 11);
-        assert_eq!(result.stats.dirs, 1);
-        let _ = fs::remove_dir_all(&dir);
+        let seen = std::cell::Cell::new(0);
+        let result = visit_selected(
+            &dir,
+            &Default::default(),
+            false,
+            || seen.get() >= 257,
+            |entry| {
+                assert!(matches!(entry.kind, EntryKind::File));
+                seen.set(seen.get() + 1);
+                Ok(())
+            },
+        );
+        assert_eq!(result.unwrap_err().kind(), io::ErrorKind::Interrupted);
+        assert_eq!(seen.get(), 257);
+        let mut listed = 0;
+        let root = visit_selected(
+            &dir,
+            &Default::default(),
+            false,
+            || false,
+            |entry| {
+                if matches!(entry.kind, EntryKind::Dir { .. }) {
+                    assert_eq!(listed, 513);
+                }
+                listed += 1;
+                Ok(())
+            },
+        )
+        .unwrap();
+        assert!(root);
+        assert_eq!(listed, 514);
+        assert_eq!(fs::read_dir(dir.join("sub")).unwrap().count(), 513);
+        fs::remove_dir_all(&dir).unwrap();
+    }
+    #[cfg(unix)]
+    #[test]
+    fn deep_tail_closes_parent_and_rejects_another_directory_at_the_same_name() {
+        let dir = create_test_dir();
+        let child = dir.join("branch");
+        fs::create_dir(&child).unwrap();
+        let old = fs::symlink_metadata(&child).unwrap();
+        let mut cursor = Cursor::open(&dir).unwrap();
+        let (entry, child_cursor) = cursor.next(&dir, 17, false, |_| false).unwrap().unwrap();
+        assert!(cursor.stream.is_none() && cursor.tail.is_none());
+        drop(child_cursor);
+        fs::rename(&child, dir.join("earlier")).unwrap();
+        fs::create_dir(&child).unwrap();
+        let Err(err) = Cursor::descend(entry, Some(&old)) else {
+            panic!("accepted replacement")
+        };
+        assert_eq!(err.kind(), io::ErrorKind::Other);
+        fs::remove_dir_all(&dir).unwrap();
+    }
+    #[test]
+    fn explicit_materialization_is_bounded_by_count_and_byte_budget() {
+        let mut plan = PlanBudget::default();
+        for _ in 0..MATERIALIZED_MAX_ENTRIES {
+            plan.charge(Path::new("x")).unwrap();
+        }
+        assert!(plan.charge(Path::new("x")).is_err());
+        let mut plan = PlanBudget {
+            bytes: MATERIALIZED_PATH_BYTES,
+            ..Default::default()
+        };
+        assert!(plan.charge(Path::new("x")).is_err());
+    }
+    #[test]
+    fn traversal_rejects_excessive_depth_instead_of_exhausting_handles() {
+        let dir = create_test_dir();
+        let mut sub = dir.clone();
+        for _ in 0..DEPTH_LIMIT {
+            sub.push("a");
+        }
+        fs::create_dir_all(&sub).unwrap();
+        let err =
+            visit_selected(&dir, &Default::default(), false, || false, |_| Ok(())).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
+        assert!(sub.is_dir());
+        fs::remove_dir_all(&dir).unwrap();
     }
 }

@@ -1,8 +1,12 @@
 #[cfg(windows)]
 pub mod com;
+#[cfg(test)]
+mod controls_tests;
 #[cfg(windows)]
 mod icon;
 pub mod paths;
+#[cfg(any(windows, test))]
+mod query;
 pub mod settings;
 
 #[cfg(all(windows, test))]
@@ -73,6 +77,7 @@ mod tests {
         fn GetMenuItemCount(h_menu: Ptr) -> i32;
         fn GetSubMenu(h_menu: Ptr, n_pos: i32) -> Ptr;
         fn GetMenuItemID(h_menu: Ptr, n_pos: i32) -> u32;
+        fn GetMenuState(h_menu: Ptr, id: u32, flags: u32) -> u32;
     }
 
     unsafe extern "system" fn mock_qi(this: Ptr, _riid: *const Guid, ppv: *mut Ptr) -> Hresult {
@@ -149,6 +154,7 @@ mod tests {
 
     #[test]
     fn com_shell_ext_builds_eager_submenu_for_large_selection_and_unloads() {
+        let _guard = super::com::NATIVE_TEST_LOCK.lock().unwrap();
         let paths: Vec<String> = (0..150)
             .map(|i| format!(r"C:\Temp\item-{i:03}.txt"))
             .collect();
@@ -263,6 +269,47 @@ mod tests {
             assert_eq!(cstr, "zap_delete");
 
             DestroyMenu(hmenu);
+
+            // Reuse this handler with an oversized, then a malformed drop.
+            // Neither may retain the previous shortcut or invoke a process.
+            let repeated =
+                vec![String::from(r"C:\Fixture\one"); super::paths::selection::MAX_INPUT_PATHS + 1];
+            let mut invalid = build_wide_hdrop(&paths);
+            invalid[..4].copy_from_slice(&u32::MAX.to_le_bytes());
+            let invalid_arg = 0x8007_0057_u32 as i32;
+            for (bytes, expected, hints) in [
+                (build_wide_hdrop(&repeated), 0, 1),
+                (invalid, invalid_arg, 0),
+            ] {
+                let data = Box::into_raw(Box::new(MockDataObj {
+                    vtbl: &MOCK_VTBL,
+                    refs: AtomicU32::new(1),
+                    hdrop_bytes: bytes,
+                })) as Ptr;
+                assert_eq!(
+                    initialize(shell_init, ptr::null_mut(), data, ptr::null_mut()),
+                    expected
+                );
+                mock_release(data);
+                let menu = CreatePopupMenu();
+                assert_eq!(
+                    query_context_menu(ctx_menu, menu, 0, 100, 200, 0x0004),
+                    hints
+                );
+                assert_eq!(GetMenuItemCount(menu), hints);
+                if hints == 1 {
+                    let state = GetMenuState(menu, 0, 0x400); // MF_BYPOSITION
+                    assert_ne!(state, u32::MAX);
+                    assert_ne!(state & 3, 0); // disabled or grayed
+                }
+                for id in 0..3 {
+                    assert_eq!(
+                        get_command_string(ctx_menu, id, 0, ptr::null(), verb_buf.as_mut_ptr(), 64),
+                        invalid_arg
+                    );
+                }
+                DestroyMenu(menu);
+            }
             std::env::remove_var("APPDATA");
             let _ = std::fs::remove_dir_all(&temp_cfg);
 

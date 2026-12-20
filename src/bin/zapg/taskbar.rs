@@ -41,8 +41,12 @@ const COINIT_APARTMENTTHREADED: u32 = 0x2;
 const RPC_E_CHANGED_MODE: i32 = 0x8001_0106_u32 as i32;
 
 const TBPF_NOPROGRESS: u32 = 0x0;
+#[allow(dead_code)] // reserved for enumeration phase without a known total
+const TBPF_INDETERMINATE: u32 = 0x1;
 const TBPF_NORMAL: u32 = 0x2;
 const TBPF_ERROR: u32 = 0x4;
+#[allow(dead_code)] // reserved for paused state
+const TBPF_PAUSED: u32 = 0x8;
 
 /// `ITaskbarList3` vtable. Inherits IUnknown → ITaskbarList →
 /// ITaskbarList2. Methods we never call are declared as `usize` slots —
@@ -81,46 +85,11 @@ extern "system" {
     ) -> i32;
 }
 
-#[link(name = "user32")]
-extern "system" {
-    fn EnumThreadWindows(
-        thread_id: u32,
-        callback: unsafe extern "system" fn(Hwnd, isize) -> i32,
-        lparam: isize,
-    ) -> i32;
-    fn GetParent(hwnd: Hwnd) -> Hwnd;
-}
-
-#[link(name = "kernel32")]
-extern "system" {
-    fn GetCurrentThreadId() -> u32;
-}
-
-unsafe extern "system" fn enum_thread_windows_cb(hwnd: Hwnd, lparam: isize) -> i32 {
-    // Take the first top-level window owned by this thread.
-    if GetParent(hwnd).is_null() {
-        *(lparam as *mut Hwnd) = hwnd;
-        return 0; // stop enumeration
-    }
-    1 // continue
-}
-
-/// Find the top-level window of the *current* thread. Must be called from
-/// the UI thread (eframe's `update` runs there). Returns `None` until the
-/// window actually exists — callers should simply retry next frame.
-pub fn find_thread_window() -> Option<usize> {
-    let mut hwnd: Hwnd = std::ptr::null_mut();
-    unsafe {
-        EnumThreadWindows(
-            GetCurrentThreadId(),
-            enum_thread_windows_cb,
-            &mut hwnd as *mut Hwnd as isize,
-        );
-    }
-    if hwnd.is_null() {
-        None
-    } else {
-        Some(hwnd as usize)
+pub fn window_handle(window: &gpui::Window) -> Option<usize> {
+    use raw_window_handle::{HasWindowHandle, RawWindowHandle};
+    match HasWindowHandle::window_handle(window).ok()?.as_raw() {
+        RawWindowHandle::Win32(raw) => Some(raw.hwnd.get() as usize),
+        _ => None,
     }
 }
 
@@ -131,7 +100,7 @@ pub struct TaskbarProgress {
 }
 
 impl TaskbarProgress {
-    /// Create the COM taskbar object for `hwnd` (from [`find_thread_window`]).
+    /// Create the COM taskbar object for `hwnd` (from [`window_handle`]).
     /// Returns `None` if COM init or object creation fails — taskbar progress
     /// is cosmetic, so callers should degrade gracefully.
     pub fn new(hwnd: usize) -> Option<Self> {
@@ -177,11 +146,39 @@ impl TaskbarProgress {
         })
     }
 
+    pub fn running(&self, fraction: Option<f32>, paused: bool) {
+        if let Some(value) = fraction.filter(|n| *n > 0.) {
+            self.set_progress((value * 1000.).clamp(1., 999.) as u64, 1000);
+        } else if !paused {
+            self.set_indeterminate();
+        }
+        if paused {
+            self.set_paused();
+        }
+    }
+
     /// Show `done/total` as a green fill on the taskbar button.
     pub fn set_progress(&self, done: u64, total: u64) {
+        let total = total.max(1);
+        let done = done.min(total);
         unsafe {
             ((*(*self.list).vtbl).SetProgressState)(self.list, self.hwnd, TBPF_NORMAL);
             ((*(*self.list).vtbl).SetProgressValue)(self.list, self.hwnd, done, total);
+        }
+    }
+
+    /// Show Windows' marquee indicator while the worker has started but has
+    /// no trustworthy total yet (for example, while enumerating a directory).
+    pub fn set_indeterminate(&self) {
+        unsafe {
+            ((*(*self.list).vtbl).SetProgressState)(self.list, self.hwnd, TBPF_INDETERMINATE);
+        }
+    }
+
+    /// Show a paused operation without treating it as an error.
+    pub fn set_paused(&self) {
+        unsafe {
+            ((*(*self.list).vtbl).SetProgressState)(self.list, self.hwnd, TBPF_PAUSED);
         }
     }
 

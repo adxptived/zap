@@ -1,7 +1,7 @@
 use crate::delete::DeleteOptions;
 use crate::filter::FilterConfig;
 use glob::Pattern;
-use std::{collections::HashSet, ffi::OsString, io, path::PathBuf};
+use std::{ffi::OsString, io, path::PathBuf};
 
 use owo_colors::{AnsiColors, OwoColorize};
 
@@ -134,7 +134,131 @@ fn parse_byte_size(s: &str) -> Option<u64> {
     Some(bytes as u64)
 }
 
+/// Arguments whose next token is an operand, even if it looks like a flag.
+pub fn flag_requires_value(flag: &str) -> bool {
+    matches!(
+        flag,
+        "--paths-file"
+            | "--consume-paths-file"
+            | "--impact"
+            | "--threads"
+            | "-j"
+            | "--exclude"
+            | "--include"
+            | "--min-size"
+            | "--newer-than"
+            | "--older-than"
+    )
+}
+
 pub fn parse_args(args: impl IntoIterator<Item = OsString>) -> io::Result<CliAction> {
+    parse_inner(args, None)
+}
+
+#[derive(Default, Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Color {
+    #[default]
+    Auto,
+    Always,
+    Never,
+}
+
+#[derive(Default)]
+pub struct Console {
+    pub json: bool,
+    pub stdin0: bool,
+    pub quiet: bool,
+    pub color: Color,
+}
+
+fn invalid(message: &str) -> io::Error {
+    io::Error::new(io::ErrorKind::InvalidInput, message)
+}
+
+// Console-only options must not change the Explorer worker's grammar.
+pub fn parse_console(
+    args: impl IntoIterator<Item = OsString>,
+    console: &mut Console,
+) -> io::Result<CliAction> {
+    let args = crate::batch::checked_arguments(args)?;
+    // Recognize output preferences even on a subsequent syntax error. Never
+    // interpret an operand or anything after the literal-path delimiter.
+    let mut scan = args.iter();
+    while let Some(arg) = scan.next() {
+        match arg.to_str() {
+            Some("--") => break,
+            Some("--json") => console.json = true,
+            Some("--stdin0") => console.stdin0 = true,
+            Some("--quiet" | "-q") => console.quiet = true,
+            Some("--no-color") => console.color = Color::Never,
+            Some("--color") => {
+                if let Some(value) = scan.next().and_then(|s| s.to_str()) {
+                    match value {
+                        "auto" => console.color = Color::Auto,
+                        "always" => console.color = Color::Always,
+                        "never" => console.color = Color::Never,
+                        _ => (),
+                    }
+                }
+            }
+            Some(flag) if flag_requires_value(flag) => {
+                scan.next();
+            }
+            _ => (),
+        }
+    }
+    let action = parse_inner(args, Some(console))?;
+    if console.json && !matches!(action, CliAction::Run(_)) {
+        return Err(invalid("--json is for preview and execution only"));
+    }
+    Ok(action)
+}
+
+fn read_stdin0(paths: &mut Vec<PathBuf>, budget: &mut crate::batch::InputBudget) -> io::Result<()> {
+    use std::io::{BufRead, IsTerminal, Read};
+    let mut input = io::stdin().lock();
+    if input.is_terminal() {
+        return Err(invalid("--stdin0 requires redirected input"));
+    }
+    let mut record = Vec::new();
+    loop {
+        record.clear();
+        let n = input
+            .by_ref()
+            .take((2 * crate::batch::MAX_PATH_BYTES + 1) as u64)
+            .read_until(0, &mut record)?;
+        if n == 0 {
+            break;
+        }
+        if record.pop() != Some(0) || record.is_empty() {
+            return Err(invalid(
+                "--stdin0 expects nonempty NUL-terminated paths within the path limit",
+            ));
+        }
+        #[cfg(unix)]
+        let path = {
+            use std::os::unix::ffi::OsStringExt;
+            PathBuf::from(OsString::from_vec(std::mem::take(&mut record)))
+        };
+        #[cfg(not(unix))]
+        let path = PathBuf::from(
+            std::str::from_utf8(&record).map_err(|_| invalid("--stdin0 expects UTF-8"))?,
+        );
+        budget.push(&path)?;
+        paths.push(path);
+    }
+    Ok(())
+}
+
+fn parse_inner(
+    args: impl IntoIterator<Item = OsString>,
+    console: Option<&Console>,
+) -> io::Result<CliAction> {
+    let mut stdin0 = false;
+    enum Selection {
+        Path(PathBuf),
+        Manifest { path: PathBuf, consume: bool },
+    }
     let mut dry_run = false;
     let mut force = false;
     let mut batch = false;
@@ -146,7 +270,7 @@ pub fn parse_args(args: impl IntoIterator<Item = OsString>) -> io::Result<CliAct
     let mut no_journal = false;
     let mut threads = None;
     let mut impact = None;
-    let mut paths = Vec::new();
+    let mut selection = Vec::new();
     let mut filter_includes: Vec<Pattern> = Vec::new();
     let mut filter_excludes: Vec<Pattern> = Vec::new();
     let mut min_size: Option<u64> = None;
@@ -154,12 +278,12 @@ pub fn parse_args(args: impl IntoIterator<Item = OsString>) -> io::Result<CliAct
     let mut older_than: Option<std::time::SystemTime> = None;
     let mut newer_than_spec: Option<String> = None;
     let mut older_than_spec: Option<String> = None;
-    let mut iter = args.into_iter();
+    let mut iter = crate::batch::checked_arguments(args)?.into_iter();
     let mut flags_done = false;
 
     while let Some(arg) = iter.next() {
         if flags_done {
-            paths.push(PathBuf::from(arg));
+            selection.push(Selection::Path(PathBuf::from(arg)));
             continue;
         }
         match arg.to_str() {
@@ -169,6 +293,17 @@ pub fn parse_args(args: impl IntoIterator<Item = OsString>) -> io::Result<CliAct
             {
                 continue;
             }
+            Some("--json" | "--no-color") if console.is_some() => (),
+            Some("--quiet" | "-q") if console.is_some() => silent = true,
+            Some("--color") if console.is_some() => {
+                if !matches!(
+                    iter.next().as_deref().and_then(|v| v.to_str()),
+                    Some("auto" | "always" | "never")
+                ) {
+                    return Err(invalid("--color requires auto, always or never"));
+                }
+            }
+            Some("--stdin0") if console.is_some() && !stdin0 => stdin0 = true,
             Some("--dry-run") => dry_run = true,
             Some("--batch") => batch = true,
             Some("--silent") => silent = true,
@@ -177,26 +312,23 @@ pub fn parse_args(args: impl IntoIterator<Item = OsString>) -> io::Result<CliAct
             Some("--recycle") => recycle = true,
             Some("--no-size-preview") => no_size_preview = true,
             Some("--no-journal") => no_journal = true,
-            Some("--paths-file") => {
+            Some(flag @ ("--paths-file" | "--consume-paths-file")) => {
                 let value = iter.next().ok_or_else(|| {
                     io::Error::new(
                         io::ErrorKind::InvalidInput,
-                        "--paths-file requires a file path",
+                        format!("{flag} requires a file path"),
                     )
                 })?;
-                let loaded = crate::batch::read_paths_file(std::path::Path::new(&value))?;
-                paths.extend(loaded);
-            }
-            Some("--consume-paths-file") => {
-                let value = iter.next().ok_or_else(|| {
-                    io::Error::new(
+                if value.as_encoded_bytes().starts_with(b"-") {
+                    return Err(io::Error::new(
                         io::ErrorKind::InvalidInput,
-                        "--consume-paths-file requires a file path",
-                    )
-                })?;
-                let loaded =
-                    crate::batch::read_and_remove_paths_file(std::path::Path::new(&value))?;
-                paths.extend(loaded);
+                        "expected a manifest path, not an option",
+                    ));
+                }
+                selection.push(Selection::Manifest {
+                    path: PathBuf::from(value),
+                    consume: flag == "--consume-paths-file",
+                });
             }
             Some("--force") | Some("--yes") => force = true,
             Some("--impact") => {
@@ -238,8 +370,7 @@ pub fn parse_args(args: impl IntoIterator<Item = OsString>) -> io::Result<CliAct
             Some("--help") | Some("-h") => return Ok(CliAction::PrintHelp),
             Some("--version") | Some("-V") => return Ok(CliAction::PrintVersion),
             Some("--journal") => {
-                // Optional count: `--journal 50`. A following path or flag
-                // means "use the default count".
+                // Optional count is the only operand of this action.
                 let mut count = DEFAULT_JOURNAL_ENTRIES;
                 if let Some(next) = iter.next() {
                     match next.to_str().and_then(|s| s.parse::<usize>().ok()) {
@@ -251,6 +382,12 @@ pub fn parse_args(args: impl IntoIterator<Item = OsString>) -> io::Result<CliAct
                             ))
                         }
                     }
+                }
+                if iter.next().is_some() {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidInput,
+                        "--journal does not accept additional arguments",
+                    ));
                 }
                 return Ok(CliAction::ShowJournal(count));
             }
@@ -267,6 +404,12 @@ pub fn parse_args(args: impl IntoIterator<Item = OsString>) -> io::Result<CliAct
                         "--exclude pattern must be valid UTF-8",
                     )
                 })?;
+                if pat_str.starts_with('-') || pat_str.eq_ignore_ascii_case("/Embedding") {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidInput,
+                        "expected a glob, not an option; use [-] for a literal leading dash",
+                    ));
+                }
                 let pattern = Pattern::new(pat_str).map_err(|e| {
                     io::Error::new(
                         io::ErrorKind::InvalidInput,
@@ -288,6 +431,12 @@ pub fn parse_args(args: impl IntoIterator<Item = OsString>) -> io::Result<CliAct
                         "--include pattern must be valid UTF-8",
                     )
                 })?;
+                if pat_str.starts_with('-') || pat_str.eq_ignore_ascii_case("/Embedding") {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidInput,
+                        "expected a glob, not an option; use [-] for a literal leading dash",
+                    ));
+                }
                 let pattern = Pattern::new(pat_str).map_err(|e| {
                     io::Error::new(
                         io::ErrorKind::InvalidInput,
@@ -363,12 +512,27 @@ pub fn parse_args(args: impl IntoIterator<Item = OsString>) -> io::Result<CliAct
                         ),
                     ));
                 }
-                paths.push(PathBuf::from(arg))
+                selection.push(Selection::Path(PathBuf::from(arg)))
             }
         }
     }
 
-    if paths.is_empty() {
+    let json = console.is_some_and(|c| c.json);
+    if json && batch {
+        return Err(invalid("--json cannot be combined with --batch"));
+    }
+    if stdin0 && (batch || !selection.is_empty()) {
+        return Err(invalid(
+            "--stdin0 must be the only path source and cannot use --batch",
+        ));
+    }
+    if (stdin0 || json || console.is_some_and(|c| c.quiet)) && !dry_run && !force {
+        return Err(invalid(
+            "noninteractive mode requires --dry-run, --yes or --force",
+        ));
+    }
+    silent |= json;
+    if selection.is_empty() && !stdin0 {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
             "please provide one or more paths",
@@ -389,7 +553,7 @@ pub fn parse_args(args: impl IntoIterator<Item = OsString>) -> io::Result<CliAct
         ));
     }
 
-    if recycle
+    if (recycle || only_empty)
         && (!filter_includes.is_empty()
             || !filter_excludes.is_empty()
             || min_size.is_some()
@@ -398,12 +562,61 @@ pub fn parse_args(args: impl IntoIterator<Item = OsString>) -> io::Result<CliAct
     {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
-            "--recycle cannot be combined with filters (--include/--exclude/--min-size/--newer-than/--older-than): the Recycle Bin move always takes the whole item",
+            if recycle {
+                "--recycle cannot be combined with filters: the Recycle Bin move always takes the whole item"
+            } else {
+                "--only-empty cannot be combined with filters"
+            },
         ));
     }
 
-    let mut seen: HashSet<PathBuf> = HashSet::with_capacity(paths.len());
-    paths.retain(|p| seen.insert(p.clone()));
+    // Read all inputs without side effects. In particular, a one-shot
+    // manifest must survive invalid arguments and informational actions.
+    let mut paths = Vec::new();
+    let mut consumed = Vec::new();
+    let mut budget = crate::batch::InputBudget::default();
+    if stdin0 {
+        read_stdin0(&mut paths, &mut budget)?;
+    }
+    for input in selection {
+        match input {
+            Selection::Path(path) => {
+                budget.push(&path)?;
+                paths.push(path);
+            }
+            Selection::Manifest { path, consume } => {
+                let loaded = crate::batch::read_paths_file(&path)?;
+                if consume {
+                    if loaded.is_empty() {
+                        return Err(io::Error::new(
+                            io::ErrorKind::InvalidData,
+                            "paths file contains no valid paths",
+                        ));
+                    }
+                    consumed.push((path, paths.len()..paths.len() + loaded.len()));
+                }
+                for item in &loaded {
+                    budget.push(item)?;
+                }
+                paths.extend(loaded);
+            }
+        }
+    }
+    if paths.is_empty() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "please provide one or more paths",
+        ));
+    }
+    if !dry_run && !consumed.is_empty() {
+        if !force {
+            return Err(io::Error::new(io::ErrorKind::InvalidInput, "--consume-paths-file requires --yes or --force; use --paths-file for interactive confirmation"));
+        }
+        for (manifest, range) in consumed {
+            crate::batch::consume_manifest(&manifest, &paths[range])?;
+        }
+    }
+    crate::path_utils::dedup_paths(&mut paths);
 
     // If no --yes/--force and no --dry-run: the caller (main.rs) must show
     // a preview and ask for interactive confirmation before deleting.
@@ -462,7 +675,15 @@ pub fn print_help() {
     println!("Flags:");
     println!("  --yes, --force      Confirm deletion (required to actually delete)");
     println!("  --dry-run           Preview what would be deleted without removing");
-    println!("  --silent            No output (for background use)");
+    println!(
+        "  --silent            Suppress deletion progress and summaries, not explicit previews"
+    );
+    println!("  --json              One JSON v1 document on stdout (preview or execution)");
+    println!("  --quiet, -q         Suppress human output except errors");
+    println!("  --stdin0            Read only NUL-terminated paths from a pipe, never flags");
+    println!("  These three require --dry-run or --yes/--force. JSON and stdin0 reject --batch.");
+    println!("  --color MODE        auto (default), always, never; --no-color means never");
+    println!("  Exit: 0 success, 1 failure; JSON also 2 input, 3 refusal, 4 cancellation");
     println!("  --shred             Overwrite files with random data before deleting");
     println!("  --only-empty        Only delete if directory is empty");
     println!("  --recycle           Send to Recycle Bin instead of permanent delete");
@@ -487,6 +708,8 @@ pub fn print_help() {
     println!();
     println!("Examples:");
     println!("  zap --dry-run ./node_modules");
+    println!("  zap --json --dry-run -- ./build");
+    println!("  zap --json --yes -- ./build");
     println!("  zap --yes --threads 8 ./build ./dist");
     println!("  zap --yes --exclude '*.log' --min-size 10MB ./project");
     println!("  zap --yes --shred ./secret-files");
@@ -761,6 +984,12 @@ mod tests {
     }
 
     #[test]
+    fn only_empty_rejects_ignored_filters() {
+        let args = ["--only-empty", "--include", "keep", "folder"].map(OsString::from);
+        assert!(parse_args(args).is_err());
+    }
+
+    #[test]
     fn test_parse_args_rejects_recycle_with_only_empty() {
         let args = vec![
             OsString::from("--recycle"),
@@ -898,6 +1127,15 @@ mod tests {
     }
 
     #[test]
+    fn glob_cannot_swallow_control_flags() {
+        for glob in ["--include", "--exclude"] {
+            for flag in ["--dry-run", "--recycle", "--", "-h"] {
+                assert!(parse_args(["--yes", glob, flag, "target"].map(OsString::from)).is_err());
+            }
+        }
+    }
+
+    #[test]
     fn parse_args_supports_paths_file_and_consume_paths_file() {
         let dir = std::env::temp_dir().join(format!("zap-cli-paths-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
@@ -919,6 +1157,18 @@ mod tests {
             other => panic!("expected run action, got {other:?}"),
         }
         assert!(paths_file.exists());
+
+        for preview in [true, false] {
+            let mut args = vec![
+                OsString::from("--consume-paths-file"),
+                paths_file.clone().into_os_string(),
+            ];
+            if preview {
+                args.extend(["--dry-run", "--yes"].map(OsString::from));
+            }
+            assert_eq!(parse_args(args).is_ok(), preview);
+            assert!(paths_file.exists());
+        }
 
         let consumed = parse_args([
             OsString::from("--yes"),

@@ -1,7 +1,7 @@
 use gpui::{div, prelude::*, px, svg, uniform_list, AnyElement, Context};
-use zap::{path_utils, size as stats};
+use zap::path_utils;
 
-use crate::gpui_ui::components::{Button, ButtonVariant, KbdBadge, Switch};
+use crate::gpui_ui::components::{Button, ButtonVariant, KbdBadge};
 use crate::gpui_ui::theme::Theme;
 use crate::gpui_ui::views::root::ZapRootView;
 use crate::i18n::items_word;
@@ -15,94 +15,188 @@ impl ZapRootView {
             .lock()
             .ok()
             .and_then(|v| *v)
-            .map(stats::format_size)
-            .unwrap_or_else(|| self.tr("calculating…", "подсчёт…").to_owned());
+            .map(|bytes| self.size_label(bytes))
+            .unwrap_or_else(|| {
+                if self.app.total_size_calculating {
+                    self.tr("Estimating…", "Подсчёт…")
+                } else {
+                    self.tr("Size unavailable", "Размер неизвестен")
+                }
+                .to_owned()
+            });
 
-        let (mode_label, irreversible) = if self.app.dry_run {
-            (self.tr("Preview only", "Только предпросмотр"), false)
-        } else if self.app.recycle {
-            (self.tr("Recycle Bin", "В корзину"), false)
-        } else if self.app.shred {
-            (self.tr("Shred", "Затирание"), true)
-        } else {
-            (self.tr("Quick delete", "Быстрое удаление"), true)
-        };
+        let locked = self.app.report_locked();
+        let irreversible = !self.mode().plain_enter();
+        let busy = self.app.batch_collecting.is_some();
+        let have_selection = self.selected_index.is_some_and(|i| i < len);
 
         let mut body = div()
+            .id("review-scroll")
+            .track_scroll(&self.review_scroll)
+            .overflow_y_scroll()
             .flex_1()
             .min_h_0()
             .flex()
             .flex_col()
-            .p_4()
+            .px_6()
+            .pt_4()
+            .pb_2()
             .gap_3()
-            // Header summary + inline mode switcher
+            .child(
+                div()
+                    .flex_none()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap_3()
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .flex()
+                            .flex_col()
+                            .gap_1()
+                            .child(
+                                div()
+                                    .text_size(px(26.))
+                                    .line_height(px(32.))
+                                    .font_weight(gpui::FontWeight::SEMIBOLD)
+                                    .child(if locked {
+                                        self.tr("Review retry", "Проверка повтора")
+                                    } else if self.app.dry_run {
+                                        self.tr("Preview queue", "Очередь проверки")
+                                    } else {
+                                        self.tr("Review queue", "Проверьте очередь")
+                                    }),
+                            )
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap_2()
+                                    .text_size(px(13.))
+                                    .text_color(theme.text_secondary)
+                                    .child(
+                                        svg()
+                                            .path("icons/files.svg")
+                                            .size(px(15.))
+                                            .text_color(theme.success),
+                                    )
+                                    .child(format!(
+                                        "{len} {}  ·  {size_text}",
+                                        items_word(self.app.lang, len as u64)
+                                    )),
+                            ),
+                    )
+                    .when(!locked, |el| {
+                        el.child(
+                            Button::new("queue-settings", self.tr("Settings", "Настройки"))
+                                .icon("icons/settings.svg")
+                                .compact(true)
+                                .variant(ButtonVariant::Ghost)
+                                .on_click(cx.listener(|this, _, window, cx| {
+                                    this.show_settings(window, cx)
+                                })),
+                        )
+                    }),
+            )
             .child(
                 div()
                     .flex()
                     .items_center()
                     .justify_between()
                     .gap_2()
-                    .child(
-                        div()
-                            .flex()
-                            .flex_col()
-                            .gap(px(2.))
-                            .child(
-                                div()
-                                    .font_family(theme.font_mono.clone())
-                                    .text_size(px(14.))
-                                    .font_weight(gpui::FontWeight::SEMIBOLD)
-                                    .text_color(theme.text_primary)
-                                    .child(format!(
-                                        "{len} {} · {size_text}",
-                                        items_word(self.app.lang, len as u64)
-                                    )),
-                            )
-                            .child(
-                                div()
-                                    .text_size(px(11.5))
-                                    .text_color(theme.text_muted)
-                                    .child(self.tr(
-                                        "Review queue before starting",
-                                        "Проверьте очередь перед запуском",
-                                    )),
-                            ),
-                    )
-                    .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .gap(px(6.))
-                            .child(
-                                Button::new("queue-cycle-mode", mode_label)
-                                    .variant(if irreversible {
-                                        ButtonVariant::Danger
-                                    } else {
-                                        ButtonVariant::Secondary
-                                    })
-                                    .compact(true)
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        this.app.dry_run = false;
-                                        this.app.cycle_mode();
-                                        cx.notify();
-                                    })),
-                            )
-                            .child(
-                                Button::new("queue-preview-toggle", self.tr("Dry", "Тест"))
-                                    .variant(if self.app.dry_run {
-                                        ButtonVariant::Primary
-                                    } else {
-                                        ButtonVariant::Ghost
-                                    })
-                                    .compact(true)
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        this.app.dry_run ^= true;
-                                        cx.notify();
-                                    })),
-                            ),
-                    ),
+                    .flex_wrap()
+                    .child(self.mode_control(theme, cx))
+                    .when(locked, |el| {
+                        el.child(
+                            div()
+                                .text_size(px(12.5))
+                                .text_color(theme.success)
+                                .child(self.tr("Original mode · retry", "Повтор · исходный режим")),
+                        )
+                    })
+                    .when(!locked, |el| {
+                        el.child(
+                            div()
+                                .flex()
+                                .gap_1()
+                                .flex_wrap()
+                                .child(
+                                    Button::new("queue-add-path", self.tr("Path", "Путь"))
+                                        .icon("icons/path.svg")
+                                        .compact(true)
+                                        .variant(ButtonVariant::Ghost)
+                                        .disabled(busy)
+                                        .on_click(cx.listener(|this, _, window, cx| {
+                                            this.open_manual(false, window, cx)
+                                        })),
+                                )
+                                .child(
+                                    Button::new("queue-add-files", self.tr("Files", "Файлы"))
+                                        .icon("icons/files.svg")
+                                        .compact(true)
+                                        .variant(ButtonVariant::Ghost)
+                                        .disabled(busy)
+                                        .on_click(cx.listener(|this, _, window, cx| {
+                                            this.pick_paths(false, window, cx)
+                                        })),
+                                )
+                                .child(
+                                    Button::new("queue-add-folders", self.tr("Folders", "Папки"))
+                                        .icon("icons/folder.svg")
+                                        .compact(true)
+                                        .variant(ButtonVariant::Ghost)
+                                        .disabled(busy)
+                                        .on_click(cx.listener(|this, _, window, cx| {
+                                            this.pick_paths(true, window, cx)
+                                        })),
+                                ),
+                        )
+                    }),
             );
 
+        if locked {
+            let info = self.app.report_status.clone().unwrap_or_default();
+            body=body.child(div().flex_none().rounded(px(14.)).p_2().bg(theme.success_soft)
+                .text_color(theme.success).text_size(px(12.5))
+                .child(format!("{} {}",info,self.tr("Remove unwanted rows. Only the remaining items will be retried.","Лишние строки можно убрать. Повтор затронет только оставшиеся объекты."))));
+        }
+        if self.app.selection_changed && !self.app.dry_run {
+            body = body.child(
+                div()
+                    .flex_none()
+                    .rounded(px(14.))
+                    .p_2()
+                    .bg(theme.danger_soft)
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .text_size(px(12.5))
+                            .text_color(theme.danger)
+                            .child(self.tr(
+                                "Explorer added items. Review the list.",
+                                "Проводник добавил объекты. Проверьте список.",
+                            )),
+                    )
+                    .child(
+                        Button::new("review-changes", self.tr("Reviewed", "Проверено"))
+                            .compact(true)
+                            .disabled(busy)
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                if this.verify_queue_click() {
+                                    this.app.selection_changed = false;
+                                    this.focus.focus(window);
+                                    cx.notify();
+                                }
+                            })),
+                    ),
+            );
+        }
         if self.app.batch_collecting.is_some() {
             body = body.child(
                 div()
@@ -121,42 +215,60 @@ impl ZapRootView {
             );
         }
 
-        // Virtualized list for 10,000+ items
+        // Only visible rows are measured, even for a full Explorer selection.
         let selected_idx = self.selected_index;
-        let bg_surface = theme.bg_surface;
-        let bg_hover = theme.bg_hover;
-        let bg_active = theme.bg_active;
-        let border_subtle = theme.border_subtle;
+        let divider = theme.border_subtle;
+        let bg_hover = theme.bg_active;
+        let bg_active = theme.bg_surface;
         let text_primary = theme.text_primary;
         let text_secondary = theme.text_secondary;
+        let selected_icon = theme.success;
         let text_muted = theme.text_muted;
-        let radius_md = theme.radius_md;
 
         body = body.child(
             div()
                 .flex_1()
-                .min_h_0()
-                .rounded(radius_md)
-                .bg(bg_surface)
-                .border_1()
-                .border_color(border_subtle)
-                .p_1()
+                .min_h(px(116.))
+                .border_t_1()
+                .border_color(divider)
                 .child(
                     uniform_list(
                         "queue-list",
                         len,
                         cx.processor(move |this, range: std::ops::Range<usize>, _, cx| {
+                            let sizes = this.app.item_sizes.try_lock().ok();
                             range
                                 .filter_map(|ix| {
                                     let item = this.app.items.get(ix)?;
                                     let is_sel = selected_idx == Some(ix);
-                                    let display_path = path_utils::compact_path(&item.path, 52);
+                                    let base = path_utils::progress_name(&item.path);
+                                    let name = crate::gpui_ui::controls::file_caption(&base);
+                                    let parent = item
+                                        .path
+                                        .parent()
+                                        .map(|path| {
+                                            crate::gpui_ui::controls::folder_caption(path, 42)
+                                        })
+                                        .unwrap_or_default();
+                                    let stats = sizes
+                                        .as_ref()
+                                        .and_then(|snapshot| snapshot.as_ref())
+                                        .and_then(|v| v.by_path.get(&item.path));
+                                    let item_icon = if stats.is_some_and(|s| s.dirs > 0) {
+                                        "icons/folder.svg"
+                                    } else {
+                                        "icons/file.svg"
+                                    };
+                                    let size_label = stats.map(|s| this.size_label(s.bytes));
                                     Some(
                                         div()
                                             .id(("q-row", ix))
-                                            .h(px(30.))
+                                            .w_full()
+                                            .h(px(53.))
                                             .px(px(8.))
-                                            .rounded(px(6.))
+                                            .border_b_1()
+                                            .border_color(divider)
+                                            .when(is_sel, |el| el.rounded(px(10.)))
                                             .flex()
                                             .items_center()
                                             .justify_between()
@@ -167,45 +279,67 @@ impl ZapRootView {
                                                 gpui::transparent_black()
                                             })
                                             .hover(move |s| s.bg(bg_hover))
-                                            .on_click(cx.listener(move |this, _, _, cx| {
+                                            .on_click(cx.listener(move |this, _, window, cx| {
+                                                this.focus.focus(window);
                                                 this.selected_index = Some(ix);
                                                 cx.notify();
                                             }))
                                             .child(
-                                                div()
-                                                    .flex_1()
-                                                    .min_w_0()
-                                                    .truncate()
-                                                    .text_size(px(12.5))
+                                                svg()
+                                                    .path(item_icon)
+                                                    .size(px(18.))
+                                                    .flex_none()
                                                     .text_color(if is_sel {
-                                                        text_primary
+                                                        selected_icon
                                                     } else {
-                                                        text_secondary
-                                                    })
-                                                    .child(display_path),
+                                                        text_muted
+                                                    }),
                                             )
                                             .child(
                                                 div()
+                                                    .flex_1()
+                                                    .min_w_0()
+                                                    .overflow_hidden()
+                                                    .flex()
+                                                    .flex_col()
+                                                    .child(
+                                                        div()
+                                                            .truncate()
+                                                            .font_weight(gpui::FontWeight::SEMIBOLD)
+                                                            .text_size(px(13.5))
+                                                            .text_color(text_primary)
+                                                            .child(name),
+                                                    )
+                                                    .child(
+                                                        div()
+                                                            .truncate()
+                                                            .text_size(px(11.5))
+                                                            .text_color(text_secondary)
+                                                            .child(parent),
+                                                    ),
+                                            )
+                                            .when_some(size_label, |el, label| {
+                                                el.child(
+                                                    div()
+                                                        .text_size(px(11.5))
+                                                        .flex_none()
+                                                        .text_color(text_muted)
+                                                        .child(label),
+                                                )
+                                            })
+                                            .child(
+                                                div()
                                                     .id(("q-rm", ix))
-                                                    .size(px(20.))
-                                                    .rounded(px(4.))
+                                                    .size(px(30.))
+                                                    .rounded_full()
                                                     .flex()
                                                     .items_center()
                                                     .justify_center()
                                                     .cursor_pointer()
                                                     .hover(move |s| s.bg(bg_hover))
                                                     .on_click(cx.listener(move |this, _, _, cx| {
-                                                        this.app.remove_item(ix);
-                                                        if this.app.items.is_empty() {
-                                                            this.selected_index = None;
-                                                        } else if let Some(sel) =
-                                                            this.selected_index
-                                                        {
-                                                            if sel >= this.app.items.len() {
-                                                                this.selected_index =
-                                                                    Some(this.app.items.len() - 1);
-                                                            }
-                                                        }
+                                                        cx.stop_propagation();
+                                                        this.remove_queue_item(ix);
                                                         cx.notify();
                                                     }))
                                                     .child(
@@ -220,20 +354,64 @@ impl ZapRootView {
                                 .collect()
                         }),
                     )
+                    .track_scroll(self.queue_scroll.clone())
                     .size_full(),
                 ),
         );
 
+        let clear = || {
+            Button::new("clear-queue", self.tr("Clear list", "Очистить список"))
+                .disabled(busy || len == 0)
+                .on_click(cx.listener(|this, _, window, cx| {
+                    if !this.verify_queue_click() {
+                        return;
+                    }
+                    this.focus.focus(window);
+                    this.app.clear_items();
+                    this.selected_index = None;
+                    this.notice = None;
+                    this.action_error = None;
+                    cx.notify();
+                }))
+        };
+        body = body.child(
+            div()
+                .flex_none()
+                .flex()
+                .justify_between()
+                .items_center()
+                .gap_2()
+                .child(
+                    Button::new(
+                        "queue-details",
+                        self.tr("Full path   ·   F2", "Полный путь   ·   F2"),
+                    )
+                    .icon("icons/eye.svg")
+                    .compact(true)
+                    .variant(ButtonVariant::Ghost)
+                    .disabled(!have_selection)
+                    .on_click(cx.listener(|this, _, window, cx| this.show_path(window, cx))),
+                )
+                .when(!self.app.dry_run && !locked, |el| {
+                    el.child(clear().compact(true).variant(ButtonVariant::Ghost))
+                })
+                .when(self.app.dry_run, |el| {
+                    el.child(
+                        div()
+                            .text_size(px(12.))
+                            .text_color(theme.success)
+                            .child(self.tr("No files will be deleted", "Ничего не будет удалено")),
+                    )
+                }),
+        );
         // Irreversible warning banner
         if irreversible {
             body = body.child(
                 div()
                     .px(px(10.))
                     .py(px(8.))
-                    .rounded(theme.radius_sm)
+                    .rounded(px(10.))
                     .bg(theme.danger_soft)
-                    .border_1()
-                    .border_color(theme.danger.opacity(0.3))
                     .flex()
                     .items_center()
                     .gap_2()
@@ -250,8 +428,8 @@ impl ZapRootView {
                             .text_color(theme.danger)
                             .child(if self.app.shred {
                                 self.tr(
-                                    "Permanent shred: data cannot be recovered.",
-                                    "Безвозвратное затирание: восстановление невозможно.",
+                                    "Overwrite and delete. Secure erasure is not guaranteed on SSDs.",
+                                    "Перезапись и удаление. На SSD полное стирание не гарантируется.",
                                 )
                             } else {
                                 self.tr(
@@ -263,8 +441,19 @@ impl ZapRootView {
             );
         }
 
+        if self.app.thread_error().is_some() {
+            body = body.child(
+                div()
+                    .text_size(px(12.5))
+                    .text_color(theme.danger)
+                    .child(self.tr(
+                        "Set 1–64 workers or enable Auto in Settings.",
+                        "Укажите от 1 до 64 потоков или выберите «Авто» в настройках.",
+                    )),
+            );
+        }
         // Protected-path confirmation
-        if self.app.has_dangerous_paths {
+        if !self.app.dry_run && self.app.has_dangerous_paths {
             body = body.child(
                 div()
                     .px(px(10.))
@@ -290,21 +479,38 @@ impl ZapRootView {
                             )
                             .child(
                                 div()
-                                    .text_size(px(12.))
+                                    .flex_1()
+                                    .min_w_0()
+                                    .text_size(px(12.5))
                                     .text_color(theme.text_primary)
-                                    .child(self.tr(
-                                        "Confirm deletion of protected paths",
-                                        "Подтвердить удаление защищённых путей",
-                                    )),
+                                    .child(if self.app.danger_confirmed {
+                                        self.tr(
+                                            "Protected paths approved",
+                                            "Защищённые пути подтверждены",
+                                        )
+                                    } else {
+                                        self.tr("Includes protected paths", "Есть защищённые пути")
+                                    }),
                             ),
                     )
                     .child(
-                        Switch::new("danger-confirm", self.app.danger_confirmed).on_toggle(
-                            cx.listener(|this, _, _, cx| {
+                        Button::new(
+                            "danger-confirm",
+                            if self.app.danger_confirmed {
+                                self.tr("✓ Revoke", "✓ Отозвать")
+                            } else {
+                                self.tr("Confirm", "Подтвердить")
+                            },
+                        )
+                        .compact(true)
+                        .variant(ButtonVariant::Danger)
+                        .disabled(busy || self.app.selection_changed)
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            if this.verify_queue_click() && !this.app.selection_changed {
                                 this.app.danger_confirmed ^= true;
                                 cx.notify();
-                            }),
-                        ),
+                            }
+                        })),
                     ),
             );
         }
@@ -319,54 +525,89 @@ impl ZapRootView {
             self.tr("Delete permanently", "Удалить навсегда")
         };
 
-        let primary_variant = if self.app.dry_run || self.app.recycle {
-            ButtonVariant::Primary
-        } else {
-            ButtonVariant::Danger
-        };
-
-        // Footer actions
-        body.child(
-            div()
-                .flex()
-                .items_center()
-                .justify_between()
-                .gap_2()
-                .child(
-                    div()
-                        .flex()
-                        .items_center()
-                        .gap(px(6.))
-                        .child(
-                            Button::new("clear-queue", self.tr("Clear", "Очистить"))
-                                .variant(ButtonVariant::Secondary)
-                                .on_click(cx.listener(|this, _, _, cx| {
-                                    this.app.clear_items();
-                                    this.selected_index = None;
-                                    cx.notify();
-                                })),
+        let primary = Button::new("start-deletion", primary_label)
+            .icon(if self.app.dry_run {
+                "icons/eye.svg"
+            } else if self.app.recycle {
+                "icons/folder.svg"
+            } else if self.app.shred {
+                "icons/flame.svg"
+            } else {
+                "icons/trash.svg"
+            })
+            .equal()
+            .variant(ButtonVariant::Primary)
+            .disabled(!self.can_start())
+            .on_click(cx.listener(|this, _, window, cx| {
+                this.activate_review(window, cx);
+            }));
+        let actions = div()
+            .flex_none()
+            .px_6()
+            .pt_2()
+            .pb_4()
+            .flex()
+            .flex_col()
+            .gap_2()
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(10.))
+                    .child(if self.app.dry_run || locked {
+                        clear().equal()
+                    } else {
+                        Button::new(
+                            "queue-preview",
+                            self.tr("Preview  ·  Ctrl+P", "Проверка  ·  Ctrl+P"),
                         )
-                        .child(KbdBadge::new("Esc")),
-                )
-                .child(
-                    div()
-                        .flex()
-                        .items_center()
-                        .gap(px(6.))
-                        .child(KbdBadge::new("Enter"))
-                        .child(
-                            Button::new("start-deletion", primary_label)
-                                .variant(primary_variant)
-                                .disabled(!self.can_start())
-                                .on_click(cx.listener(|this, _, _, cx| {
-                                    if this.can_start() {
-                                        this.app.start();
-                                        cx.notify();
-                                    }
-                                })),
-                        ),
-                ),
-        )
-        .into_any_element()
+                        .equal()
+                        .disabled(
+                            busy || len == 0
+                                || self.app.dry_run
+                                || self.app.thread_error().is_some(),
+                        )
+                        .on_click(
+                            cx.listener(|this, _, window, cx| this.on_preview_click(window, cx)),
+                        )
+                    })
+                    .child(if irreversible || locked {
+                        primary.pointer_only()
+                    } else {
+                        primary
+                    }),
+            )
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .child(div().text_size(px(11.)).text_color(theme.text_muted).child(
+                        if locked || self.app.preview_locked {
+                            self.tr(
+                                "↑ ↓ Select   ·   Del Remove row",
+                                "↑ ↓ Строка   ·   Del Убрать",
+                            )
+                        } else {
+                            self.tr(
+                                "↑ ↓ Select   ·   Del Remove   ·   M Mode",
+                                "↑ ↓ Строка   ·   Del Убрать   ·   M Режим",
+                            )
+                        },
+                    ))
+                    .child(KbdBadge::new(if irreversible || locked {
+                        "Ctrl+Enter"
+                    } else {
+                        "Enter"
+                    })),
+            );
+        div()
+            .flex_1()
+            .min_h_0()
+            .flex()
+            .flex_col()
+            .child(body)
+            .child(actions)
+            .into_any_element()
     }
 }

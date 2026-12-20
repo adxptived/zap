@@ -1,8 +1,7 @@
 //! Explorer context-menu registration (per user, `HKCU\Software\Classes`).
 //!
-//! File and folder selections are served by the in-process COM shell extension
-//! `zap_shell.dll` (`IShellExtInit` + `IContextMenu`) registered under `*` and
-//! `Directory`, bypassing Windows' 100-item limit on static `SubCommands` verbs.
+//! File and folder verbs use out-of-process IDropTarget servers. No Zap DLL
+//! is required inside the shell. Windows 11 may group these under Show more options.
 //! Applying settings removes every legacy and current key first so switching
 //! modes or upgrading never leaves stale entries behind.
 //!
@@ -14,7 +13,7 @@ use std::path::{Path, PathBuf};
 
 pub const CLASSES: &str = r"Software\Classes";
 const BACKGROUND_SHELL: &str = r"Directory\Background\shell";
-#[cfg_attr(not(windows), allow(dead_code))]
+#[cfg(test)]
 const EXPLORER_KEY: &str = r"Software\Microsoft\Windows\CurrentVersion\Explorer";
 
 pub const CLSID_SHELL_EXT: &str = "{9B4C2E1A-7F3D-4A8B-B62E-5C1D8E4A9F30}";
@@ -35,8 +34,14 @@ const ALL_KNOWN_KEYS: &[&str] = &[
     r"AllFilesystemObjects\shell\zap-1-dialog",
     r"AllFilesystemObjects\shell\zap-2-recycle",
     r"AllFilesystemObjects\shell\zap-3-delete",
-    r"Directory\shell\zap",
     r"*\shell\zap",
+    r"Directory\shell\zap",
+    r"*\shell\zap-1-dialog",
+    r"*\shell\zap-2-recycle",
+    r"*\shell\zap-3-delete",
+    r"Directory\shell\zap-1-dialog",
+    r"Directory\shell\zap-2-recycle",
+    r"Directory\shell\zap-3-delete",
     r"Directory\shell\turbo-delete",
     r"Directory\Background\shell\turbo-delete",
     r"*\shell\turbo-delete",
@@ -110,26 +115,26 @@ fn labels(language: Language, layout: MenuLayout) -> Labels {
         (Language::Russian, MenuLayout::Submenu) => Labels {
             dialog: "Удалить с подтверждением…",
             recycle: "Переместить в корзину",
-            quick: "Быстрое удаление (без подтверждения)",
-            background: "Zap: удалить текущую папку…",
+            quick: "Удалить навсегда (без подтверждения)",
+            background: "Zap: удалить открытую папку…",
         },
         (Language::Russian, MenuLayout::Flat) => Labels {
             dialog: "Zap: удалить с подтверждением…",
             recycle: "Zap: переместить в корзину",
-            quick: "Zap: быстрое удаление (без подтверждения)",
-            background: "Zap: удалить текущую папку…",
+            quick: "Zap: удалить навсегда (без подтверждения)",
+            background: "Zap: удалить открытую папку…",
         },
         (_, MenuLayout::Submenu) => Labels {
             dialog: "Delete with confirmation…",
             recycle: "Move to Recycle Bin",
-            quick: "Quick delete (no confirmation)",
-            background: "Zap: Delete current folder…",
+            quick: "Delete permanently (no confirmation)",
+            background: "Zap: Delete open folder…",
         },
         (_, MenuLayout::Flat) => Labels {
             dialog: "Zap: Delete with confirmation…",
             recycle: "Zap: Move to Recycle Bin",
-            quick: "Zap: Quick delete (no confirmation)",
-            background: "Zap: Delete current folder…",
+            quick: "Zap: Delete permanently (no confirmation)",
+            background: "Zap: Delete open folder…",
         },
     }
 }
@@ -150,15 +155,71 @@ pub fn plan(settings: &Settings, targets: &MenuTargets) -> Vec<KeySpec> {
     let has_item_actions = menu.show_dialog || menu.show_recycle || menu.show_quick_delete;
 
     if has_item_actions {
-        let clsid_key = format!(r"{CLASSES}\CLSID\{CLSID_SHELL_EXT}");
-        keys.push(KeySpec::new(clsid_key.clone()).str("", "Zap Shell Extension"));
-        keys.push(
-            KeySpec::new(format!(r"{clsid_key}\InprocServer32"))
-                .str("", targets.zap_shell.display().to_string())
-                .str("ThreadingModel", "Apartment"),
-        );
-        keys.push(KeySpec::new(format!(r"{CLASSES}\{STAR_HANDLER}")).str("", CLSID_SHELL_EXT));
-        keys.push(KeySpec::new(format!(r"{CLASSES}\{DIR_HANDLER}")).str("", CLSID_SHELL_EXT));
+        let grouped = menu.layout == MenuLayout::Submenu;
+        let decorate = |mut item: KeySpec, top_level: bool| {
+            if menu.icons {
+                item = item.str("Icon", format!("{},0", quoted(&targets.zapg)));
+            }
+            if menu.shift_only && top_level {
+                item = item.str("Extended", "");
+            }
+            item.str("MultiSelectModel", "Player")
+        };
+        let surfaces = ["*", "Directory"];
+        if grouped {
+            for surface in surfaces {
+                keys.push(decorate(
+                    KeySpec::new(format!(r"{CLASSES}\{surface}\shell\zap"))
+                        .str("MUIVerb", "Zap")
+                        .str("SubCommands", ""),
+                    true,
+                ));
+            }
+        }
+        for (enabled, suffix, label, exe, arg, clsid) in [
+            (
+                menu.show_dialog,
+                "zap-1-dialog",
+                text.dialog,
+                &targets.zapg,
+                "dialog",
+                "{2A7821B3-9307-4DBB-9AF0-F2716E22B637}",
+            ),
+            (
+                menu.show_recycle,
+                "zap-2-recycle",
+                text.recycle,
+                &targets.zapw,
+                "recycle",
+                "{B677B570-29D2-4BD8-91F6-4895E54DAAB8}",
+            ),
+            (
+                menu.show_quick_delete,
+                "zap-3-delete",
+                text.quick,
+                &targets.zapw,
+                "delete",
+                "{8BBF7D6E-160A-4099-B3A3-9A74277386F7}",
+            ),
+        ] {
+            if !enabled {
+                continue;
+            }
+            keys.push(
+                KeySpec::new(format!(r"{CLASSES}\CLSID\{clsid}\LocalServer32"))
+                    .str("", format!("{} --com-server {arg}", quoted(exe))),
+            );
+            for surface in surfaces {
+                let branch = if grouped { r"zap\shell\" } else { "" };
+                let path = format!(r"{CLASSES}\{surface}\shell\{branch}{suffix}");
+                let mut verb = decorate(KeySpec::new(path.clone()).str("MUIVerb", label), !grouped);
+                if grouped && arg == "delete" && (menu.show_dialog || menu.show_recycle) {
+                    verb = verb.str("SeparatorBefore", "");
+                }
+                keys.push(verb);
+                keys.push(KeySpec::new(format!(r"{path}\DropTarget")).str("CLSID", clsid));
+            }
+        }
     }
 
     if menu.show_background {
@@ -243,7 +304,7 @@ pub fn preview(settings: &Settings) -> Vec<PreviewEntry> {
 #[cfg(windows)]
 fn notify_shell_assoc_changed() {
     const SHCNE_ASSOCCHANGED: i32 = 0x0800_0000;
-    const SHCNF_IDLIST: u32 = 0x0000;
+    const SHCNF_FLUSHNOWAIT: u32 = 0x2000; // SHCNF_FLUSHNOWAIT: do not re-enter Explorer synchronously
     #[link(name = "shell32")]
     extern "system" {
         fn SHChangeNotify(
@@ -253,11 +314,11 @@ fn notify_shell_assoc_changed() {
             dw_item2: *const std::ffi::c_void,
         );
     }
-    // SAFETY: Null pointers with SHCNE_ASSOCCHANGED | SHCNF_IDLIST are documented by Win32.
+    // SAFETY: Null pointers with SHCNE_ASSOCCHANGED | SHCNF_FLUSHNOWAIT are documented by Win32.
     unsafe {
         SHChangeNotify(
             SHCNE_ASSOCCHANGED,
-            SHCNF_IDLIST,
+            SHCNF_FLUSHNOWAIT,
             std::ptr::null(),
             std::ptr::null(),
         );
@@ -267,42 +328,68 @@ fn notify_shell_assoc_changed() {
 /// Remove all Zap menu entries, then register the ones `settings` asks for.
 #[cfg(windows)]
 pub fn apply(settings: &Settings, targets: &MenuTargets) -> std::io::Result<()> {
-    unregister()?;
-    for key in plan(settings, targets) {
-        registry::write_key(&key)?;
+    let keys = plan(settings, targets);
+    for exe in [&targets.zapg, &targets.zapw] {
+        if keys.iter().any(|key| {
+            key.values.iter().any(
+                |(_, value)| matches!(value, RegValue::Str(text) if text.starts_with(&quoted(exe))),
+            )
+        }) && (!exe.is_absolute() || exe.to_str().is_none() || !exe.is_file())
+        {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                format!("Invalid menu executable: {}", exe.display()),
+            ));
+        }
     }
+    replace(&keys)
+}
+
+/// The Explorer-wide MultipleInvokePromptMinimum has no ownership marker.
+/// Even a matching value is not evidence that Zap created it.
+#[cfg(windows)]
+pub fn unregister() -> std::io::Result<()> {
+    replace(&[])
+}
+
+#[cfg(windows)]
+fn replace(keys: &[KeySpec]) -> std::io::Result<()> {
+    preflight(keys)?;
+    registry::replace(keys)?;
     notify_shell_assoc_changed();
     Ok(())
 }
 
-/// Remove every Zap menu entry (current and legacy layouts), and the
-/// Explorer-wide multi-select limit if it still holds the value Zap set —
-/// it affects every context-menu verb, not just Zap's.
-#[cfg(windows)]
-pub fn unregister() -> std::io::Result<()> {
-    for key in ALL_KNOWN_KEYS {
-        registry::delete_tree(&format!(r"{CLASSES}\{key}"))?;
+#[cfg(any(windows, test))]
+fn preflight(keys: &[KeySpec]) -> std::io::Result<()> {
+    for key in keys {
+        let owned = ALL_KNOWN_KEYS.iter().any(|root| {
+            key.path
+                .strip_prefix(&format!(r"{CLASSES}\{root}"))
+                .is_some_and(|rest| rest.is_empty() || rest.starts_with('\\'))
+        });
+        if !owned
+            || key.path.contains('\0')
+            || key.values.iter().any(|(name, value)| {
+                name.contains('\0') || matches!(value, RegValue::Str(text) if text.contains('\0'))
+            })
+        {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "Invalid Zap registry plan",
+            ));
+        }
     }
-    registry::delete_dword_if(EXPLORER_KEY, "MultipleInvokePromptMinimum", 10_000)?;
-    notify_shell_assoc_changed();
     Ok(())
 }
 
 /// Whether any Zap entry is currently registered for files/folders.
 #[cfg(windows)]
 pub fn is_registered() -> bool {
-    [
-        STAR_HANDLER,
-        DIR_HANDLER,
-        ALL_OBJ_HANDLER,
-        r"Directory\Background\shell\zap",
-        r"AllFilesystemObjects\shell\zap",
-        r"AllFilesystemObjects\shell\zap-1-dialog",
-        r"AllFilesystemObjects\shell\zap-2-recycle",
-        r"AllFilesystemObjects\shell\zap-3-delete",
-    ]
-    .iter()
-    .any(|key| registry::key_exists(&format!(r"{CLASSES}\{key}")))
+    ALL_KNOWN_KEYS
+        .iter()
+        .filter(|key| !key.starts_with(r"CLSID\"))
+        .any(|key| registry::key_exists(&format!(r"{CLASSES}\{key}")))
 }
 
 #[cfg(windows)]
@@ -323,7 +410,7 @@ mod registry {
 
     #[link(name = "advapi32")]
     extern "system" {
-        fn RegCreateKeyExW(
+        fn RegCreateKeyTransactedW(
             hkey: Hkey,
             sub_key: *const u16,
             reserved: u32,
@@ -333,6 +420,8 @@ mod registry {
             security: *const c_void,
             result: *mut Hkey,
             disposition: *mut u32,
+            transaction: Hkey,
+            extended: *const c_void,
         ) -> i32;
         fn RegOpenKeyExW(
             hkey: Hkey,
@@ -349,49 +438,90 @@ mod registry {
             data: *const u8,
             len: u32,
         ) -> i32;
-        fn RegDeleteTreeW(hkey: Hkey, sub_key: *const u16) -> i32;
         fn RegCloseKey(hkey: Hkey) -> i32;
-        fn RegGetValueW(
+        fn RegOpenKeyTransactedW(
             hkey: Hkey,
-            sub_key: *const u16,
-            value: *const u16,
-            flags: u32,
-            kind: *mut u32,
-            data: *mut c_void,
-            len: *mut u32,
+            path: *const u16,
+            options: u32,
+            access: u32,
+            result: *mut Hkey,
+            transaction: Hkey,
+            extended: *const c_void,
         ) -> i32;
-        fn RegDeleteKeyValueW(hkey: Hkey, sub_key: *const u16, value: *const u16) -> i32;
+        fn RegDeleteKeyTransactedW(
+            hkey: Hkey,
+            path: *const u16,
+            access: u32,
+            reserved: u32,
+            transaction: Hkey,
+            extended: *const c_void,
+        ) -> i32;
+        fn RegEnumKeyExW(
+            hkey: Hkey,
+            index: u32,
+            name: *mut u16,
+            len: *mut u32,
+            reserved: *mut u32,
+            class: *mut u16,
+            class_len: *mut u32,
+            time: *mut c_void,
+        ) -> i32;
+    }
+    #[link(name = "ktmw32")]
+    extern "system" {
+        fn CreateTransaction(
+            attributes: *const c_void,
+            id: *const c_void,
+            options: u32,
+            level: u32,
+            flags: u32,
+            timeout: u32,
+            description: *const u16,
+        ) -> Hkey;
+        fn CommitTransaction(transaction: Hkey) -> i32;
+    }
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn CloseHandle(handle: Hkey) -> i32;
     }
 
-    /// Delete a DWORD value only when it still equals `expected`, so a
-    /// value the user changed afterwards is left alone.
-    pub fn delete_dword_if(path: &str, name: &str, expected: u32) -> io::Result<()> {
-        const RRF_RT_REG_DWORD: u32 = 0x10;
-        let (path_w, name_w) = (wide(path), wide(name));
-        let mut data: u32 = 0;
-        let mut len = std::mem::size_of::<u32>() as u32;
-        // SAFETY: valid NUL-terminated strings and a 4-byte out-buffer.
-        let status = unsafe {
-            RegGetValueW(
-                HKEY_CURRENT_USER,
-                path_w.as_ptr(),
-                name_w.as_ptr(),
-                RRF_RT_REG_DWORD,
-                std::ptr::null_mut(),
-                &mut data as *mut u32 as *mut c_void,
-                &mut len,
+    // KTM keeps the before-image (including unknown value types/subkeys).
+    // Closing the last uncommitted handle rolls back; never fall back to
+    // nontransactional registration if the OS doesn't support transactions.
+    struct Transaction(Hkey);
+    impl Drop for Transaction {
+        fn drop(&mut self) {
+            unsafe {
+                CloseHandle(self.0);
+            }
+        }
+    }
+    pub fn replace(keys: &[KeySpec]) -> io::Result<()> {
+        let raw = unsafe {
+            CreateTransaction(
+                std::ptr::null(),
+                std::ptr::null(),
+                0,
+                0,
+                0,
+                0,
+                std::ptr::null(),
             )
         };
-        if status != ERROR_SUCCESS || data != expected {
-            return Ok(()); // absent, another type, or changed by the user
+        if raw as isize == -1 {
+            return Err(io::Error::last_os_error());
         }
-        // SAFETY: valid NUL-terminated strings.
-        let status =
-            unsafe { RegDeleteKeyValueW(HKEY_CURRENT_USER, path_w.as_ptr(), name_w.as_ptr()) };
-        if status == ERROR_FILE_NOT_FOUND {
-            return Ok(());
+        let tx = Transaction(raw);
+        for root in super::ALL_KNOWN_KEYS {
+            delete_tree(&tx, &format!(r"{}\{root}", super::CLASSES), 0)?;
         }
-        check(status, "cannot delete value in", path)
+        for key in keys {
+            write_key(&tx, key)?;
+        }
+        if unsafe { CommitTransaction(tx.0) } == 0 {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(())
     }
 
     fn wide(text: &str) -> Vec<u16> {
@@ -410,12 +540,12 @@ mod registry {
         }
     }
 
-    pub fn write_key(spec: &KeySpec) -> io::Result<()> {
+    fn write_key(tx: &Transaction, spec: &KeySpec) -> io::Result<()> {
         let path = wide(&spec.path);
         let mut key: Hkey = std::ptr::null_mut();
         // SAFETY: valid NUL-terminated path and out-pointer.
         let status = unsafe {
-            RegCreateKeyExW(
+            RegCreateKeyTransactedW(
                 HKEY_CURRENT_USER,
                 path.as_ptr(),
                 0,
@@ -425,6 +555,8 @@ mod registry {
                 std::ptr::null(),
                 &mut key,
                 std::ptr::null_mut(),
+                tx.0,
+                std::ptr::null(),
             )
         };
         check(status, "cannot create", &spec.path)?;
@@ -455,20 +587,70 @@ mod registry {
                 break;
             }
         }
-        // SAFETY: `key` came from RegCreateKeyExW.
+        // SAFETY: `key` came from RegCreateKeyTransactedW.
         unsafe {
             RegCloseKey(key);
         }
         result
     }
 
-    pub fn delete_tree(path: &str) -> io::Result<()> {
-        let path_w = wide(path);
-        // SAFETY: valid NUL-terminated path.
-        let status = unsafe { RegDeleteTreeW(HKEY_CURRENT_USER, path_w.as_ptr()) };
+    fn delete_tree(tx: &Transaction, path: &str, depth: usize) -> io::Result<()> {
+        use std::ptr::{null, null_mut};
+        if depth > 32 {
+            return Err(io::Error::other("Unexpected registry tree depth"));
+        }
+        let name = wide(path);
+        let mut handle = null_mut();
+        // Open links themselves, not their targets. Enumerate in the same
+        // transaction as the deletes so each remaining child is index 0.
+        let status = unsafe {
+            RegOpenKeyTransactedW(
+                HKEY_CURRENT_USER,
+                name.as_ptr(),
+                8,
+                KEY_READ,
+                &mut handle,
+                tx.0,
+                null(),
+            )
+        };
         if status == ERROR_FILE_NOT_FOUND {
             return Ok(());
         }
+        check(status, "cannot open", path)?;
+        let children = (|| loop {
+            let mut child = [0u16; 256];
+            let mut len = child.len() as u32;
+            let status = unsafe {
+                RegEnumKeyExW(
+                    handle,
+                    0,
+                    child.as_mut_ptr(),
+                    &mut len,
+                    null_mut(),
+                    null_mut(),
+                    null_mut(),
+                    null_mut(),
+                )
+            };
+            if status == 259 {
+                break Ok(());
+            }
+            check(status, "cannot enumerate", path)?;
+            let child = String::from_utf16(&child[..len as usize])
+                .map_err(|_| io::Error::other("Invalid registry key name"))?;
+            if child.contains('\0') {
+                return Err(io::Error::other("Embedded NUL in registry key"));
+            }
+            delete_tree(tx, &format!(r"{path}\{child}"), depth + 1)?;
+        })();
+        unsafe {
+            RegCloseKey(handle);
+        }
+        children?;
+        let status = unsafe {
+            RegDeleteKeyTransactedW(HKEY_CURRENT_USER, name.as_ptr(), 0, 0, tx.0, null())
+        };
         check(status, "cannot delete", path)
     }
 
@@ -493,6 +675,17 @@ mod registry {
 mod tests {
     use super::*;
     use crate::settings::MenuSettings;
+
+    #[test]
+    fn preflight_rejects_unowned_and_truncated_writes() {
+        let mut keys = plan(&english(MenuSettings::default()), &targets());
+        preflight(&keys).unwrap();
+        keys.push(KeySpec::new(EXPLORER_KEY.into()));
+        assert!(preflight(&keys).is_err());
+        keys.pop();
+        keys[0].path.push('\0');
+        assert!(preflight(&keys).is_err());
+    }
 
     fn targets() -> MenuTargets {
         MenuTargets {
@@ -519,34 +712,14 @@ mod tests {
     }
 
     #[test]
-    fn plan_registers_inproc_shell_extension_and_no_static_allfilesystemobjects() {
+    fn plan_registers_out_of_process_verbs_without_inproc_shell_extension() {
         let keys = plan(&english(MenuSettings::default()), &targets());
-
-        let clsid = find(&keys, &format!(r"CLSID\{CLSID_SHELL_EXT}")).unwrap();
-        assert_eq!(
-            value(clsid, ""),
-            Some(&RegValue::Str("Zap Shell Extension".into()))
-        );
-
-        let inproc = find(&keys, &format!(r"CLSID\{CLSID_SHELL_EXT}\InprocServer32")).unwrap();
-        assert_eq!(
-            value(inproc, ""),
-            Some(&RegValue::Str(r"C:\Zap\bin\zap_shell.dll".into()))
-        );
-        assert_eq!(
-            value(inproc, "ThreadingModel"),
-            Some(&RegValue::Str("Apartment".into()))
-        );
-
-        let star = find(&keys, STAR_HANDLER).unwrap();
-        assert_eq!(
-            value(star, ""),
-            Some(&RegValue::Str(CLSID_SHELL_EXT.into()))
-        );
-        let dir = find(&keys, DIR_HANDLER).unwrap();
-        assert_eq!(value(dir, ""), Some(&RegValue::Str(CLSID_SHELL_EXT.into())));
-
-        assert!(find(&keys, r"AllFilesystemObjects\shell\zap").is_none());
+        assert!(find(&keys, &format!(r"CLSID\{CLSID_SHELL_EXT}")).is_none());
+        assert!(find(&keys, STAR_HANDLER).is_none());
+        assert!(find(&keys, DIR_HANDLER).is_none());
+        assert!(find(&keys, r"*\shell\zap").is_some());
+        assert!(find(&keys, r"Directory\shell\zap").is_some());
+        assert!(keys.iter().any(|k| k.path.ends_with(r"LocalServer32")));
         assert!(!keys.iter().any(|k| k.path == EXPLORER_KEY));
     }
 
@@ -569,7 +742,7 @@ mod tests {
         assert!(!entries[1].separator_before);
         assert_eq!(entries[2].label, "Move to Recycle Bin");
         assert!(!entries[2].separator_before);
-        assert_eq!(entries[3].label, "Quick delete (no confirmation)");
+        assert_eq!(entries[3].label, "Delete permanently (no confirmation)");
         assert!(entries[3].separator_before);
     }
 
@@ -600,7 +773,7 @@ mod tests {
         assert_eq!(entries[0].label, "Zap: удалить с подтверждением…");
         assert_eq!(
             entries[1].label,
-            "Zap: быстрое удаление (без подтверждения)"
+            "Zap: удалить навсегда (без подтверждения)"
         );
         assert!(!entries[1].separator_before);
     }
@@ -642,7 +815,10 @@ mod tests {
             }
             let relative = key.path.trim_start_matches(&format!(r"{CLASSES}\"));
             assert!(
-                ALL_KNOWN_KEYS.iter().any(|k| relative.starts_with(k)),
+                ALL_KNOWN_KEYS.iter().any(|k| relative == *k
+                    || relative
+                        .strip_prefix(k)
+                        .is_some_and(|tail| tail.starts_with('\\'))),
                 "{relative} would leak on unregister"
             );
         }

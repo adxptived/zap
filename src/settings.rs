@@ -6,8 +6,9 @@
 //! written by older or newer versions keep working.
 
 use std::fmt::Write as _;
-use std::io;
-use std::path::PathBuf;
+use std::fs::{self, File, OpenOptions};
+use std::io::{self, Read};
+use std::path::{Path, PathBuf};
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum Language {
@@ -140,6 +141,7 @@ pub enum StatusPlacement {
     BottomLeft,
     BottomRight,
     Custom,
+    Taskbar,
 }
 
 impl StatusPlacement {
@@ -151,6 +153,7 @@ impl StatusPlacement {
             Self::BottomLeft => "bottom_left",
             Self::BottomRight => "bottom_right",
             Self::Custom => "custom",
+            Self::Taskbar => "taskbar",
         }
     }
     fn parse(value: &str) -> Option<Self> {
@@ -161,6 +164,7 @@ impl StatusPlacement {
             Self::BottomLeft,
             Self::BottomRight,
             Self::Custom,
+            Self::Taskbar,
         ]
         .into_iter()
         .find(|p| p.key() == value)
@@ -169,6 +173,7 @@ impl StatusPlacement {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct StatusSettings {
+    pub taskbar_progress: bool,
     pub enabled: bool,
     pub placement: StatusPlacement,
     pub dwell_seconds: u8,
@@ -179,6 +184,7 @@ pub struct StatusSettings {
 impl Default for StatusSettings {
     fn default() -> Self {
         Self {
+            taskbar_progress: true,
             enabled: true,
             placement: StatusPlacement::BottomCenter,
             dwell_seconds: 4,
@@ -234,6 +240,64 @@ pub fn settings_path() -> PathBuf {
     base.join("zap").join("settings.ini")
 }
 
+const MAX_SETTINGS_BYTES: u64 = 64 * 1024;
+
+fn ensure_plain_directory(path: &Path) -> io::Result<()> {
+    let metadata = fs::symlink_metadata(path)?;
+    if !metadata.is_dir() || metadata.file_type().is_symlink() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "settings directory is not a plain directory",
+        ));
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        if metadata.file_attributes() & 0x0400 != 0 {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "settings directory is a reparse point",
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn set_no_follow(options: &mut OpenOptions) {
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
+        options.custom_flags(FILE_FLAG_OPEN_REPARSE_POINT);
+    }
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        const O_NOFOLLOW: i32 = 0x20_000;
+        options.custom_flags(O_NOFOLLOW);
+    }
+    #[cfg(any(target_os = "macos", target_os = "ios"))]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        const O_NOFOLLOW: i32 = 0x100;
+        options.custom_flags(O_NOFOLLOW);
+    }
+}
+
+fn open_read(path: &Path) -> io::Result<File> {
+    let mut options = OpenOptions::new();
+    options.read(true);
+    set_no_follow(&mut options);
+    let file = options.open(path)?;
+    if !file.metadata()?.is_file() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "settings path is not a regular file",
+        ));
+    }
+    Ok(file)
+}
+
 impl Settings {
     const FORMAT_VERSION: u32 = 1;
 
@@ -241,27 +305,51 @@ impl Settings {
     /// unreadable. Never fails: a broken settings file must not block a
     /// deletion started from Explorer.
     pub fn load() -> Self {
-        std::fs::read_to_string(settings_path())
-            .map(|text| Self::parse(&text))
-            .unwrap_or_default()
+        Self::load_from(&settings_path())
+    }
+
+    fn load_from(path: &Path) -> Self {
+        let Ok(meta) = fs::symlink_metadata(path) else {
+            return Self::default();
+        };
+        if meta.file_type().is_symlink() || !meta.is_file() || meta.len() > MAX_SETTINGS_BYTES {
+            return Self::default();
+        }
+        let Ok(mut file) = open_read(path) else {
+            return Self::default();
+        };
+        let mut text = String::new();
+        let read = file
+            .by_ref()
+            .take(MAX_SETTINGS_BYTES.saturating_add(1))
+            .read_to_string(&mut text);
+        if read.is_err() || text.len() as u64 > MAX_SETTINGS_BYTES {
+            return Self::default();
+        }
+        Self::parse(&text)
     }
 
     pub fn save(&self) -> io::Result<()> {
-        let path = settings_path();
-        if let Some(dir) = path.parent() {
-            std::fs::create_dir_all(dir)?;
+        self.save_to(&settings_path())
+    }
+
+    /// Save to an explicit path, including an isolated test profile.
+    pub fn save_to(&self, path: &std::path::Path) -> io::Result<()> {
+        if let Some(dir) = path.parent().filter(|dir| !dir.as_os_str().is_empty()) {
+            fs::create_dir_all(dir)?;
+            ensure_plain_directory(dir)?;
         }
         // Exclusive creation keeps simultaneous settings windows from
         // truncating each other's staging file.
         use std::io::Write as _;
         let tmp = path.with_extension(format!("ini.{:016x}.tmp", rand::random::<u64>()));
-        let mut file = std::fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&tmp)?;
+        let mut options = OpenOptions::new();
+        options.write(true).create_new(true);
+        set_no_follow(&mut options);
+        let mut file = options.open(&tmp)?;
         let written = file.write_all(self.to_text().as_bytes());
         drop(file);
-        let result = written.and_then(|()| std::fs::rename(&tmp, &path));
+        let result = written.and_then(|()| atomic_replace(&tmp, path));
         if result.is_err() {
             let _ = std::fs::remove_file(&tmp);
         }
@@ -290,6 +378,9 @@ impl Settings {
                 "notify_failures" => s.notify_failures = flag.unwrap_or(s.notify_failures),
                 "ignore_errors" => s.ignore_errors = flag.unwrap_or(s.ignore_errors),
                 "impact" => s.impact = crate::parallelism::Impact::parse(value).unwrap_or(s.impact),
+                "status.taskbar_progress" => {
+                    s.status.taskbar_progress = flag.unwrap_or(s.status.taskbar_progress)
+                }
                 "status.enabled" => s.status.enabled = flag.unwrap_or(s.status.enabled),
                 "status.placement" => {
                     s.status.placement = StatusPlacement::parse(value).unwrap_or(s.status.placement)
@@ -355,6 +446,10 @@ impl Settings {
                 .map_or_else(|| "auto".to_owned(), |n| n.to_string()),
         );
         kv("impact", self.impact.key());
+        kv(
+            "status.taskbar_progress",
+            bool_str(self.status.taskbar_progress),
+        );
         kv("status.enabled", bool_str(self.status.enabled));
         kv("status.placement", self.status.placement.key());
         kv(
@@ -379,6 +474,45 @@ impl Settings {
         kv("menu.background", bool_str(self.menu.show_background));
         kv("menu.shift_only", bool_str(self.menu.shift_only));
         out
+    }
+}
+
+/// Replace `to` with `from` without a delete-before-rename window.
+///
+/// POSIX rename replaces an existing destination atomically. Windows' standard
+/// `std::fs::rename` does not, so use MoveFileEx with REPLACE_EXISTING there;
+/// otherwise every settings save after the first would fail on Windows.
+fn atomic_replace(from: &Path, to: &Path) -> io::Result<()> {
+    #[cfg(windows)]
+    {
+        use std::os::windows::ffi::OsStrExt;
+        extern "system" {
+            fn MoveFileExW(existing: *const u16, replacement: *const u16, flags: u32) -> i32;
+        }
+        const MOVEFILE_REPLACE_EXISTING: u32 = 0x1;
+        const MOVEFILE_WRITE_THROUGH: u32 = 0x8;
+        let mut source: Vec<u16> = from.as_os_str().encode_wide().collect();
+        let mut destination: Vec<u16> = to.as_os_str().encode_wide().collect();
+        source.push(0);
+        destination.push(0);
+        // SAFETY: both buffers are NUL-terminated UTF-16 strings and remain
+        // alive for the duration of the Win32 call.
+        let ok = unsafe {
+            MoveFileExW(
+                source.as_ptr(),
+                destination.as_ptr(),
+                MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH,
+            )
+        };
+        if ok == 0 {
+            Err(io::Error::last_os_error())
+        } else {
+            Ok(())
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        std::fs::rename(from, to)
     }
 }
 
@@ -429,6 +563,20 @@ mod tests {
     }
 
     #[test]
+    fn taskbar_position_roundtrips_and_unknown_modes_fall_back() {
+        let settings = Settings::parse(
+            "status.placement = taskbar\nstatus.x = 247\nstatus.taskbar_progress = off",
+        );
+        assert_eq!(settings.status.placement, StatusPlacement::Taskbar);
+        assert!(!settings.status.taskbar_progress);
+        assert_eq!(Settings::parse(&settings.to_text()), settings);
+        assert_eq!(
+            Settings::parse("status.placement = ?").status,
+            StatusSettings::default()
+        );
+    }
+
+    #[test]
     fn tolerates_garbage_and_unknown_keys() {
         let parsed = Settings::parse(
             "# comment\nmenu.icons = off\nthreads = 999\nfuture.option = 1\nnot a line\nlanguage = xx\n",
@@ -441,5 +589,85 @@ mod tests {
             ..Settings::default()
         };
         assert_eq!(parsed, expected);
+    }
+
+    #[test]
+    fn load_ignores_oversized_settings_file() {
+        let root = std::env::temp_dir().join(format!(
+            "zap-settings-oversized-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let path = root.join("settings.ini");
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::write(&path, vec![b'x'; (MAX_SETTINGS_BYTES + 1) as usize]).unwrap();
+        assert_eq!(
+            std::fs::metadata(&path).unwrap().len(),
+            MAX_SETTINGS_BYTES + 1
+        );
+        assert_eq!(Settings::load_from(&path), Settings::default());
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn load_from_rejects_symlink_without_reading_target() {
+        use std::os::unix::fs::symlink;
+
+        let dir = std::env::temp_dir().join(format!(
+            "zap-settings-link-test-{}-{}",
+            std::process::id(),
+            rand::random::<u64>()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let target = dir.join("target.ini");
+        let link = dir.join("settings.ini");
+        std::fs::write(&target, "language = ru\n").unwrap();
+        symlink(&target, &link).unwrap();
+        assert_eq!(Settings::load_from(&link), Settings::default());
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn save_to_replaces_existing_file() {
+        let root = std::env::temp_dir().join(format!(
+            "zap-settings-test-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let path = root.join("settings.ini");
+        let first = Settings {
+            language: Language::English,
+            ..Settings::default()
+        };
+        first.save_to(&path).unwrap();
+        let second = Settings {
+            language: Language::Russian,
+            ..Settings::default()
+        };
+        second.save_to(&path).unwrap();
+        assert_eq!(
+            Settings::parse(&std::fs::read_to_string(&path).unwrap()).language,
+            Language::Russian
+        );
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn save_to_accepts_relative_path_without_parent_directory() {
+        let path = PathBuf::from(format!(
+            "zap-settings-relative-{}.ini",
+            rand::random::<u64>()
+        ));
+        let settings = Settings::default();
+        settings.save_to(&path).unwrap();
+        assert!(path.is_file());
+        let _ = std::fs::remove_file(path);
     }
 }

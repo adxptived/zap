@@ -47,11 +47,11 @@ impl std::ops::Add for TreeStats {
     type Output = Self;
     fn add(self, other: Self) -> Self {
         Self {
-            bytes: self.bytes + other.bytes,
-            entries: self.entries + other.entries,
-            files: self.files + other.files,
-            dirs: self.dirs + other.dirs,
-            links: self.links + other.links,
+            bytes: self.bytes.saturating_add(other.bytes),
+            entries: self.entries.saturating_add(other.entries),
+            files: self.files.saturating_add(other.files),
+            dirs: self.dirs.saturating_add(other.dirs),
+            links: self.links.saturating_add(other.links),
         }
     }
 }
@@ -69,150 +69,68 @@ pub fn tree_stats(path: &Path) -> TreeStats {
     tree_stats_until(path, &|| false)
 }
 
-/// For optional background estimates. The caller discards partial results
-/// when `cancelled` becomes true. Explicit previews use `tree_stats` instead.
+/// Optional badge estimates never publish a cancelled prefix as a total.
 pub fn tree_stats_until(path: &Path, cancelled: &(impl Fn() -> bool + Sync)) -> TreeStats {
+    try_tree_stats_until(path, cancelled).unwrap_or_default()
+}
+
+pub fn try_tree_stats_until(
+    path: &Path,
+    cancelled: &(impl Fn() -> bool + Sync),
+) -> std::io::Result<TreeStats> {
     if cancelled() {
-        return TreeStats::default();
+        return Err(crate::scan::interrupted());
     }
-    let Ok(meta) = std::fs::symlink_metadata(path) else {
-        return TreeStats::default();
-    };
-    if meta.file_type().is_symlink() {
-        return TreeStats::link();
-    }
-    if !meta.is_dir() {
-        return TreeStats::file(if meta.is_file() { meta.len() } else { 0 });
-    }
+    let meta = std::fs::symlink_metadata(path)?;
     #[cfg(windows)]
     {
-        tree_stats_dir(path, 0, cancelled)
-    }
-    #[cfg(not(windows))]
-    {
-        let mut stats = TreeStats::default();
-        for entry in jwalk::WalkDir::new(path)
-            .follow_links(false)
-            .skip_hidden(false)
-            .sort(false)
-            .into_iter()
-            .take_while(|_| !cancelled())
-            .filter_map(|e| e.ok())
-        {
-            let ft = entry.file_type();
-            stats += if ft.is_symlink() {
-                TreeStats::link()
-            } else if ft.is_dir() {
-                TreeStats::dir()
-            } else {
-                TreeStats::file(entry.metadata().map(|m| m.len()).unwrap_or(0))
-            };
+        use std::os::windows::fs::MetadataExt;
+        if meta.file_attributes() & crate::winapi::FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+            return Ok(TreeStats::link());
         }
-        stats
     }
+    if meta.file_type().is_symlink() {
+        return Ok(TreeStats::link());
+    }
+    if !meta.is_dir() {
+        return Ok(TreeStats::file(if meta.is_file() { meta.len() } else { 0 }));
+    }
+    selected_stats(path, &Default::default(), cancelled)
 }
 
-/// Stats contribution of one non-directory listing entry.
-#[cfg(windows)]
-fn leaf_stats(entry: &crate::winapi::RawDirEntry<'_>) -> TreeStats {
-    if entry.is_reparse_point() {
-        TreeStats::link()
-    } else {
-        TreeStats::file(entry.size)
-    }
-}
-
-#[cfg(windows)]
-fn tree_stats_dir(dir: &Path, depth: usize, cancelled: &(impl Fn() -> bool + Sync)) -> TreeStats {
-    if cancelled() {
-        return TreeStats::default();
-    }
-    use rayon::prelude::*;
-    let mut stats = TreeStats::dir();
-    let mut subdirs = Vec::new();
-    let _ = crate::winapi::for_each_dir_entry_while(dir, |entry| {
-        if cancelled() {
-            return false;
-        }
-        if entry.is_dir() && !entry.is_reparse_point() {
-            subdirs.push(crate::winapi::join_wide(dir, entry.name));
-        } else {
-            stats += leaf_stats(&entry);
-        }
-        true
-    });
-    // Same depth guard as tree_delete: past it, recurse sequentially on
-    // this worker instead of stacking more Rayon frames.
-    let children = if depth < 48 {
-        subdirs
-            .par_iter()
-            .map(|sub| tree_stats_dir(sub, depth + 1, cancelled))
-            .reduce(TreeStats::default, |a, b| a + b)
-    } else {
-        tree_stats_iterative(subdirs, cancelled)
-    };
-    stats + children
-}
-
-#[cfg(windows)]
-fn tree_stats_iterative(
-    mut pending: Vec<std::path::PathBuf>,
-    cancelled: &(impl Fn() -> bool + Sync),
-) -> TreeStats {
+pub(crate) fn selected_stats(
+    root: &Path,
+    filter: &crate::filter::FilterConfig,
+    cancelled: impl Fn() -> bool,
+) -> std::io::Result<TreeStats> {
+    use crate::scan::EntryKind;
     let mut stats = TreeStats::default();
-    while let Some(dir) = pending.pop() {
-        if cancelled() {
-            break;
-        }
-        stats += TreeStats::dir();
-        let _ = crate::winapi::for_each_dir_entry_while(&dir, |entry| {
-            if cancelled() {
-                return false;
+    let remove_root = crate::scan::visit_selected(root, filter, false, &cancelled, |entry| {
+        stats += match entry.kind {
+            EntryKind::File => {
+                let len = if let Some(len) = entry.file_size {
+                    len
+                } else {
+                    std::fs::symlink_metadata(&entry.path)?.len()
+                };
+                TreeStats::file(len)
             }
-            if entry.is_dir() && !entry.is_reparse_point() {
-                pending.push(crate::winapi::join_wide(&dir, entry.name));
-            } else {
-                stats += leaf_stats(&entry);
-            }
-            true
-        });
+            EntryKind::Symlink => TreeStats::link(),
+            EntryKind::Dir { .. } => TreeStats::dir(),
+        };
+        Ok(())
+    })?;
+    if cancelled() {
+        return Err(crate::scan::interrupted());
     }
-    stats
+    if remove_root {
+        stats += TreeStats::dir();
+    }
+    Ok(stats)
 }
 
 pub fn dir_size_recursive(path: &Path) -> u64 {
-    #[cfg(windows)]
-    {
-        tree_stats(path).bytes
-    }
-    #[cfg(not(windows))]
-    dir_size_recursive_jwalk(path)
-}
-
-#[cfg(not(windows))]
-fn dir_size_recursive_jwalk(path: &Path) -> u64 {
-    // Fast path: plain files and symlinks need one metadata call, not a
-    // jwalk thread-pool spin-up. This matters when callers sum sizes over
-    // thousands of file roots (bulk Explorer selections).
-    if let Ok(meta) = std::fs::symlink_metadata(path) {
-        if !meta.is_dir() {
-            return meta.len();
-        }
-    }
-    use rayon::iter::{ParallelBridge, ParallelIterator};
-    // The per-entry metadata syscalls dominate this walk, and jwalk only
-    // parallelizes traversal — bridge the iterator onto rayon so metadata
-    // reads run across the thread pool too.
-    jwalk::WalkDir::new(path)
-        .follow_links(false)
-        .skip_hidden(false)
-        .sort(false)
-        .into_iter()
-        .par_bridge()
-        .filter_map(|e| e.ok())
-        .filter(|e| e.file_type().is_file())
-        .map(|e| e.metadata().map(|m| m.len()).unwrap_or(0))
-        .sum()
+    tree_stats(path).bytes
 }
 
 pub fn format_size(bytes: u64) -> String {
@@ -245,9 +163,15 @@ mod tests {
 
     fn temp_dir() -> PathBuf {
         let id = TEST_COUNTER.fetch_add(1, Ordering::Relaxed);
-        let dir = std::env::temp_dir().join(format!("zap-size-test-{id}"));
-        let _ = fs::remove_dir_all(&dir);
-        fs::create_dir_all(&dir).unwrap();
+        let dir = std::env::temp_dir().join(format!(
+            "zap-size-test-{}-{id}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        fs::create_dir(&dir).unwrap();
         dir
     }
 
@@ -301,5 +225,22 @@ mod tests {
         );
 
         let _ = fs::remove_dir_all(&root);
+    }
+}
+
+#[cfg(test)]
+mod stability_tests {
+    use super::*;
+    #[test]
+    fn stats_saturate_on_overflow() {
+        let huge = TreeStats::file(u64::MAX) + TreeStats::file(1);
+        assert_eq!((huge.bytes, huge.files), (u64::MAX, 2));
+    }
+    #[test]
+    fn cancelled_pass_never_exposes_a_partial_total() {
+        let path = std::env::temp_dir().join("zap-should-not-look-here");
+        let err = try_tree_stats_until(&path, &|| true).unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::Interrupted);
+        assert_eq!(tree_stats_until(&path, &|| true), TreeStats::default());
     }
 }

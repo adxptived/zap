@@ -59,8 +59,8 @@ impl RenderOnce for Switch {
 
         let mut track = div()
             .id(self.id)
-            .w(px(34.))
-            .h(px(20.))
+            .w(px(40.))
+            .h(px(24.))
             .p(px(2.))
             .rounded_full()
             .border_1()
@@ -70,7 +70,7 @@ impl RenderOnce for Switch {
             .items_center()
             .when(self.checked, |el| el.justify_end())
             .when(!self.checked, |el| el.justify_start())
-            .child(div().size(px(14.)).rounded_full().bg(knob_bg));
+            .child(div().size(px(18.)).rounded_full().bg(knob_bg));
 
         if self.disabled {
             track.opacity(0.4)
@@ -79,7 +79,8 @@ impl RenderOnce for Switch {
             track = track
                 .cursor_pointer()
                 .hover(move |s| s.border_color(hover_border))
-                .focus(move |s| s.border_color(hover_border));
+                .focus(move |s| s.border_color(hover_border))
+                .tab_index(0);
             if let Some(handler) = self.on_toggle {
                 track.on_click(move |ev, window, cx| handler(ev, window, cx))
             } else {

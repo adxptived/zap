@@ -1,6 +1,6 @@
 use indicatif::ProgressStyle;
 use owo_colors::{AnsiColors, OwoColorize};
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 #[cfg(any(not(windows), test))]
 use std::fs;
 use std::fs::OpenOptions;
@@ -15,12 +15,26 @@ use std::sync::atomic::{AtomicBool, Ordering};
 #[cfg(windows)]
 static CONSOLE_ALLOCATED: AtomicBool = AtomicBool::new(false);
 
+mod console;
+
+macro_rules! styled {
+    ($value:expr, $($style:tt)+) => {{
+        let value=$value;
+        if console::color(false) {value.$($style)+.to_string()} else {value.to_string()}
+    }};
+}
+
 fn main() {
     let start = Instant::now();
 
-    let action = cli::parse_args(std::env::args_os().skip(1)).unwrap_or_else(|err| {
-        cli::print_error(&err);
-        cli::print_help();
+    let mut output = cli::Console::default();
+    let action = cli::parse_console(std::env::args_os().skip(1), &mut output);
+    console::init(output);
+    let action = action.unwrap_or_else(|err| {
+        console::fail(&err, 2);
+        if !console::output().quiet {
+            cli::print_help();
+        }
         std::process::exit(1);
     });
 
@@ -37,12 +51,13 @@ fn main() {
         cli::CliAction::Run(mut options) => {
             stop::install_handler();
             let settings = zap::settings::Settings::load();
+            options.no_journal |= !settings.journal;
             options.impact = options.impact.or(Some(settings.impact));
             options.threads = options.threads.or(settings.threads);
             if options.batch {
                 run_batch(&options, start)
             } else {
-                run_delete(&options, start)
+                run_delete(options, start)
             }
         }
     };
@@ -78,14 +93,13 @@ fn show_journal(count: usize) -> bool {
             true
         }
         Err(err) => {
-            cli::print_error(&err);
+            console::fail(&err, 3);
             false
         }
     }
 }
 
 const BATCH_INITIAL_QUIET_POLLS: usize = 10;
-const BATCH_FINAL_QUIET_POLLS: usize = 30;
 const BATCH_MAX_POLLS: usize = 300;
 
 fn write_error_log(errors: &[(PathBuf, std::io::Error)]) -> Option<PathBuf> {
@@ -121,8 +135,8 @@ fn elapsed_color(elapsed_secs: f32) -> AnsiColors {
 fn report_error(path: &Path, err: &std::io::Error) {
     eprintln!(
         "{} {}: {}",
-        " ERROR ".on_color(AnsiColors::BrightRed).black(),
-        path.display().bright_yellow(),
+        styled!(" ERROR ", on_color(AnsiColors::BrightRed).black()),
+        styled!(path.display(), bright_yellow()),
         err
     );
 }
@@ -155,14 +169,14 @@ fn print_preview_line(path: &Path, result: &io::Result<size::TreeStats>) {
     match result {
         Ok(stats) => eprintln!(
             "  {}  {}{}",
-            path.display().bright_yellow(),
-            describe_preview(stats).dimmed(),
-            tag.yellow()
+            styled!(path.display(), bright_yellow()),
+            styled!(describe_preview(stats), dimmed()),
+            styled!(tag, yellow())
         ),
         Err(err) => eprintln!(
             "  {}  {}",
-            path.display().bright_yellow(),
-            format!("error: {err}").red()
+            styled!(path.display(), bright_yellow()),
+            styled!(format!("error: {err}"), red())
         ),
     }
 }
@@ -172,6 +186,7 @@ fn confirm_interactive(
     dry_run: bool,
     recycle: bool,
     show_sizes: bool,
+    only_empty: bool,
     filter: &zap::filter::FilterConfig,
 ) -> io::Result<bool> {
     use std::io::IsTerminal;
@@ -186,13 +201,15 @@ fn confirm_interactive(
     eprintln!();
     eprintln!(
         "{} {}",
-        " PREVIEW ".on_color(AnsiColors::Cyan).black(),
-        if dry_run {
-            "the following will be deleted:"
-        } else {
-            "delete the following?"
-        }
-        .bright_white()
+        styled!(" PREVIEW ", on_color(AnsiColors::Cyan).black()),
+        styled!(
+            if dry_run {
+                "the following will be deleted:"
+            } else {
+                "delete the following?"
+            },
+            bright_white()
+        )
     );
 
     // An explicit dry run previews every path and prints a total; the
@@ -204,12 +221,18 @@ fn confirm_interactive(
     };
     let mut failed = false;
     if dry_run || show_sizes {
-        // In parallel — a big tree can take seconds. Users can skip it with
+        // A big tree can take seconds. Users can skip the size estimate with
         // --no-size-preview when the prompt must appear immediately. The
         // protected-path confirmation comes later, so preview those too.
         let results: Vec<io::Result<size::TreeStats>> = preview
             .iter()
-            .map(|path| delete::preview_path(path, filter, true))
+            .map(|path| {
+                if only_empty {
+                    delete::preview_only_empty(path, true)
+                } else {
+                    delete::preview_path(path, filter, true)
+                }
+            })
             .collect();
 
         let mut total = size::TreeStats::default();
@@ -230,7 +253,11 @@ fn confirm_interactive(
             if hidden > 0 {
                 eprintln!("  ... {hidden} more path(s)");
             }
-            eprintln!("\n{} {}", "Total:".bright_white(), describe_preview(&total));
+            eprintln!(
+                "\n{} {}",
+                styled!("Total:", bright_white()),
+                describe_preview(&total)
+            );
             return if failed {
                 Err(io::Error::other("some paths cannot be deleted (see above)"))
             } else {
@@ -241,8 +268,8 @@ fn confirm_interactive(
         for path in &preview {
             eprintln!(
                 "  {}  {}",
-                path.display().bright_yellow(),
-                "size skipped".dimmed()
+                styled!(path.display(), bright_yellow()),
+                styled!("size skipped", dimmed())
             );
         }
     }
@@ -378,7 +405,8 @@ fn confirm_dangerous_deletion(options: &cli::CliOptions) -> io::Result<bool> {
     if dangerous.is_empty() {
         return Ok(false);
     }
-    if options.silent {
+    use std::io::IsTerminal;
+    if options.silent || console::output().stdin0 || !std::io::stdin().is_terminal() {
         return Err(io::Error::new(
             io::ErrorKind::PermissionDenied,
             "dangerous system path deletion requires interactive confirmation",
@@ -387,10 +415,10 @@ fn confirm_dangerous_deletion(options: &cli::CliOptions) -> io::Result<bool> {
     eprintln!();
     eprintln!(
         "{} dangerous system path deletion requires extra confirmation",
-        " WARNING ".on_color(AnsiColors::Yellow).black()
+        styled!(" WARNING ", on_color(AnsiColors::Yellow).black())
     );
     for path in dangerous.iter().take(20) {
-        eprintln!("  {}", path.display().bright_yellow());
+        eprintln!("  {}", styled!(path.display(), bright_yellow()));
     }
     if dangerous.len() > 20 {
         eprintln!("  ... {} more path(s)", dangerous.len() - 20);
@@ -409,20 +437,34 @@ fn confirm_dangerous_deletion(options: &cli::CliOptions) -> io::Result<bool> {
     }
 }
 
-fn run_delete(options: &cli::CliOptions, start: Instant) -> bool {
+fn run_delete(mut input: cli::CliOptions, start: Instant) -> bool {
+    let mut seen = std::collections::HashSet::new();
+    input
+        .paths
+        .retain(|p| seen.insert(p.as_os_str().to_owned()));
+    drop(seen);
+    if let Err(err) = zap::path_utils::reject_overlapping_roots(&input.paths) {
+        console::fail(&err, 3);
+        return false;
+    }
+    let options = &input;
     if let Err(err) = guard_self_deletion(options) {
-        cli::print_error(&err);
+        console::fail(&err, 3);
         return false;
     }
 
     // Explicit --dry-run: preview only, never prompts. No --yes/--force:
     // show the preview with sizes, then ask for interactive confirmation.
+    if options.dry_run && (console::output().json || console::output().quiet) {
+        return console::preview(options);
+    }
     if options.dry_run || options.needs_confirm {
         match confirm_interactive(
             &options.paths,
             options.dry_run,
             options.recycle,
             !options.no_size_preview,
+            options.only_empty,
             &options.filter,
         ) {
             Ok(true) => {
@@ -430,11 +472,11 @@ fn run_delete(options: &cli::CliOptions, start: Instant) -> bool {
                 real_options.dry_run = false;
                 real_options.needs_confirm = false;
                 real_options.batch = false;
-                return run_delete(&real_options, start);
+                return run_delete(real_options, start);
             }
             Ok(false) => return true,
             Err(err) => {
-                cli::print_error(&err);
+                console::fail(&err, 3);
                 return false;
             }
         }
@@ -443,27 +485,52 @@ fn run_delete(options: &cli::CliOptions, start: Instant) -> bool {
     let allow_dangerous = match confirm_dangerous_deletion(options) {
         Ok(a) => a,
         Err(err) => {
-            cli::print_error(&err);
+            console::fail(&err, 3);
             return false;
         }
     };
 
     let impact = options.impact.unwrap_or_default();
     zap::process_priority::apply(impact);
+    let mut skipped = Vec::new();
     let errors = if let Some(count) = options.threads {
         let pool = match zap::parallelism::deletion_pool(Some(count), impact) {
             Ok(pool) => pool,
             Err(err) => {
-                cli::print_error(&io::Error::other(err));
+                console::fail(&io::Error::other(err), 1);
                 return false;
             }
         };
-        pool.install(|| run_delete_parallel(options, allow_dangerous, true))
+        pool.install(|| run_delete_parallel(options, allow_dangerous, true, &mut skipped))
     } else {
-        run_delete_parallel(options, allow_dangerous, false)
+        run_delete_parallel(options, allow_dangerous, false, &mut skipped)
     };
 
-    record_journal(options, &errors);
+    record_journal(options, &errors, &skipped);
+    if console::output().json {
+        return console::execution(options, &errors, &skipped);
+    }
+    if console::output().quiet {
+        for (path, err) in &errors {
+            report_error(path, err);
+        }
+        return errors.is_empty();
+    }
+    let cancelled = errors
+        .iter()
+        .filter(|(_, e)| zap::messages::is_cancelled(&e.to_string()))
+        .count();
+    if !options.silent && (!skipped.is_empty() || cancelled > 0) {
+        println!(
+            "{} succeeded, {} failed, {} skipped, {cancelled} cancelled",
+            options
+                .paths
+                .len()
+                .saturating_sub(errors.len() + skipped.len()),
+            errors.len() - cancelled,
+            skipped.len()
+        );
+    }
 
     let elapsed = start.elapsed().as_secs_f32();
 
@@ -471,22 +538,38 @@ fn run_delete(options: &cli::CliOptions, start: Instant) -> bool {
         if !options.silent {
             println!(
                 "Done in {}",
-                format!("{elapsed:.2}s").color(elapsed_color(elapsed))
+                if console::color(true) {
+                    format!("{elapsed:.2}s")
+                        .color(elapsed_color(elapsed))
+                        .to_string()
+                } else {
+                    format!("{elapsed:.2}s")
+                }
             );
         }
         true
     } else {
+        let errors: Vec<_> = errors
+            .into_iter()
+            .filter(|(_, e)| !zap::messages::is_cancelled(&e.to_string()))
+            .collect();
+        if errors.is_empty() {
+            return false;
+        }
         let error_log = write_error_log(&errors);
         eprintln!(
             "\n{} {} path(s) failed out of {}",
-            " SUMMARY ".on_color(AnsiColors::BrightRed).black(),
+            styled!(" SUMMARY ", on_color(AnsiColors::BrightRed).black()),
             errors.len(),
             options.paths.len()
         );
         if let Some(log_path) = error_log {
             eprintln!(
                 "{}",
-                format!("  Errors written to {}", log_path.display()).dimmed()
+                styled!(
+                    format!("  Errors written to {}", log_path.display()),
+                    dimmed()
+                )
             );
         }
         false
@@ -495,7 +578,11 @@ fn run_delete(options: &cli::CliOptions, start: Instant) -> bool {
 
 /// Record the run outcome in the per-user operation journal. Best-effort:
 /// journaling must never fail or slow down a deletion run.
-fn record_journal(options: &cli::CliOptions, errors: &[(PathBuf, std::io::Error)]) {
+fn record_journal(
+    options: &cli::CliOptions,
+    errors: &[(PathBuf, std::io::Error)],
+    skipped: &[usize],
+) {
     if options.dry_run || options.no_journal || journal::is_disabled_by_env() {
         return;
     }
@@ -513,7 +600,17 @@ fn record_journal(options: &cli::CliOptions, errors: &[(PathBuf, std::io::Error)
     let outcomes: Vec<journal::PathOutcome> = options
         .paths
         .iter()
-        .map(|path| (path.clone(), error_index.get(path.as_path()).cloned()))
+        .enumerate()
+        .map(|(i, path)| {
+            (
+                path.clone(),
+                if skipped.binary_search(&i).is_ok() {
+                    Some(journal::SKIPPED.into())
+                } else {
+                    error_index.get(path.as_path()).cloned()
+                },
+            )
+        })
         .collect();
     let _ = if outcomes.len() >= 64 {
         journal::record_compact(action, &outcomes)
@@ -565,7 +662,7 @@ fn run_bulk_file_roots(
         .errors
         .into_iter()
         .map(|(path, message)| {
-            let err = if message == "cancelled by user" {
+            let err = if zap::messages::is_cancelled(&message) {
                 io::Error::new(io::ErrorKind::Interrupted, message)
             } else {
                 io::Error::other(message)
@@ -579,6 +676,7 @@ fn run_delete_parallel(
     options: &cli::CliOptions,
     allow_dangerous: bool,
     custom_pool: bool,
+    skipped: &mut Vec<usize>,
 ) -> Vec<(PathBuf, io::Error)> {
     if stop::is_stop_requested() {
         return options
@@ -697,8 +795,10 @@ fn run_delete_parallel(
     #[cfg(windows)]
     if options.recycle {
         let errors = delete::recycle_paths_validated(&options.paths, allow_dangerous);
-        for (path, err) in &errors {
-            report_error(path, err);
+        if !console::output().json && !console::output().quiet {
+            for (path, err) in &errors {
+                report_error(path, err);
+            }
         }
         return errors;
     }
@@ -708,7 +808,8 @@ fn run_delete_parallel(
     options
         .paths
         .iter()
-        .filter_map(|path| {
+        .enumerate()
+        .filter_map(|(i, path)| {
             if stop::is_stop_requested() {
                 return Some((
                     path.clone(),
@@ -716,7 +817,10 @@ fn run_delete_parallel(
                 ));
             }
             let result =
-                delete::delete_path(path, options.to_delete_options(true, allow_dangerous));
+                delete::delete_path_outcome(path, options.to_delete_options(true, allow_dangerous));
+            if matches!(result, Ok(delete::DeleteOutcome::Skipped)) {
+                skipped.push(i);
+            }
             result.err().map(|err| {
                 if !options.silent && err.kind() != io::ErrorKind::Interrupted {
                     report_error(path, &err);
@@ -742,10 +846,9 @@ fn alloc_console() {
     extern "system" {
         fn AllocConsole() -> i32;
     }
-    unsafe {
-        AllocConsole();
+    if unsafe { AllocConsole() } != 0 {
+        CONSOLE_ALLOCATED.store(true, Ordering::SeqCst);
     }
-    CONSOLE_ALLOCATED.store(true, Ordering::SeqCst);
 }
 
 fn run_batch(options: &cli::CliOptions, start: Instant) -> bool {
@@ -754,62 +857,47 @@ fn run_batch(options: &cli::CliOptions, start: Instant) -> bool {
     let lock_file = batch::batch_lock_file(&scope);
 
     #[cfg(windows)]
-    free_console();
+    let manage_console = std::env::var_os("ZAP_HEADLESS").is_none();
+    #[cfg(windows)]
+    if manage_console {
+        free_console();
+    }
 
-    batch::cleanup_stale_batch(&paths_dir, &lock_file);
-
-    if batch::write_batch_paths(&paths_dir, &options.paths).is_err() {
-        #[cfg(windows)]
+    let collect = || -> io::Result<Option<Vec<PathBuf>>> {
+        let Some(lock) = batch::publish_group(&paths_dir, &lock_file, &options.paths)? else {
+            return Ok(None);
+        };
+        batch::wait_for_batch_quiet(&paths_dir, BATCH_INITIAL_QUIET_POLLS, BATCH_MAX_POLLS);
+        batch::finish_group(&paths_dir, &lock_file, Some(lock)).map(Some)
+    };
+    let group = collect();
+    if matches!(group, Ok(None)) {
+        return true;
+    }
+    #[cfg(windows)]
+    if manage_console && !CONSOLE_ALLOCATED.load(Ordering::SeqCst) {
         alloc_console();
-        return run_delete(options, start);
     }
-
-    match batch::try_acquire_lock(&lock_file) {
-        Ok(mut lock) => {
-            batch::wait_for_batch_quiet(&paths_dir, BATCH_INITIAL_QUIET_POLLS, BATCH_MAX_POLLS);
-
-            let all_paths = batch::read_batch_paths(&paths_dir);
-
-            #[cfg(windows)]
-            if !CONSOLE_ALLOCATED.load(Ordering::SeqCst) {
-                alloc_console();
-            }
-
-            let mut merged = options.clone();
-            merged.paths = all_paths;
-            merged.batch = false;
-
-            let mut success = run_delete(&merged, start);
-
-            // Drain late arrivals: once while still the leader, then once
-            // more after releasing the lock (see `release_and_collect`).
-            batch::touch_lock(&mut lock);
-            batch::wait_for_batch_quiet(&paths_dir, BATCH_FINAL_QUIET_POLLS, BATCH_MAX_POLLS);
-            let mut processed: HashSet<PathBuf> = merged.paths.iter().cloned().collect();
-            let late_paths = batch::read_batch_paths(&paths_dir);
-            let rest = batch::release_and_collect(&paths_dir, &lock_file, Some(lock));
-            let pending: Vec<PathBuf> = late_paths
-                .into_iter()
-                .chain(rest)
-                .filter(|p| processed.insert(p.clone()))
-                .collect();
-            if !pending.is_empty() {
-                #[cfg(windows)]
-                if !options.silent && !CONSOLE_ALLOCATED.load(Ordering::SeqCst) {
-                    alloc_console();
-                }
-                let mut late_merged = options.clone();
-                late_merged.paths = pending;
-                late_merged.batch = false;
-                success &= run_delete(&late_merged, start);
-            }
-
-            success
+    let paths = match group {
+        Err(e) => {
+            console::fail(&e, 1);
+            return false;
         }
-        Err(_) => {
-            std::process::exit(0);
+        Ok(Some(paths)) if !paths.is_empty() => paths,
+        _ => {
+            cli::print_error(&io::Error::new(
+                io::ErrorKind::InvalidData,
+                "no complete batch selection",
+            ));
+            return false;
         }
-    }
+    };
+    // One preflight and one execution. Never apply only the initial prefix,
+    // then discover an overflow or malformed tail after deletion has begun.
+    let mut merged = options.clone();
+    merged.paths = paths;
+    merged.batch = false;
+    run_delete(merged, start)
 }
 
 #[cfg(test)]
@@ -849,7 +937,7 @@ mod tests {
             panic!("expected a run");
         };
         stop::request_stop();
-        let errors = run_delete_parallel(&options, false, false);
+        let errors = run_delete_parallel(&options, false, false, &mut Vec::new());
         stop::reset();
         assert_eq!(errors.len(), 2);
         assert!(errors

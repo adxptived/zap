@@ -26,9 +26,11 @@ impl Impact {
     pub fn automatic_workers(self, logical: usize) -> usize {
         let logical = logical.max(1);
         match self {
-            Self::Low => logical.clamp(2, 3),
-            Self::Balanced => logical.clamp(2, 4),
-            Self::Fast => logical.clamp(4, 8),
+            // Do not oversubscribe single-core VMs. On shared machines
+            // reserve capacity for Explorer, input and other applications.
+            Self::Low => (logical / 2).clamp(1, 2),
+            Self::Balanced => logical.saturating_sub(1).clamp(1, 4),
+            Self::Fast => logical.min(8),
         }
     }
 
@@ -157,6 +159,18 @@ mod tests {
         );
     }
 
+    #[test]
+    fn automatic_profiles_never_exceed_the_available_cpu_budget() {
+        for n in 1..=512 {
+            for impact in Impact::ALL {
+                assert!((1..=n).contains(&impact.automatic_workers(n)));
+            }
+            assert!(Impact::Low.automatic_workers(n) <= 2);
+            if n > 1 {
+                assert!(Impact::Balanced.automatic_workers(n) < n);
+            }
+        }
+    }
     #[test]
     fn profiles_are_bounded_and_distinct() {
         assert!(Impact::Low.automatic_workers(32) <= 3);

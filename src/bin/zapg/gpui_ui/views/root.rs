@@ -1,7 +1,8 @@
 use std::time::{Duration, Instant};
 
 use gpui::{
-    div, prelude::*, px, svg, Context, ExternalPaths, FocusHandle, Focusable, ScrollHandle, Window,
+    div, prelude::*, px, svg, ClipboardItem, Context, ExternalPaths, FocusHandle, Focusable,
+    ScrollHandle, Window,
 };
 use zap::{
     parallelism,
@@ -12,12 +13,16 @@ use zap::{
 use crate::app::{should_auto_close, Screen, ZapApp};
 use crate::gpui_ui::actions::*;
 use crate::gpui_ui::components::{Button, ButtonVariant};
+use crate::gpui_ui::controls::report_rows::ReportRows;
+use crate::gpui_ui::controls::{full_path_display, Mode, Review};
 use crate::gpui_ui::theme::Theme;
 use crate::gpui_ui::window::render_titlebar;
 use crate::i18n::pick;
+use zap::failure_report::Reason;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum AppScreen {
+    WorkerReport,
     Idle,
     Queue,
     Processing,
@@ -27,34 +32,57 @@ pub enum AppScreen {
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum OpenSelect {
+    Failure,
     Language,
     DefaultMode,
+    Placement,
 }
 
 pub struct ZapRootView {
     pub app: ZapApp,
+    pub(super) manual: super::manual::Manual,
     pub focus: FocusHandle,
+    visible_review: Option<Review>,
+    pub(super) report_rows: ReportRows<Reason>,
+    pub(super) report_scroll: gpui::UniformListScrollHandle,
     pub selected_index: Option<usize>,
-    pub drag_over: bool,
+    pub notice: Option<String>,
+    pub choose_mode: bool,
+    pub path_detail: Option<String>,
+    pub path_copied: bool,
+    path_copyable: bool,
     pub open_select: Option<OpenSelect>,
     pub close_prompt: bool,
     pub close_after_stop: bool,
     pub action_error: Option<String>,
+    addition_rejected: bool,
+    pub settings_tab: usize,
     pub settings_scroll: ScrollHandle,
+    pub result_scroll: ScrollHandle,
+    pub error_page: usize,
+    retained_failure: Option<Instant>,
+    pub path_scroll: ScrollHandle,
+    pub review_scroll: ScrollHandle,
+    pub sheet_scroll: ScrollHandle,
+    pub settings_retry_menu: Option<bool>,
+    pub queue_scroll: gpui::UniformListScrollHandle,
     pub last_poll_notify: Instant,
 }
 
 impl ZapRootView {
-    pub fn new(app: ZapApp, window: &mut Window, cx: &mut Context<Self>) -> Self {
+    pub fn new(mut app: ZapApp, window: &mut Window, cx: &mut Context<Self>) -> Self {
+        app.taskbar =
+            crate::taskbar::window_handle(window).and_then(crate::taskbar::TaskbarProgress::new);
         let focus = cx.focus_handle();
         focus.focus(window);
         let view = cx.weak_entity();
-        window.on_window_should_close(cx, move |_, cx| {
+        window.on_window_should_close(cx, move |window, cx| {
             view.update(cx, |this, cx| {
                 if !this.app.is_running() {
                     return true;
                 }
                 if !this.close_after_stop {
+                    this.focus.focus(window);
                     this.close_prompt = true;
                 }
                 cx.notify();
@@ -89,40 +117,86 @@ impl ZapRootView {
 
         let selected_index = if app.items.is_empty() { None } else { Some(0) };
 
+        // Index once; moving focus or hovering a row never scans the entire report.
+        let report_rows = Self::index_report(&app);
         Self {
+            manual: super::manual::Manual::new(cx.focus_handle()),
+            report_rows,
+            report_scroll: gpui::UniformListScrollHandle::new(),
             app,
             focus,
             selected_index,
-            drag_over: false,
+            visible_review: None,
+            notice: None,
+            choose_mode: false,
+            path_detail: None,
+            path_copied: false,
+            path_copyable: true,
             open_select: None,
             close_prompt: false,
             close_after_stop: false,
             action_error: None,
+            addition_rejected: false,
+            settings_tab: 0,
             settings_scroll: ScrollHandle::new(),
+            result_scroll: ScrollHandle::new(),
+            error_page: 0,
+            retained_failure: None,
+            path_scroll: ScrollHandle::new(),
+            review_scroll: ScrollHandle::new(),
+            sheet_scroll: ScrollHandle::new(),
+            settings_retry_menu: None,
+            queue_scroll: gpui::UniformListScrollHandle::new(),
             last_poll_notify: Instant::now(),
         }
     }
 
+    fn index_report(app: &ZapApp) -> ReportRows<Reason> {
+        match app.failure_report.as_ref() {
+            Some(report) => ReportRows::new(
+                report.entries.iter().map(|e| e.reason()).collect(),
+                report.groups(),
+                report.retry_candidates(),
+            ),
+            None => ReportRows::new(Vec::new(), Vec::new(), 0),
+        }
+    }
+    fn start_from_queue(&mut self) {
+        self.error_page = 0;
+        self.retained_failure = None;
+        self.result_scroll = ScrollHandle::new();
+        self.app.start();
+        if !self.app.is_running()
+            && !self.app.selection_changed
+            && self.app.failure_report.is_none()
+        {
+            self.action_error = self.app.report_status.clone();
+        }
+        // Revalidation can replace a retry queue with a fresh report.
+        if self.app.failure_report.is_some() {
+            self.report_rows = Self::index_report(&self.app);
+            self.report_scroll = gpui::UniformListScrollHandle::new();
+            self.visible_review = None;
+            self.selected_index = None;
+            self.path_detail = None;
+            self.open_select = None;
+        }
+    }
+
     pub fn current_screen(&self) -> AppScreen {
+        if self.app.failure_report.is_some() {
+            return AppScreen::WorkerReport;
+        }
         if self.app.screen == Screen::Settings {
             return AppScreen::Settings;
         }
         if self.app.is_running() {
-            // Anti-flicker: if an operation finishes in < 150 ms, stay out of Processing
-            // until it completes or 150 ms elapses.
-            if self
-                .app
-                .started_at
-                .is_some_and(|s| s.elapsed() < Duration::from_millis(150))
-            {
-                return AppScreen::Queue;
-            }
             return AppScreen::Processing;
         }
         if self.app.finished.is_some() {
             return AppScreen::Done;
         }
-        if !self.app.items.is_empty() {
+        if self.app.batch_collecting.is_some() || !self.app.items.is_empty() {
             return AppScreen::Queue;
         }
         AppScreen::Idle
@@ -132,31 +206,221 @@ impl ZapRootView {
         pick(self.app.lang, en, ru)
     }
 
-    pub fn can_start(&self) -> bool {
-        !self.app.is_running()
-            && self.app.batch_collecting.is_none()
-            && !self.app.items.is_empty()
-            && self.app.thread_error().is_none()
-            && (!self.app.has_dangerous_paths || self.app.danger_confirmed)
+    pub(super) fn size_label(&self, bytes: u64) -> String {
+        let unit = zap::size::format_size(bytes);
+        if self.app.lang != Language::Russian {
+            return unit;
+        }
+        let Some((n, suffix)) = unit.split_once(' ') else {
+            return unit;
+        };
+        let ru = match suffix {
+            "TB" => "ТБ",
+            "GB" => "ГБ",
+            "MB" => "МБ",
+            "KB" => "КБ",
+            "B" => "Б",
+            _ => return unit,
+        };
+        format!("{} {ru}", n.replace('.', ","))
     }
 
+    /// Inspect a borrowed slice *before* cloning any external drops. The batch
+    /// validator applies the same pre-deduplication bounds as the launcher.
+    pub(super) fn fits_queue(&self, paths: &[std::path::PathBuf]) -> bool {
+        zap::batch::validate_combined_refs(
+            self.app.items.iter().map(|item| item.path.as_path()),
+            paths,
+        )
+        .is_ok()
+    }
+
+    pub(super) fn selection_blocked(&self) -> bool {
+        self.addition_rejected || self.app.selection_error.is_some()
+    }
+
+    fn refuse_addition(&mut self) {
+        self.addition_rejected = true;
+        self.app.danger_confirmed = false;
+        self.visible_review = None;
+        self.notice = None;
+        self.action_error = None;
+    }
+
+    fn reset_selection_issue(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        // A failed Explorer batch may contain only some of the requested
+        // targets: it cannot be retained. An atomic picker/drop rejection,
+        // however, has left a previously reviewed selection intact.
+        if self.app.selection_error.is_some() {
+            self.app.clear_items();
+            self.selected_index = None;
+            self.queue_scroll = gpui::UniformListScrollHandle::new();
+            self.review_scroll = ScrollHandle::new();
+        }
+        self.addition_rejected = false;
+        self.action_error = None;
+        self.notice = None;
+        self.focus.focus(window);
+        cx.notify();
+    }
+
+    pub fn can_start(&self) -> bool {
+        if self.selection_blocked() {
+            return false;
+        }
+        crate::gpui_ui::controls::can_commit(
+            self.mode(),
+            self.app.selection_changed,
+            self.app.can_start(),
+        )
+    }
+
+    fn review(&self) -> Review {
+        Review {
+            mode: self.mode(),
+            roots: self.app.items.len(),
+            generation: self
+                .app
+                .size_generation
+                .load(std::sync::atomic::Ordering::Acquire),
+            confirmed: self.app.danger_confirmed,
+        }
+    }
+
+    pub(super) fn verify_queue_click(&self) -> bool {
+        self.visible_review == Some(self.review())
+            && self.current_screen() == AppScreen::Queue
+            && !self.manual.open
+            && !self.choose_mode
+            && self.path_detail.is_none()
+            && self.app.batch_collecting.is_none()
+            && !self.selection_blocked()
+    }
+
+    pub(super) fn activate_review(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.current_screen() != AppScreen::Queue
+            || self.manual.open
+            || self.choose_mode
+            || self.path_detail.is_some()
+        {
+            return;
+        }
+        if self.review().accepts(self.visible_review, self.can_start()) {
+            self.focus.focus(window);
+            self.notice = None;
+            self.action_error = None;
+            self.start_from_queue();
+        } else if self.visible_review != Some(self.review()) {
+            self.app.danger_confirmed = false;
+            self.action_error = Some(
+                self.tr(
+                    "Selection or mode changed. Review before starting.",
+                    "Изменился список или режим. Проверьте их перед запуском.",
+                )
+                .to_owned(),
+            );
+        }
+        cx.notify();
+    }
     pub fn poll(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
         let was_active = self.app.is_running()
             || self.app.total_size_calculating
             || self.app.batch_collecting.is_some()
             || self.app.batch_session.is_some();
+        let pending = (
+            self.app.items.len(),
+            self.app.total_size_calculating,
+            self.app.batch_collecting.is_some(),
+            self.app.selection_error.is_some(),
+        );
+        let checking = self.app.checking_retry();
+        let running = self.app.is_running();
         self.app.poll_events();
+        if checking && !self.app.checking_retry() {
+            if self.app.finished.is_some() {
+                self.notice = None;
+                self.action_error = self.app.report_status.clone();
+            } else if !self.app.items.is_empty() {
+                self.visible_review = None;
+                self.selected_index = Some(0);
+                self.action_error = None;
+            }
+            cx.notify();
+        }
+        if running && self.app.failure_report.is_some() {
+            self.report_rows = Self::index_report(&self.app);
+            self.report_scroll = gpui::UniformListScrollHandle::new();
+            self.visible_review = None;
+            self.selected_index = None;
+            self.path_detail = None;
+            self.open_select = None;
+            cx.notify();
+        }
         self.app.poll_batch_collection();
+        let displayed_count = self.app.items.len();
         self.app.poll_batch_session();
+        if !pending.3 && self.app.selection_error.is_some() {
+            self.visible_review = None;
+            self.choose_mode = false;
+            self.path_detail = None;
+            if self.manual.open {
+                self.close_manual(window, cx);
+            }
+            self.focus.focus(window);
+        }
+        if displayed_count > 0 && self.app.items.len() > displayed_count {
+            self.app.selection_changed = true;
+            self.app.danger_confirmed = false;
+        }
         if self.app.total_size_calculating && self.app.total_size.lock().is_ok_and(|s| s.is_some())
         {
             self.app.total_size_calculating = false;
+        }
+        if self
+            .selected_index
+            .is_none_or(|i| i >= self.app.items.len())
+            && !self.app.items.is_empty()
+        {
+            self.selected_index = Some(0);
         }
         if self.close_after_stop && !self.app.is_running() {
             window.remove_window();
             return false;
         }
+        if self.close_prompt && !self.app.is_running() {
+            self.close_prompt = false;
+            self.focus.focus(window);
+            cx.notify();
+        }
+        // A pending queue has no progress/taskbar counts to aggregate. Polling
+        // size estimates or Explorer arrivals must not traverse all items.
+        if !self.app.is_running() && self.app.finished.is_none() {
+            if pending
+                != (
+                    self.app.items.len(),
+                    self.app.total_size_calculating,
+                    self.app.batch_collecting.is_some(),
+                    self.app.selection_error.is_some(),
+                )
+            {
+                cx.notify();
+            }
+            return true;
+        }
+        // No O(n) scan or redraw on idle and retained result screens.
+        if !was_active
+            && (self.app.finished_at == self.retained_failure
+                || !self.app.settings.auto_close
+                || self.app.dry_run
+                || self.app.screen == Screen::Settings)
+        {
+            return true;
+        }
         let counts = self.app.status_counts();
+        if !self.app.is_running() && (counts.failed > 0 || counts.pending > 0 || counts.running > 0)
+        {
+            self.retained_failure = self.app.finished_at;
+        }
         if should_auto_close(&self.app, &counts)
             && self
                 .app
@@ -172,12 +436,22 @@ impl ZapRootView {
             || self.app.batch_session.is_some();
         #[cfg(windows)]
         if was_active || now_active {
-            let total = self.app.items.len().max(1);
-            let frac = self
-                .app
-                .progress_fraction()
-                .unwrap_or(counts.done as f32 / total as f32);
-            self.app.update_taskbar(frac, &counts);
+            if self.app.is_running() {
+                let total = self.app.items.len().max(1);
+                let progress = self
+                    .app
+                    .progress_fraction()
+                    .unwrap_or(counts.done as f32 / total as f32);
+                self.app.update_taskbar(progress, &counts);
+            } else {
+                // A user stop is not a failed deletion on the Windows taskbar.
+                let mut shown = counts;
+                if shown.failed > 0 {
+                    shown.failed=self.app.items.iter().filter(|i|matches!(&i.state,
+                        crate::app::ItemState::Failed(error) if !crate::gpui_ui::controls::outcome::cancelled(error))).count();
+                }
+                self.app.update_taskbar(0., &shown);
+            }
         }
         if (was_active || now_active)
             && self.last_poll_notify.elapsed() >= Duration::from_millis(33)
@@ -188,7 +462,162 @@ impl ZapRootView {
         true
     }
 
-    pub fn pick_paths(&mut self, folders: bool, cx: &mut Context<Self>) {
+    pub fn mode(&self) -> Mode {
+        Mode::from_flags(self.app.dry_run, self.app.recycle, self.app.shred)
+    }
+
+    fn mode_label(&self, mode: Mode) -> &'static str {
+        match mode {
+            Mode::Preview => self.tr("Preview", "Проверка"),
+            Mode::Recycle => self.tr("Recycle Bin", "В корзину"),
+            Mode::Delete => self.tr("Permanent delete", "Удалить навсегда"),
+            Mode::Shred => self.tr("Overwrite & delete", "Затереть навсегда"),
+        }
+    }
+
+    pub fn mode_control(&self, _: &Theme, cx: &mut Context<Self>) -> Button {
+        let mode = self.mode_label(self.mode());
+        Button::new(
+            "choose-mode",
+            if self.app.report_locked() {
+                mode.to_owned()
+            } else if self.app.preview_locked {
+                self.tr("Preview locked", "Только проверка").to_owned()
+            } else {
+                format!("{mode}   ▾")
+            },
+        )
+        .icon(if self.app.dry_run {
+            "icons/eye.svg"
+        } else if self.app.recycle {
+            "icons/folder.svg"
+        } else if self.app.shred {
+            "icons/flame.svg"
+        } else {
+            "icons/trash.svg"
+        })
+        .compact(true)
+        .disabled(self.app.preview_locked || self.app.report_locked() || self.app.is_running())
+        .on_click(cx.listener(|this, _, window, cx| {
+            this.focus.focus(window);
+            this.sheet_scroll = ScrollHandle::new();
+            this.choose_mode = true;
+            cx.notify();
+        }))
+    }
+
+    pub fn show_settings(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.selection_blocked()
+            && !self.app.is_running()
+            && !self.app.report_locked()
+            && self.app.failure_report.is_none()
+            && !self.manual.open
+            && !self.choose_mode
+            && self.path_detail.is_none()
+            && self.app.screen != Screen::Settings
+            && !self.close_prompt
+            && !self.close_after_stop
+        {
+            self.focus.focus(window);
+            self.open_select = None;
+            self.settings_tab = 0;
+            self.settings_scroll = ScrollHandle::new();
+            self.settings_retry_menu = None;
+            self.app.open_settings();
+            cx.notify();
+        }
+    }
+
+    fn on_details(&mut self, _: &Details, window: &mut Window, cx: &mut Context<Self>) {
+        if self.app.failure_report.is_some() {
+            self.open_report_entry(window, cx);
+        } else {
+            self.show_path(window, cx);
+        }
+    }
+
+    fn on_report_prev(&mut self, _: &ReportPrev, window: &mut Window, cx: &mut Context<Self>) {
+        self.change_report_group(-1, window, cx);
+    }
+    fn on_report_next(&mut self, _: &ReportNext, window: &mut Window, cx: &mut Context<Self>) {
+        self.change_report_group(1, window, cx);
+    }
+    fn on_report_copy(&mut self, _: &ReportCopy, _: &mut Window, cx: &mut Context<Self>) {
+        self.copy_report_selection(cx);
+    }
+    fn on_report_open(&mut self, _: &ReportOpen, window: &mut Window, cx: &mut Context<Self>) {
+        if self.focus.is_focused(window) && self.open_select.is_none() {
+            self.open_report_entry(window, cx);
+        }
+    }
+
+    pub fn show_path(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.current_screen() != AppScreen::Queue {
+            return;
+        }
+        if let Some(path) = self.selected_index.and_then(|i| self.app.items.get(i)) {
+            self.path_scroll = ScrollHandle::new();
+            self.path_copyable = path.path.to_str().is_some();
+            self.path_detail = Some(path.path.display().to_string());
+            self.path_copied = false;
+            self.focus.focus(window);
+            cx.notify();
+        }
+    }
+
+    fn turn_page(&mut self, down: bool, cx: &mut Context<Self>) {
+        let handle = if self.manual.open || self.path_detail.is_some() {
+            &self.path_scroll
+        } else if self.choose_mode {
+            &self.sheet_scroll
+        } else if self.close_prompt || self.close_after_stop {
+            return;
+        } else {
+            match self.current_screen() {
+                AppScreen::Settings => &self.settings_scroll,
+                AppScreen::Done | AppScreen::Processing | AppScreen::WorkerReport => {
+                    &self.result_scroll
+                }
+                AppScreen::Queue => &self.review_scroll,
+                AppScreen::Idle => return,
+            }
+        };
+        let mut offset = handle.offset();
+        let step = (handle.bounds().size.height - px(40.)).max(px(20.));
+        offset.y = if down {
+            (offset.y - step).max(-handle.max_offset().height)
+        } else {
+            (offset.y + step).min(px(0.))
+        };
+        handle.set_offset(offset);
+        self.open_select = None;
+        cx.notify();
+    }
+    fn on_page_up(&mut self, _: &PageUp, _: &mut Window, cx: &mut Context<Self>) {
+        self.turn_page(false, cx);
+    }
+    fn on_page_down(&mut self, _: &PageDown, _: &mut Window, cx: &mut Context<Self>) {
+        self.turn_page(true, cx);
+    }
+    fn on_tab_next(&mut self, _: &TabNext, window: &mut Window, _: &mut Context<Self>) {
+        window.focus_next();
+    }
+
+    fn on_tab_prev(&mut self, _: &TabPrev, window: &mut Window, _: &mut Context<Self>) {
+        window.focus_prev();
+    }
+
+    pub fn pick_paths(&mut self, folders: bool, window: &mut Window, cx: &mut Context<Self>) {
+        if self.selection_blocked()
+            || self.manual.open
+            || self.app.report_locked()
+            || self.app.failure_report.is_some()
+            || self.app.is_running()
+            || self.app.batch_collecting.is_some()
+        {
+            return;
+        }
+        self.focus.focus(window);
         let result = cx.prompt_for_paths(gpui::PathPromptOptions {
             files: !folders,
             directories: folders,
@@ -198,10 +627,18 @@ impl ZapRootView {
         cx.spawn(async move |view, cx| {
             let Ok(result) = result.await else { return };
             let _ = view.update(cx, |this, cx| {
-                if this.app.is_running() {
+                if !matches!(this.current_screen(), AppScreen::Idle | AppScreen::Queue)
+                    || this.app.report_locked()
+                    || this.selection_blocked()
+                    || this.manual.open
+                    || this.choose_mode
+                    || this.path_detail.is_some()
+                    || this.app.batch_collecting.is_some()
+                {
                     return;
                 }
                 match result {
+                    Ok(Some(paths)) if !this.fits_queue(&paths) => this.refuse_addition(),
                     Ok(Some(paths)) => {
                         this.app.add_dropped_paths(paths);
                         if this.selected_index.is_none() && !this.app.items.is_empty() {
@@ -218,6 +655,16 @@ impl ZapRootView {
         .detach();
     }
 
+    pub fn save_setting(&mut self, update_menu: bool) {
+        let update_menu = update_menu || self.settings_retry_menu == Some(true);
+        self.app.save_settings_immediate(update_menu);
+        self.settings_retry_menu = self
+            .app
+            .settings_status
+            .as_ref()
+            .and_then(|(_, error)| error.then_some(update_menu));
+    }
+
     pub fn adjust_settings_threads(&mut self, delta: isize) {
         let n = parallelism::worker_count_for(
             self.app.settings_draft.threads,
@@ -226,7 +673,7 @@ impl ZapRootView {
         .saturating_add_signed(delta)
         .clamp(1, parallelism::MAX_WORKERS);
         self.app.settings_draft.threads = Some(n);
-        self.app.save_settings_immediate(false);
+        self.save_setting(false);
     }
 
     pub fn toggle_language(&mut self, idx: usize) {
@@ -236,7 +683,7 @@ impl ZapRootView {
             _ => Language::Russian,
         };
         self.open_select = None;
-        self.app.save_settings_immediate(true);
+        self.save_setting(true);
     }
 
     pub fn toggle_default_mode(&mut self, idx: usize) {
@@ -247,7 +694,7 @@ impl ZapRootView {
             _ => DefaultMode::Delete,
         };
         self.open_select = None;
-        self.app.save_settings_immediate(false);
+        self.save_setting(false);
     }
 
     pub fn toggle_menu_layout(&mut self) {
@@ -257,7 +704,7 @@ impl ZapRootView {
         } else {
             MenuLayout::Submenu
         };
-        self.app.save_settings_immediate(true);
+        self.save_setting(true);
     }
 
     fn close_or_prompt(&mut self, window: &mut Window) {
@@ -268,55 +715,129 @@ impl ZapRootView {
         }
     }
 
-    fn on_pick_files(&mut self, _: &PickFiles, _: &mut Window, cx: &mut Context<Self>) {
+    fn on_manual_path(&mut self, _: &ManualPath, window: &mut Window, cx: &mut Context<Self>) {
+        self.open_manual(false, window, cx);
+    }
+    fn on_paste_path(&mut self, _: &PastePath, window: &mut Window, cx: &mut Context<Self>) {
+        self.open_manual(true, window, cx);
+    }
+    fn on_pick_files(&mut self, _: &PickFiles, window: &mut Window, cx: &mut Context<Self>) {
         if !self.app.is_running() {
-            self.pick_paths(false, cx);
+            self.pick_paths(false, window, cx);
         }
     }
 
-    fn on_pick_folders(&mut self, _: &PickFolders, _: &mut Window, cx: &mut Context<Self>) {
+    fn on_pick_folders(&mut self, _: &PickFolders, window: &mut Window, cx: &mut Context<Self>) {
         if !self.app.is_running() {
-            self.pick_paths(true, cx);
+            self.pick_paths(true, window, cx);
         }
     }
 
-    fn on_cycle_mode(&mut self, _: &CycleMode, _: &mut Window, cx: &mut Context<Self>) {
-        self.app.cycle_mode();
-        cx.notify();
-    }
-
-    fn on_start_deletion(&mut self, _: &StartDeletion, _: &mut Window, cx: &mut Context<Self>) {
-        if self.current_screen() == AppScreen::Queue && self.can_start() {
-            self.app.start();
+    fn on_cycle_mode(&mut self, _: &CycleMode, window: &mut Window, cx: &mut Context<Self>) {
+        if matches!(self.current_screen(), AppScreen::Queue | AppScreen::Idle)
+            && !self.manual.open
+            && !self.app.preview_locked
+            && !self.app.report_locked()
+        {
+            self.sheet_scroll = ScrollHandle::new();
+            self.choose_mode = true;
+            self.focus.focus(window);
             cx.notify();
         }
     }
 
-    fn on_remove_selected(&mut self, _: &RemoveSelected, _: &mut Window, cx: &mut Context<Self>) {
-        if self.current_screen() == AppScreen::Queue {
-            if let Some(idx) = self.selected_index {
-                self.app.remove_item(idx);
-                if self.app.items.is_empty() {
-                    self.selected_index = None;
-                } else if idx >= self.app.items.len() {
-                    self.selected_index = Some(self.app.items.len() - 1);
-                }
-                cx.notify();
-            }
+    fn on_safe_start(&mut self, _: &SafeStart, window: &mut Window, cx: &mut Context<Self>) {
+        // Enter belongs to the tab-focused control, not to the queue under it.
+        if !self.app.report_locked() && self.review().enter_shortcut(self.focus.is_focused(window))
+        {
+            self.activate_review(window, cx);
         }
     }
 
-    fn on_select_prev(&mut self, _: &SelectPrev, _: &mut Window, cx: &mut Context<Self>) {
+    fn on_preview(&mut self, _: &Preview, window: &mut Window, cx: &mut Context<Self>) {
+        self.on_preview_click(window, cx);
+    }
+
+    pub fn on_preview_click(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.current_screen() == AppScreen::Queue
+            && !self.manual.open
+            && !self.selection_blocked()
+            && !self.app.report_locked()
+            && !self.app.is_running()
+            && self.app.batch_collecting.is_none()
+        {
+            self.app.dry_run = true;
+            self.app.danger_confirmed = false;
+            if self.can_start() {
+                self.focus.focus(window);
+                self.start_from_queue();
+            }
+            cx.notify();
+        }
+    }
+
+    fn on_start_deletion(
+        &mut self,
+        _: &StartDeletion,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.activate_review(window, cx);
+    }
+
+    pub fn remove_queue_item(&mut self, index: usize) {
+        if !self.verify_queue_click() || index >= self.app.items.len() {
+            return;
+        }
+        self.app.remove_item(index);
+        if self.app.items.is_empty() {
+            self.app.selection_changed = false;
+            self.notice = None;
+            self.action_error = None;
+        }
+        self.selected_index = crate::gpui_ui::controls::selected_after_removal(
+            self.app.items.len(),
+            self.selected_index,
+            index,
+        );
+    }
+
+    fn on_remove_selected(
+        &mut self,
+        _: &RemoveSelected,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(index) = self.selected_index {
+            self.focus.focus(window);
+            self.remove_queue_item(index);
+            cx.notify();
+        }
+    }
+
+    fn on_select_prev(&mut self, _: &SelectPrev, window: &mut Window, cx: &mut Context<Self>) {
+        if self.current_screen() == AppScreen::WorkerReport {
+            self.step_report(-1, window, cx);
+            return;
+        }
         if self.current_screen() == AppScreen::Queue && !self.app.items.is_empty() {
             self.selected_index = Some(match self.selected_index {
                 Some(i) if i > 0 => i - 1,
                 _ => 0,
             });
+            if let Some(ix) = self.selected_index {
+                self.queue_scroll
+                    .scroll_to_item(ix, gpui::ScrollStrategy::Center);
+            }
             cx.notify();
         }
     }
 
-    fn on_select_next(&mut self, _: &SelectNext, _: &mut Window, cx: &mut Context<Self>) {
+    fn on_select_next(&mut self, _: &SelectNext, window: &mut Window, cx: &mut Context<Self>) {
+        if self.current_screen() == AppScreen::WorkerReport {
+            self.step_report(1, window, cx);
+            return;
+        }
         if self.current_screen() == AppScreen::Queue && !self.app.items.is_empty() {
             let max = self.app.items.len() - 1;
             self.selected_index = Some(match self.selected_index {
@@ -324,41 +845,64 @@ impl ZapRootView {
                 Some(_) => max,
                 None => 0,
             });
+            if let Some(ix) = self.selected_index {
+                self.queue_scroll
+                    .scroll_to_item(ix, gpui::ScrollStrategy::Center);
+            }
             cx.notify();
         }
     }
 
-    fn on_open_settings(&mut self, _: &OpenSettings, _: &mut Window, cx: &mut Context<Self>) {
-        if !self.app.is_running() {
-            self.open_select = None;
-            self.app.open_settings();
-            cx.notify();
-        }
+    fn on_open_settings(&mut self, _: &OpenSettings, window: &mut Window, cx: &mut Context<Self>) {
+        self.show_settings(window, cx);
     }
 
-    fn on_toggle_pause(&mut self, _: &TogglePause, _: &mut Window, cx: &mut Context<Self>) {
-        if self.app.is_running() {
+    fn on_toggle_pause(&mut self, _: &TogglePause, window: &mut Window, cx: &mut Context<Self>) {
+        if self.focus.is_focused(window) && self.app.is_running() && !stop::is_stop_requested() {
             self.app.toggle_pause();
             cx.notify();
         }
     }
 
     fn on_escape_back(&mut self, _: &EscapeBack, window: &mut Window, cx: &mut Context<Self>) {
-        if self.open_select.is_some() {
+        self.focus.focus(window);
+        if self.selection_blocked()
+            && matches!(self.current_screen(), AppScreen::Idle | AppScreen::Queue)
+        {
+            self.reset_selection_issue(window, cx);
+            return;
+        }
+        if self.manual.open {
+            self.close_manual(window, cx);
+            return;
+        }
+        if self.path_detail.take().is_some() || std::mem::take(&mut self.choose_mode) {
+            cx.notify();
+            return;
+        }
+        if self.app.is_running() && !self.close_prompt {
+            stop::request_stop();
+        } else if self.open_select.is_some() {
             self.open_select = None;
         } else if self.close_prompt {
             self.close_prompt = false;
         } else {
             match self.current_screen() {
+                AppScreen::WorkerReport => self.close_report(window),
                 AppScreen::Settings => {
                     self.app.screen = Screen::Main;
                 }
                 AppScreen::Processing => {
                     stop::request_stop();
                 }
-                AppScreen::Queue | AppScreen::Done => {
+                AppScreen::Queue => {
+                    self.action_error = None;
+                    self.notice = None;
+                }
+                AppScreen::Done => {
                     self.app.clear_items();
                     self.selected_index = None;
+                    self.notice = None;
                     #[cfg(windows)]
                     self.app.update_taskbar(0.0, &self.app.status_counts());
                 }
@@ -368,6 +912,58 @@ impl ZapRootView {
             }
         }
         cx.notify();
+    }
+}
+
+impl ZapRootView {
+    pub(super) fn dialog_card(
+        &self,
+        theme: &Theme,
+        title: &'static str,
+        body: gpui::AnyElement,
+        cx: &mut Context<Self>,
+    ) -> gpui::AnyElement {
+        div()
+            .flex_1()
+            .min_h_0()
+            .flex()
+            .items_center()
+            .justify_center()
+            .p_5()
+            .child(
+                div()
+                    .w_full()
+                    .max_w(px(450.))
+                    .max_h(gpui::relative(1.))
+                    .id("sheet-scroll")
+                    .track_scroll(&self.sheet_scroll)
+                    .overflow_y_scroll()
+                    .rounded(px(16.))
+                    .bg(theme.bg_surface)
+                    .p_5()
+                    .flex()
+                    .flex_col()
+                    .gap_3()
+                    .child(
+                        div()
+                            .text_size(px(24.))
+                            .line_height(px(30.))
+                            .font_weight(gpui::FontWeight::SEMIBOLD)
+                            .child(title),
+                    )
+                    .child(body)
+                    .child(
+                        Button::new("close-overlay", self.tr("Close  ·  Esc", "Закрыть  ·  Esc"))
+                            .compact(true)
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.choose_mode = false;
+                                this.path_detail = None;
+                                this.focus.focus(window);
+                                cx.notify();
+                            })),
+                    ),
+            )
+            .into_any_element()
     }
 }
 
@@ -381,15 +977,106 @@ impl Render for ZapRootView {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = cx.global::<Theme>().clone();
         let screen = self.current_screen();
-        let key_ctx = match screen {
-            AppScreen::Idle => "ZapMain",
-            AppScreen::Queue => "ZapQueue",
-            AppScreen::Processing => "ZapProcessing",
-            AppScreen::Done => "ZapQueue",
-            AppScreen::Settings => "ZapSettings",
+        if screen == AppScreen::WorkerReport {
+            self.app.acknowledge_report();
+        }
+        let blocked =
+            self.selection_blocked() && matches!(screen, AppScreen::Idle | AppScreen::Queue);
+        let overlay = blocked
+            || self.manual.open
+            || self.close_after_stop
+            || self.close_prompt
+            || self.choose_mode
+            || self.path_detail.is_some();
+        self.visible_review = (!overlay && screen == AppScreen::Queue).then(|| self.review());
+        let key_ctx = if self.manual.open {
+            "ZapPath"
+        } else if screen == AppScreen::WorkerReport && self.path_detail.is_some() {
+            "ZapReportDetail"
+        } else if overlay {
+            "ZapOverlay"
+        } else {
+            match screen {
+                AppScreen::WorkerReport => "ZapReport",
+                AppScreen::Idle => "ZapMain",
+                AppScreen::Queue => "ZapQueue",
+                AppScreen::Processing => "ZapProcessing",
+                AppScreen::Done => "ZapDone",
+                AppScreen::Settings => "ZapSettings",
+            }
         };
 
-        let content = if self.close_after_stop {
+        let content = if blocked {
+            let partial = self.app.selection_error.is_some();
+            let caption = if partial {
+                self.tr("Selection unavailable", "Список не получен")
+            } else {
+                self.tr("Nothing was added", "Ничего не добавлено")
+            };
+            let message = self.app.selection_error.clone().unwrap_or_else(|| self.tr(
+                "Choose fewer or shorter paths (up to 4,096 paths and 8 MiB in total). Check for invalid names. Your queue has not changed.",
+                "Проверьте имена и длину путей. Лимит очереди: 4096 путей, до 8 МиБ суммарно. Прежний список не изменён."
+            ).to_owned());
+            div()
+                .id("blocked-selection")
+                .flex_1()
+                .min_h_0()
+                .overflow_y_scroll()
+                .p_5()
+                .flex()
+                .items_center()
+                .justify_center()
+                .child(
+                    div()
+                        .w_full()
+                        .max_w(px(450.))
+                        .rounded(theme.radius_lg)
+                        .bg(theme.bg_surface)
+                        .p_5()
+                        .flex()
+                        .flex_col()
+                        .gap_3()
+                        .child(
+                            div()
+                                .text_size(px(26.))
+                                .font_weight(gpui::FontWeight::BOLD)
+                                .child(caption),
+                        )
+                        .child(
+                            div()
+                                .min_h(px(if partial { 48. } else { 72. }))
+                                .line_height(px(22.))
+                                .text_size(px(14.))
+                                .text_color(theme.text_secondary)
+                                .child(message),
+                        )
+                        .when(partial, |el| {
+                            el.child(div().text_size(px(13.)).text_color(theme.danger).child(
+                                self.tr(
+                                    "Resetting this list will not delete any files.",
+                                    "При сбросе списка файлы не удаляются.",
+                                ),
+                            ))
+                        })
+                        .child(
+                            Button::new(
+                                "selection-reset",
+                                if partial {
+                                    self.tr("Discard list  ·  Esc", "Сбросить список  ·  Esc")
+                                } else {
+                                    self.tr("Return  ·  Esc", "Вернуться  ·  Esc")
+                                },
+                            )
+                            .variant(ButtonVariant::Primary)
+                            .on_click(cx.listener(
+                                |this, _, window, cx| {
+                                    this.reset_selection_issue(window, cx);
+                                },
+                            )),
+                        ),
+                )
+                .into_any_element()
+        } else if self.close_after_stop {
             div()
                 .flex_1()
                 .flex()
@@ -419,18 +1106,27 @@ impl Render for ZapRootView {
                         .text_size(px(14.))
                         .font_weight(gpui::FontWeight::SEMIBOLD)
                         .text_color(theme.text_primary)
-                        .child(
-                            self.tr("Deletion is still in progress", "Удаление ещё выполняется"),
-                        ),
+                        .child(if self.app.dry_run {
+                            self.tr("The preview is still running", "Проверка ещё выполняется")
+                        } else {
+                            self.tr(
+                                "Stop now? Completed changes will remain.",
+                                "Остановить? Уже выполненные действия сохранятся.",
+                            )
+                        }),
                 )
                 .child(
                     div()
+                        .w_full()
+                        .max_w(px(440.))
                         .flex()
                         .gap_2()
                         .child(
                             Button::new("prompt-return", self.tr("Return", "Вернуться"))
+                                .equal()
                                 .variant(ButtonVariant::Secondary)
-                                .on_click(cx.listener(|this, _, _, cx| {
+                                .on_click(cx.listener(|this, _, window, cx| {
+                                    this.focus.focus(window);
                                     this.close_prompt = false;
                                     cx.notify();
                                 })),
@@ -440,18 +1136,101 @@ impl Render for ZapRootView {
                                 "prompt-stop",
                                 self.tr("Stop and close", "Остановить и закрыть"),
                             )
-                            .variant(ButtonVariant::Danger)
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.close_prompt = false;
-                                this.close_after_stop = true;
-                                stop::request_stop();
-                                cx.notify();
-                            })),
+                            .equal()
+                            .variant(ButtonVariant::Primary)
+                            .on_click(cx.listener(
+                                |this, _, window, cx| {
+                                    this.focus.focus(window);
+                                    this.close_prompt = false;
+                                    this.close_after_stop = true;
+                                    stop::request_stop();
+                                    cx.notify();
+                                },
+                            )),
                         ),
                 )
                 .into_any_element()
+        } else if self.manual.open {
+            self.render_manual(&theme, cx)
+        } else if self.choose_mode {
+            let current = self.mode();
+            self.dialog_card(&theme, self.tr("Choose a mode", "Выберите режим"),
+                div().flex().flex_col().gap_2()
+                    .children(Mode::ALL.into_iter().map(|mode| {
+                        div().rounded(px(13.)).bg(if mode == current { theme.bg_active } else { theme.bg_hover })
+                            .flex().flex_col().gap_1().p_2()
+                            .child(Button::new(("mode-option", mode as usize),
+                                format!("{}{}", if mode == current { "✓  " } else { "" }, self.mode_label(mode)))
+                                .variant(ButtonVariant::Ghost).compact(true)
+                                .on_click(cx.listener(move |this, _, window, cx| {
+                                    if let Some(flags) = mode.choose(this.app.is_running(), this.app.preview_locked || this.app.report_locked()) {
+                                        (this.app.dry_run, this.app.recycle, this.app.shred) = flags;
+                                        this.app.danger_confirmed = false;
+                                    }
+                                    this.choose_mode = false;
+                                    this.focus.focus(window);
+                                    cx.notify();
+                                })))
+                            .child(div().px_3().text_size(px(12.)).text_color(theme.text_secondary)
+                                .child(match mode {
+                                    Mode::Preview => self.tr("Count items without deleting anything.", "Посчитать объекты, ничего не удаляя."),
+                                    Mode::Recycle => self.tr("Move items to the Windows Recycle Bin.", "Переместить объекты в корзину Windows."),
+                                    Mode::Delete => self.tr("Delete items without using the Recycle Bin.", "Удалить объекты, минуя корзину."),
+                                    Mode::Shred => self.tr("Overwrite and delete; secure SSD erasure is not guaranteed.", "Перезаписать и удалить; на SSD стирание не гарантируется."),
+                                }))
+                    })).into_any_element(), cx)
+        } else if screen == AppScreen::WorkerReport && self.path_detail.is_some() {
+            self.render_report_detail(&theme, cx)
+        } else if let Some(path) = self.path_detail.clone() {
+            self.dialog_card(
+                &theme,
+                self.tr("Full path", "Полный путь"),
+                div()
+                    .flex()
+                    .flex_col()
+                    .min_h_0()
+                    .gap_3()
+                    .child(
+                        div()
+                            .id("path-scroll")
+                            .track_scroll(&self.path_scroll)
+                            .max_h(px(230.))
+                            .overflow_y_scroll()
+                            .rounded(px(14.))
+                            .bg(theme.bg_active)
+                            .p_3()
+                            .font_family(theme.font_mono.clone())
+                            .text_size(px(13.))
+                            .child(full_path_display(&path)),
+                    )
+                    .child(
+                        Button::new(
+                            "copy-full-path",
+                            if !self.path_copyable {
+                                self.tr(
+                                    "Cannot copy this path losslessly",
+                                    "Нельзя скопировать без потерь",
+                                )
+                            } else if self.path_copied {
+                                self.tr("✓ Path copied", "✓ Путь скопирован")
+                            } else {
+                                self.tr("Copy full path", "Скопировать полный путь")
+                            },
+                        )
+                        .variant(ButtonVariant::Primary)
+                        .disabled(!self.path_copyable)
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            cx.write_to_clipboard(ClipboardItem::new_string(path.clone()));
+                            this.path_copied = true;
+                            cx.notify();
+                        })),
+                    )
+                    .into_any_element(),
+                cx,
+            )
         } else {
             match screen {
+                AppScreen::WorkerReport => self.render_worker_report(&theme, cx),
                 AppScreen::Idle => self.render_main(&theme, cx),
                 AppScreen::Queue => self.render_queue(&theme, cx),
                 AppScreen::Processing | AppScreen::Done => self.render_progress(&theme, cx),
@@ -470,26 +1249,48 @@ impl Render for ZapRootView {
             .font_family(theme.font_sans.clone())
             .border_1()
             .border_color(theme.border_subtle)
+            .on_action(cx.listener(Self::on_manual_path))
+            .on_action(cx.listener(Self::on_paste_path))
             .on_action(cx.listener(Self::on_pick_files))
             .on_action(cx.listener(Self::on_pick_folders))
             .on_action(cx.listener(Self::on_cycle_mode))
             .on_action(cx.listener(Self::on_start_deletion))
+            .on_action(cx.listener(Self::on_safe_start))
+            .on_action(cx.listener(Self::on_preview))
             .on_action(cx.listener(Self::on_remove_selected))
             .on_action(cx.listener(Self::on_select_prev))
             .on_action(cx.listener(Self::on_select_next))
             .on_action(cx.listener(Self::on_open_settings))
             .on_action(cx.listener(Self::on_toggle_pause))
+            .on_action(cx.listener(Self::on_details))
+            .on_action(cx.listener(Self::on_report_prev))
+            .on_action(cx.listener(Self::on_report_next))
+            .on_action(cx.listener(Self::on_report_copy))
+            .on_action(cx.listener(Self::on_report_open))
+            .on_action(cx.listener(Self::on_page_up))
+            .on_action(cx.listener(Self::on_page_down))
+            .on_action(cx.listener(Self::on_tab_next))
+            .on_action(cx.listener(Self::on_tab_prev))
             .on_action(cx.listener(Self::on_escape_back))
-            .on_drag_move::<ExternalPaths>(cx.listener(|this, _, _, cx| {
-                if !this.app.is_running() && !this.drag_over {
-                    this.drag_over = true;
-                    cx.notify();
-                }
-            }))
-            .on_drop(cx.listener(|this, paths: &ExternalPaths, _, cx| {
-                this.drag_over = false;
-                if !this.app.is_running() {
-                    this.app.screen = Screen::Main;
+            .on_drop(cx.listener(|this, paths: &ExternalPaths, window, cx| {
+                if matches!(this.current_screen(), AppScreen::Idle | AppScreen::Queue)
+                    && !this.app.report_locked()
+                    && !this.selection_blocked()
+                    && this.app.batch_collecting.is_none()
+                    && !this.close_prompt
+                    && !this.close_after_stop
+                    && !this.manual.open
+                    && !this.choose_mode
+                    && this.path_detail.is_none()
+                {
+                    this.focus.focus(window);
+                    if !this.fits_queue(paths.paths()) {
+                        this.refuse_addition();
+                        cx.notify();
+                        return;
+                    }
+                    this.action_error = None;
+                    this.notice = None;
                     this.app.add_dropped_paths(paths.paths().to_vec());
                     if this.selected_index.is_none() && !this.app.items.is_empty() {
                         this.selected_index = Some(0);
@@ -498,7 +1299,38 @@ impl Render for ZapRootView {
                 }
             }))
             .child(render_titlebar(&theme))
-            .when(self.action_error.is_some(), |el| {
+            .when(!overlay && self.notice.is_some(), |el| {
+                el.child(
+                    div()
+                        .mx_4()
+                        .mt_2()
+                        .px_3()
+                        .py_2()
+                        .rounded(px(14.))
+                        .bg(theme.bg_surface)
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .gap_2()
+                        .child(
+                            div()
+                                .text_size(px(12.))
+                                .text_color(theme.success)
+                                .child(self.notice.clone().unwrap_or_default()),
+                        )
+                        .child(
+                            Button::new("dismiss-notice", self.tr("Dismiss", "Закрыть"))
+                                .compact(true)
+                                .variant(ButtonVariant::Ghost)
+                                .on_click(cx.listener(|this, _, window, cx| {
+                                    this.notice = None;
+                                    this.focus.focus(window);
+                                    cx.notify();
+                                })),
+                        ),
+                )
+            })
+            .when(!overlay && self.action_error.is_some(), |el| {
                 let message = self.action_error.clone().unwrap_or_default();
                 el.child(
                     div()
@@ -517,15 +1349,20 @@ impl Render for ZapRootView {
                         .child(
                             div()
                                 .flex_1()
+                                .min_w_0()
+                                .id("action-error-scroll")
+                                .max_h(px(64.))
+                                .overflow_y_scroll()
                                 .text_size(px(12.))
                                 .text_color(theme.danger)
-                                .child(message),
+                                .child(full_path_display(&message)),
                         )
                         .child(
                             Button::new("dismiss-action-error", self.tr("Dismiss", "Закрыть"))
                                 .variant(ButtonVariant::Ghost)
                                 .compact(true)
-                                .on_click(cx.listener(|this, _, _, cx| {
+                                .on_click(cx.listener(|this, _, window, cx| {
+                                    this.focus.focus(window);
                                     this.action_error = None;
                                     cx.notify();
                                 })),

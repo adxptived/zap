@@ -1,4 +1,4 @@
-//! Window configuration and custom Stealth Mono titlebar.
+//! Window configuration and custom Zap titlebar.
 
 use gpui::{
     div, prelude::*, px, size, svg, App, Bounds, SharedString, TitlebarOptions, WindowBounds,
@@ -7,10 +7,10 @@ use gpui::{
 
 use super::theme::Theme;
 
-pub const INITIAL_WIDTH: f32 = 440.0;
-pub const INITIAL_HEIGHT: f32 = 520.0;
-pub const MIN_WIDTH: f32 = 440.0;
-pub const MIN_HEIGHT: f32 = 420.0;
+pub const INITIAL_WIDTH: f32 = 530.0;
+pub const INITIAL_HEIGHT: f32 = 680.0;
+pub const MIN_WIDTH: f32 = 530.0;
+pub const MIN_HEIGHT: f32 = 600.0;
 
 pub fn window_options(cx: &mut App) -> WindowOptions {
     let bounds = Bounds::centered(None, size(px(INITIAL_WIDTH), px(INITIAL_HEIGHT)), cx);
@@ -34,13 +34,12 @@ pub fn render_titlebar(theme: &Theme) -> impl IntoElement {
         .flex()
         .items_center()
         .justify_between()
-        .px_3()
+        .flex_none()
         .bg(theme.bg_base)
-        .border_b_1()
-        .border_color(theme.border_subtle)
         .child(
             div()
                 .id("titlebar-drag")
+                .pl_3()
                 .window_control_area(WindowControlArea::Drag)
                 .flex_1()
                 .h_full()
@@ -48,10 +47,19 @@ pub fn render_titlebar(theme: &Theme) -> impl IntoElement {
                 .items_center()
                 .gap_2()
                 .child(
-                    svg()
-                        .path("icons/zap.svg")
-                        .size(px(14.))
-                        .text_color(theme.text_primary),
+                    div()
+                        .size(px(20.))
+                        .rounded(px(6.))
+                        .bg(theme.accent_bg)
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .child(
+                            svg()
+                                .path("icons/zap.svg")
+                                .size(px(14.))
+                                .text_color(theme.accent_fg),
+                        ),
                 )
                 .child(
                     div()
@@ -65,43 +73,38 @@ pub fn render_titlebar(theme: &Theme) -> impl IntoElement {
             div()
                 .flex()
                 .items_center()
-                .gap_1()
+                .h_full()
                 .child(
                     div()
                         .id("titlebar-min")
                         .window_control_area(WindowControlArea::Min)
-                        .size(px(26.))
-                        .rounded(theme.radius_sm)
+                        .w(px(46.))
+                        .h_full()
                         .flex()
                         .items_center()
                         .justify_center()
-                        .cursor_pointer()
                         .hover(|s| s.bg(theme.bg_hover))
                         .active(|s| s.bg(theme.bg_active))
-                        .child(
-                            svg()
-                                .path("icons/minimize.svg")
-                                .size(px(13.))
-                                .text_color(theme.text_secondary),
-                        ),
+                        .child(div().w(px(10.)).h(px(1.)).bg(theme.text_primary)),
                 )
                 .child(
                     div()
                         .id("titlebar-close")
+                        .group("caption-close")
                         .window_control_area(WindowControlArea::Close)
-                        .size(px(26.))
-                        .rounded(theme.radius_sm)
+                        .w(px(46.))
+                        .h_full()
                         .flex()
                         .items_center()
                         .justify_center()
-                        .cursor_pointer()
-                        .hover(|s| s.bg(theme.danger_soft))
-                        .active(|s| s.bg(theme.danger))
+                        .hover(|s| s.bg(gpui::rgb(0xc42b1c)).text_color(gpui::white()))
+                        .active(|s| s.bg(gpui::rgb(0xa52316)).text_color(gpui::white()))
                         .child(
                             svg()
                                 .path("icons/x.svg")
-                                .size(px(13.))
-                                .text_color(theme.text_secondary),
+                                .size(px(18.))
+                                .text_color(theme.text_primary)
+                                .group_hover("caption-close", |s| s.text_color(gpui::white())),
                         ),
                 ),
         )

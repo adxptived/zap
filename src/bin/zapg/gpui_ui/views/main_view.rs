@@ -1,162 +1,166 @@
-use gpui::{div, prelude::*, px, svg, AnyElement, Context};
+use gpui::{div, prelude::*, px, svg, AnyElement, Context, FontWeight};
 use zap::parallelism;
 
-use crate::gpui_ui::components::{Button, ButtonVariant, KbdBadge};
+use crate::gpui_ui::components::{Button, ButtonVariant};
 use crate::gpui_ui::theme::Theme;
 use crate::gpui_ui::views::root::ZapRootView;
 
 impl ZapRootView {
     pub fn render_main(&self, theme: &Theme, cx: &mut Context<Self>) -> AnyElement {
-        let (mode_name, mode_icon, mode_desc, irreversible) = if self.app.recycle {
-            (
-                self.tr("Recycle Bin", "В корзину"),
-                "icons/trash.svg",
-                self.tr(
-                    "Items will be moved to the Windows Recycle Bin.",
-                    "Объекты будут перемещены в корзину Windows.",
-                ),
-                false,
+        let collecting = self.app.batch_collecting.is_some();
+        let drag_color = theme.bg_active;
+        let workers = parallelism::worker_count_for(self.app.parsed_threads(), self.app.impact);
+        let mut illustration = div().relative().flex_none().w(px(120.)).h(px(86.));
+        for (path, color) in [
+            ("icons/drop-back.svg", theme.success),
+            ("icons/drop-paper.svg", theme.bg_surface),
+            ("icons/drop-lines.svg", theme.text_secondary),
+            ("icons/drop-front.svg", theme.accent_bg),
+            ("icons/drop-mark.svg", theme.accent_fg),
+        ] {
+            illustration = illustration.child(
+                svg()
+                    .path(path)
+                    .absolute()
+                    .top_0()
+                    .left_0()
+                    .size_full()
+                    .text_color(color),
+            );
+        }
+        let operation = if self.app.preview_locked {
+            self.tr("Preview only", "Только проверка")
+        } else {
+            self.tr("New operation", "Новая операция")
+        };
+        let effect = if self.app.dry_run {
+            self.tr("Files stay in place.", "Файлы останутся на месте.")
+        } else if self.app.recycle {
+            self.tr(
+                "Move to the Windows Recycle Bin.",
+                "Перемещение в корзину Windows.",
             )
         } else if self.app.shred {
-            (
-                self.tr("Shred", "Затирание"),
-                "icons/flame.svg",
-                self.tr(
-                    "Files will be overwritten and permanently erased.",
-                    "Файлы будут перезаписаны и удалены безвозвратно.",
-                ),
-                true,
+            self.tr(
+                "Overwrite, then delete. Not guaranteed on SSDs.",
+                "Перезапись и удаление. На SSD без гарантии.",
             )
         } else {
-            (
-                self.tr("Quick delete", "Быстрое удаление"),
-                "icons/zap.svg",
-                self.tr(
-                    "Items will be permanently deleted without Recycle Bin.",
-                    "Объекты будут удалены навсегда минуя корзину.",
-                ),
-                true,
+            self.tr(
+                "Permanent removal, bypassing the Recycle Bin.",
+                "Безвозвратное удаление в обход корзины.",
             )
         };
-
-        let workers = parallelism::worker_count_for(self.app.parsed_threads(), self.app.impact);
-
-        let drop_border = if self.drag_over {
-            theme.border_strong
-        } else {
-            theme.border_subtle
-        };
-        let drop_bg = if self.drag_over {
-            theme.bg_hover
-        } else {
-            theme.bg_surface
-        };
-
         div()
+            .id("home-scroll")
+            .overflow_y_scroll()
             .flex_1()
+            .min_h_0()
             .flex()
             .flex_col()
-            .justify_between()
-            .p_4()
-            .gap_3()
-            // Top bar: header + Settings button
+            .px_6()
+            .pt_4()
+            .pb_4()
+            .gap_4()
             .child(
                 div()
+                    .flex_none()
                     .flex()
                     .items_center()
                     .justify_between()
+                    .gap_2()
                     .child(
                         div()
-                            .flex()
-                            .flex_col()
-                            .gap(px(2.))
-                            .child(
-                                div()
-                                    .text_size(px(16.))
-                                    .font_weight(gpui::FontWeight::SEMIBOLD)
-                                    .text_color(theme.text_primary)
-                                    .child(self.tr("Drop targets", "Перетащите объекты")),
-                            )
-                            .child(div().text_size(px(12.)).text_color(theme.text_muted).child(
-                                self.tr(
-                                    "Files or folders to remove",
-                                    "Файлы или папки для удаления",
-                                ),
-                            )),
+                            .text_size(px(26.))
+                            .line_height(px(32.))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .child(operation),
                     )
                     .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .gap(px(6.))
-                            .child(KbdBadge::new("Ctrl+,"))
-                            .child(
-                                Button::new("open-settings", "")
-                                    .variant(ButtonVariant::Secondary)
-                                    .icon("icons/settings.svg")
-                                    .compact(true)
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        this.open_select = None;
-                                        this.app.open_settings();
-                                        cx.notify();
-                                    })),
+                        Button::new("open-settings", self.tr("Settings", "Настройки"))
+                            .compact(true)
+                            .variant(ButtonVariant::Ghost)
+                            .icon("icons/settings.svg")
+                            .on_click(
+                                cx.listener(|this, _, window, cx| this.show_settings(window, cx)),
                             ),
                     ),
             )
-            // Center drop zone
             .child(
                 div()
                     .flex_1()
-                    .rounded(theme.radius_lg)
-                    .border_1()
-                    .border_dashed()
-                    .border_color(drop_border)
-                    .bg(drop_bg)
+                    .min_h(px(296.))
                     .flex()
                     .flex_col()
                     .items_center()
                     .justify_center()
-                    .p_5()
-                    .gap_4()
-                    .child(
-                        div()
-                            .size(px(40.))
-                            .rounded(theme.radius_md)
-                            .bg(theme.bg_base)
-                            .border_1()
-                            .border_color(theme.border_subtle)
-                            .flex()
-                            .items_center()
-                            .justify_center()
-                            .child(svg().path(mode_icon).size(px(18.)).text_color(
-                                if irreversible {
-                                    theme.danger
-                                } else {
-                                    theme.text_primary
-                                },
-                            )),
-                    )
+                    .gap(px(14.))
+                    .px_6()
+                    .py_4()
+                    .rounded(px(18.))
+                    .border_1()
+                    .border_color(theme.border_subtle)
+                    .bg(theme.bg_surface)
+                    .id("drop-surface")
+                    .drag_over::<gpui::ExternalPaths>(move |style, _, _, _| style.bg(drag_color))
+                    .child(illustration)
                     .child(
                         div()
                             .flex()
                             .flex_col()
                             .items_center()
-                            .gap(px(4.))
+                            .gap_1()
                             .child(
                                 div()
-                                    .text_size(px(13.))
-                                    .font_weight(gpui::FontWeight::MEDIUM)
-                                    .text_color(theme.text_primary)
-                                    .child(self.tr(
-                                        "Drop files or folders here",
-                                        "Перетащите сюда файлы или папки",
-                                    )),
+                                    .text_size(px(19.))
+                                    .line_height(px(26.))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .child(if collecting {
+                                        self.tr(
+                                            "Reading Explorer selection…",
+                                            "Читаем выделение Проводника…",
+                                        )
+                                    } else {
+                                        self.tr(
+                                            "Drop files or folders here",
+                                            "Перетащите файлы или папки",
+                                        )
+                                    }),
                             )
                             .child(
                                 div()
-                                    .text_size(px(12.))
+                                    .text_size(px(13.))
                                     .text_color(theme.text_secondary)
-                                    .child(mode_desc),
+                                    .child(self.tr(
+                                        "You can review everything before starting.",
+                                        "До запуска можно проверить весь список.",
+                                    )),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .gap_2()
+                            .mt_1()
+                            .child(
+                                Button::new("pick-files", self.tr("Choose files", "Выбрать файлы"))
+                                    .icon("icons/files.svg")
+                                    .variant(ButtonVariant::Primary)
+                                    .disabled(collecting)
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        this.pick_paths(false, window, cx)
+                                    })),
+                            )
+                            .child(
+                                Button::new(
+                                    "pick-folders",
+                                    self.tr("Choose folders", "Выбрать папки"),
+                                )
+                                .icon("icons/folder.svg")
+                                .disabled(collecting)
+                                .on_click(cx.listener(
+                                    |this, _, window, cx| this.pick_paths(true, window, cx),
+                                )),
                             ),
                     )
                     .child(
@@ -165,100 +169,90 @@ impl ZapRootView {
                             .items_center()
                             .gap_2()
                             .child(
-                                Button::new("pick-files", self.tr("Choose files", "Выбрать файлы"))
-                                    .variant(ButtonVariant::Primary)
-                                    .icon("icons/file.svg")
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        this.pick_paths(false, cx);
-                                    })),
+                                Button::new(
+                                    "home-manual",
+                                    self.tr("Type path · Ctrl+L", "Ввести путь · Ctrl+L"),
+                                )
+                                .icon("icons/path.svg")
+                                .compact(true)
+                                .variant(ButtonVariant::Ghost)
+                                .disabled(collecting)
+                                .on_click(cx.listener(
+                                    |this, _, window, cx| this.open_manual(false, window, cx),
+                                )),
                             )
+                            .child(div().h(px(14.)).w(px(1.)).bg(theme.border_subtle))
                             .child(
                                 Button::new(
-                                    "pick-folders",
-                                    self.tr("Choose folders", "Выбрать папки"),
+                                    "home-paste",
+                                    self.tr("Paste · Ctrl+V", "Вставить · Ctrl+V"),
                                 )
-                                .variant(ButtonVariant::Secondary)
-                                .icon("icons/folder.svg")
+                                .icon("icons/clipboard.svg")
+                                .compact(true)
+                                .variant(ButtonVariant::Ghost)
+                                .disabled(collecting)
                                 .on_click(cx.listener(
-                                    |this, _, _, cx| {
-                                        this.pick_paths(true, cx);
-                                    },
+                                    |this, _, window, cx| this.open_manual(true, window, cx),
                                 )),
                             ),
                     ),
             )
-            // Bottom status bar (replaces Close button)
             .child(
                 div()
-                    .pt_2()
-                    .border_t_1()
-                    .border_color(theme.border_subtle)
+                    .flex_none()
                     .flex()
                     .items_center()
                     .justify_between()
+                    .gap_2()
                     .child(
                         div()
-                            .id("mode-badge")
-                            .px(px(8.))
-                            .py(px(4.))
-                            .rounded(theme.radius_sm)
-                            .bg(if irreversible {
-                                theme.danger_soft
-                            } else {
-                                theme.bg_surface
-                            })
-                            .border_1()
-                            .border_color(if irreversible {
-                                theme.danger.opacity(0.35)
-                            } else {
-                                theme.border_subtle
-                            })
+                            .flex_1()
+                            .min_w_0()
                             .flex()
-                            .items_center()
-                            .gap(px(6.))
-                            .cursor_pointer()
-                            .hover(|s| s.border_color(theme.border_strong))
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.app.cycle_mode();
-                                cx.notify();
-                            }))
-                            .child(div().size(px(6.)).rounded_full().bg(if irreversible {
-                                theme.danger
-                            } else {
-                                theme.text_secondary
-                            }))
+                            .flex_col()
+                            .gap_1()
+                            .child(
+                                div()
+                                    .text_size(px(14.))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .child(self.tr("Mode", "Режим")),
+                            )
                             .child(
                                 div()
                                     .text_size(px(12.))
-                                    .font_weight(gpui::FontWeight::MEDIUM)
-                                    .text_color(if irreversible {
-                                        theme.danger
-                                    } else {
-                                        theme.text_primary
-                                    })
-                                    .child(mode_name),
-                            )
-                            .child(KbdBadge::new("M")),
+                                    .line_height(px(18.))
+                                    .text_color(theme.text_secondary)
+                                    .child(effect),
+                            ),
                     )
-                    .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .gap(px(8.))
-                            .font_family(theme.font_mono.clone())
-                            .text_size(px(11.))
-                            .text_color(theme.text_muted)
-                            .child(format!(
-                                "{} {} · {}",
-                                workers,
-                                self.tr("thr", "пот."),
-                                if self.app.no_journal {
-                                    self.tr("no log", "без журн.")
-                                } else {
-                                    self.tr("journal", "журнал")
-                                }
-                            )),
-                    ),
+                    .child(self.mode_control(theme, cx)),
+            )
+            .child(
+                div()
+                    .flex_none()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap_2()
+                    .flex_wrap()
+                    .border_t_1()
+                    .border_color(theme.border_subtle)
+                    .pt_3()
+                    .text_size(px(11.5))
+                    .text_color(theme.text_muted)
+                    .child(format!(
+                        "{}: {workers}  ·  {}",
+                        self.tr("Workers", "Потоки"),
+                        if self.app.no_journal {
+                            self.tr("No journal", "Без журнала")
+                        } else {
+                            self.tr("Journal on", "Журнал включён")
+                        }
+                    ))
+                    .child(self.tr(
+                        "Ctrl+O  Files    ·    Ctrl+Shift+O  Folders",
+                        "Ctrl+O  Файлы    ·    Ctrl+Shift+O  Папки",
+                    )),
             )
             .into_any_element()
     }

@@ -3,7 +3,7 @@ name = "zap"
 autobins = false
 version = "1.4.0"
 edition = "2021"
-rust-version = "1.87"
+rust-version = "1.89"
 description = "Fast Windows deletion app: parallel scan, multi-threaded delete, and Explorer integration."
 license = "Apache-2.0"
 repository = "https://github.com/adxptived/zap"
@@ -35,7 +35,8 @@ default-members = [".", "src/bin/zapg", "src/shell_ext"]
 resolver = "2"
 
 [dependencies]
-jwalk = "0.8"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
 indicatif = "0.17"
 owo-colors = "4"
 rayon = "1.10"
@@ -43,6 +44,8 @@ ctrlc = "3"
 glob = "0.3"
 humantime = "2"
 rand = "0.8"
+
+[dev-dependencies]
 crossbeam-channel = "0.5"
 
 [profile.release-optimized]

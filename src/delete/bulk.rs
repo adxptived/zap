@@ -395,7 +395,7 @@ fn delete_partitioned_files_windows(
 }
 
 /// Delete multiple top-level directories in bulk, sharing parent handle
-/// validation and a single `TreeDeleter` per parent directory on Windows.
+/// validation and progress while isolating failures per selected root.
 pub fn delete_partitioned_dirs_bulk(
     dirs: &[std::path::PathBuf],
     shred: bool,
@@ -445,20 +445,24 @@ pub fn delete_partitioned_dirs_bulk_with_progress(
     }
 }
 
+/// One sink for each selected directory, including directories discovered in a
+/// mixed selection. Sharing the sink by parent would associate failures with
+/// the wrong sibling under Rayon. Only the progress counter is shared.
 #[cfg(windows)]
-struct BulkDirSink {
-    errors: Mutex<Vec<(std::path::PathBuf, String)>>,
-}
-
-#[cfg(windows)]
-impl crate::tree_delete::FailureSink for BulkDirSink {
-    fn record(&self, path: &Path, err: &io::Error) {
-        if let Ok(mut guard) = self.errors.lock() {
-            if guard.len() < 64 {
-                guard.push((path.to_path_buf(), err.to_string()));
-            }
-        }
-    }
+fn delete_dir_root(
+    parent: &crate::winapi::DirHandle,
+    path: &Path,
+    name: &[u16],
+    shred: bool,
+    impact: crate::parallelism::Impact,
+    removed: &AtomicU64,
+    progress: Option<&(dyn Fn(u64) + Sync)>,
+) -> io::Result<()> {
+    let failures = Mutex::new(super::report::FailureReport::default());
+    let deleter = crate::tree_delete::TreeDeleter::new(shred, impact, &failures, removed, progress);
+    let result = deleter.delete_child_dir(parent, path, name);
+    let report = super::report::lock_failures(&failures);
+    report.root_result(result)
 }
 
 #[cfg(windows)]
@@ -526,21 +530,14 @@ fn delete_partitioned_dirs_windows(
 
         let skip_child_check =
             allow_dangerous || crate::protect::children_cannot_be_protected(&canonical_parent);
-        let sink = BulkDirSink {
-            errors: Mutex::new(Vec::new()),
-        };
+        let removed = AtomicU64::new(0);
         let group_base = base_removed.load(Ordering::Relaxed);
         let wrapped_progress = |done: u64| {
             if let Some(cb) = progress {
                 cb(group_base.saturating_add(done));
             }
         };
-        let deleter = crate::tree_delete::TreeDeleter::new(
-            shred,
-            impact,
-            &sink,
-            progress.map(|_| &wrapped_progress as &(dyn Fn(u64) + Sync)),
-        );
+        let progress_cb = progress.map(|_| &wrapped_progress as &(dyn Fn(u64) + Sync));
 
         let delete_one_dir = |dir: &std::path::PathBuf| {
             let Some(name) = dir.file_name() else {
@@ -566,7 +563,15 @@ fn delete_partitioned_dirs_windows(
                 }
             }
             let res = crate::winapi::with_wide_stack(name, false, |name_w| {
-                deleter.delete_child_dir(&dir_handle, dir, name_w)
+                delete_dir_root(
+                    &dir_handle,
+                    dir,
+                    name_w,
+                    shred,
+                    impact,
+                    &removed,
+                    progress_cb,
+                )
             });
             if let Err(err) = res {
                 if let Ok(mut guard) = errors.lock() {
@@ -582,7 +587,7 @@ fn delete_partitioned_dirs_windows(
                 delete_one_dir(dir);
             }
         }
-        let group_total = deleter.removed.load(Ordering::Relaxed);
+        let group_total = removed.load(Ordering::Relaxed);
         let total_now = base_removed
             .fetch_add(group_total, Ordering::Relaxed)
             .saturating_add(group_total);
@@ -707,10 +712,8 @@ fn delete_roots_bulk_windows(
             continue;
         };
 
-        let sink = BulkDirSink {
-            errors: Mutex::new(Vec::new()),
-        };
-        let deleter = crate::tree_delete::TreeDeleter::new(false, impact, &sink, None);
+        let remover = crate::tree_delete::EntryRemover::new(impact, false);
+        let removed = AtomicU64::new(0);
 
         let delete_one = |path: &std::path::PathBuf| -> io::Result<()> {
             let Some(name) = path.file_name() else {
@@ -720,10 +723,10 @@ fn delete_roots_bulk_windows(
                 ));
             };
             crate::winapi::with_wide_stack(name, false, |name_w| {
-                match deleter.unlink_any(&dir_handle, name_w) {
+                match remover.unlink_any(&dir_handle, name_w) {
                     Ok(()) => Ok(()),
                     Err(err) if err.kind() == io::ErrorKind::DirectoryNotEmpty => {
-                        deleter.delete_child_dir(&dir_handle, path, name_w)
+                        delete_dir_root(&dir_handle, path, name_w, false, impact, &removed, None)
                     }
                     Err(err) => Err(err),
                 }

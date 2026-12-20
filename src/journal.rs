@@ -15,7 +15,7 @@ use std::fs::{self, File, OpenOptions};
 use std::io::{self, BufWriter, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::sync::{LazyLock, Mutex};
-use std::time::{Duration, SystemTime};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 static JOURNAL_MUTEX: LazyLock<Mutex<()>> = LazyLock::new(|| Mutex::new(()));
 
@@ -43,6 +43,28 @@ impl JournalAction {
 /// Per-path outcome of a run: `None` means success, `Some(msg)` a failure.
 pub type PathOutcome = (PathBuf, Option<String>);
 
+// Compatibility adapter for callers still supplying optional engine messages.
+pub const SKIPPED: &str = "skipped by filter or --only-empty";
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum OperationOutcome {
+    Completed,
+    Skipped,
+    Cancelled,
+    Failed,
+}
+
+impl OperationOutcome {
+    pub fn classify(message: Option<&str>) -> Self {
+        match message {
+            None => Self::Completed,
+            Some(SKIPPED) => Self::Skipped,
+            Some(msg) if crate::messages::is_cancelled(msg) => Self::Cancelled,
+            Some(_) => Self::Failed,
+        }
+    }
+}
+
 /// Directory for per-user zap data. Prefers the platform data dir and only
 /// falls back to the temp dir when no user profile is available.
 fn data_dir() -> PathBuf {
@@ -57,6 +79,76 @@ fn data_dir() -> PathBuf {
         return PathBuf::from(home).join(".local").join("share").join("zap");
     }
     std::env::temp_dir().join("zap")
+}
+
+fn ensure_plain_directory(path: &Path) -> io::Result<()> {
+    let metadata = fs::symlink_metadata(path)?;
+    if !metadata.is_dir() || metadata.file_type().is_symlink() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "journal directory is not a plain directory",
+        ));
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        if metadata.file_attributes() & 0x0400 != 0 {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "journal directory is a reparse point",
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn set_no_follow(options: &mut OpenOptions) {
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
+        options.custom_flags(FILE_FLAG_OPEN_REPARSE_POINT);
+    }
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        const O_NOFOLLOW: i32 = 0x20_000;
+        options.custom_flags(O_NOFOLLOW);
+    }
+    #[cfg(any(target_os = "macos", target_os = "ios"))]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        const O_NOFOLLOW: i32 = 0x100;
+        options.custom_flags(O_NOFOLLOW);
+    }
+}
+
+fn open_append(path: &Path) -> io::Result<File> {
+    let mut options = OpenOptions::new();
+    options.create(true).append(true);
+    set_no_follow(&mut options);
+    let file = options.open(path)?;
+    if !file.metadata()?.is_file() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "journal path is not a regular file",
+        ));
+    }
+    Ok(file)
+}
+
+fn open_read(path: &Path) -> io::Result<File> {
+    let mut options = OpenOptions::new();
+    options.read(true);
+    set_no_follow(&mut options);
+    let file = options.open(path)?;
+    if !file.metadata()?.is_file() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "journal path is not a regular file",
+        ));
+    }
+    Ok(file)
 }
 
 /// Where the journal is written. Public so the CLI can print it.
@@ -93,10 +185,29 @@ pub fn record_compact_to(
         return Ok(());
     }
     let ok = outcomes.iter().filter(|(_, error)| error.is_none()).count();
+    let skipped = outcomes
+        .iter()
+        .filter(|(_, e)| e.as_deref() == Some(SKIPPED))
+        .count();
+    let cancelled = outcomes
+        .iter()
+        .filter(|(_, e)| e.as_deref().is_some_and(crate::messages::is_cancelled))
+        .count();
     let failures: Vec<_> = outcomes
         .iter()
-        .filter(|(_, error)| error.is_some())
+        .filter(|(_, error)| {
+            OperationOutcome::classify(error.as_deref()) == OperationOutcome::Failed
+        })
         .collect();
+    if failures.is_empty() && skipped + cancelled > 0 {
+        let label = format!("<batch: {ok} succeeded, {skipped} skipped, {cancelled} cancelled>");
+        let message = if cancelled > 0 {
+            "cancelled by user"
+        } else {
+            SKIPPED
+        };
+        return record_to(path, action, &[(label.into(), Some(message.into()))]);
+    }
     if failures.is_empty() {
         return record_to(
             path,
@@ -105,6 +216,9 @@ pub fn record_compact_to(
         );
     }
     let mut summary = format!("batch: {ok} succeeded, {} failed", failures.len());
+    if skipped + cancelled > 0 {
+        summary.push_str(&format!(", {skipped} skipped, {cancelled} cancelled"));
+    }
     for (failed_path, error) in failures.iter().take(20) {
         summary.push_str(&format!(
             "; {}: {}",
@@ -126,16 +240,19 @@ pub fn record_to(path: &Path, action: JournalAction, outcomes: &[PathOutcome]) -
         .unwrap_or_else(|poisoned| poisoned.into_inner());
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent)?;
+        ensure_plain_directory(parent)?;
     }
     let _file_guard = JournalFileLock::acquire(path)?;
     rotate_if_needed(path)?;
 
     let timestamp = humantime::format_rfc3339_seconds(SystemTime::now()).to_string();
-    let file = OpenOptions::new().create(true).append(true).open(path)?;
+    let file = open_append(path)?;
     let mut w = BufWriter::new(file);
     for (path, error) in outcomes {
         let outcome = match error {
             None => "ok".to_owned(),
+            Some(msg) if msg == SKIPPED => "skipped".to_owned(),
+            Some(msg) if crate::messages::is_cancelled(msg) => "cancelled".to_owned(),
             Some(msg) => format!("error: {}", sanitize_field(msg)),
         };
         writeln!(
@@ -169,7 +286,30 @@ impl JournalFileLock {
                         .and_then(|modified| modified.elapsed().ok())
                         .is_some_and(|age| age > Duration::from_secs(30));
                     if stale {
-                        let _ = fs::remove_file(&path);
+                        // A slow but live writer must not lose its lock merely
+                        // because it crossed the age threshold. Rename first,
+                        // and only when the recorded owner is not alive. The
+                        // unique retired name avoids deleting a newly-created
+                        // lock if another process wins the race.
+                        let owner_alive = fs::read_to_string(&path)
+                            .ok()
+                            .and_then(|text| text.lines().next()?.parse::<u32>().ok())
+                            .is_some_and(journal_pid_alive);
+                        if owner_alive {
+                            std::thread::sleep(Duration::from_millis(5));
+                            continue;
+                        }
+                        let retired = path.with_extension(format!(
+                            "lock.stale-{}-{}",
+                            std::process::id(),
+                            SystemTime::now()
+                                .duration_since(UNIX_EPOCH)
+                                .unwrap_or_default()
+                                .as_nanos()
+                        ));
+                        if fs::rename(&path, &retired).is_ok() {
+                            let _ = fs::remove_file(retired);
+                        }
                     } else {
                         std::thread::sleep(Duration::from_millis(5));
                     }
@@ -182,6 +322,52 @@ impl JournalFileLock {
             "journal is busy in another process",
         ))
     }
+}
+
+#[cfg(windows)]
+fn journal_pid_alive(pid: u32) -> bool {
+    use std::ffi::c_void;
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn OpenProcess(dw_desired_access: u32, inherit: i32, process_id: u32) -> *mut c_void;
+        fn CloseHandle(handle: *mut c_void) -> i32;
+        fn GetExitCodeProcess(handle: *mut c_void, exit_code: *mut u32) -> i32;
+    }
+    const PROCESS_QUERY_LIMITED_INFORMATION: u32 = 0x1000;
+    const STILL_ACTIVE: u32 = 259;
+    if pid == 0 {
+        return false;
+    }
+    // SAFETY: the handle is closed on every successful OpenProcess path.
+    unsafe {
+        let handle = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
+        if handle.is_null() {
+            return false;
+        }
+        let mut exit_code = 0;
+        let ok = GetExitCodeProcess(handle, &mut exit_code);
+        CloseHandle(handle);
+        ok != 0 && exit_code == STILL_ACTIVE
+    }
+}
+
+#[cfg(unix)]
+fn journal_pid_alive(pid: u32) -> bool {
+    unsafe extern "C" {
+        fn kill(pid: i32, signal: i32) -> i32;
+    }
+    if pid == 0 || pid > i32::MAX as u32 {
+        return false;
+    }
+    // Signal 0 checks process existence without delivering a signal. EPERM
+    // still means the process exists, only that it is not ours to inspect.
+    let result = unsafe { kill(pid as i32, 0) };
+    result == 0 || io::Error::last_os_error().raw_os_error() == Some(1)
+}
+
+#[cfg(not(any(windows, unix)))]
+fn journal_pid_alive(_pid: u32) -> bool {
+    false
 }
 
 impl Drop for JournalFileLock {
@@ -231,7 +417,7 @@ pub fn read_recent_from(path: &Path, limit: usize) -> io::Result<Vec<String>> {
 }
 
 fn read_tail_lines(path: &Path, limit: usize) -> io::Result<Vec<String>> {
-    let mut file = match File::open(path) {
+    let mut file = match open_read(path) {
         Ok(file) => file,
         Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
         Err(err) => return Err(err),
@@ -266,8 +452,14 @@ fn read_tail_lines(path: &Path, limit: usize) -> io::Result<Vec<String>> {
 }
 
 fn rotate_if_needed(path: &Path) -> io::Result<()> {
-    let size = match fs::metadata(path) {
-        Ok(meta) => meta.len(),
+    let size = match fs::symlink_metadata(path) {
+        Ok(meta) if meta.is_file() && !meta.file_type().is_symlink() => meta.len(),
+        Ok(_) => {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "journal path is not a regular file",
+            ))
+        }
         Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(()),
         Err(err) => return Err(err),
     };
@@ -341,6 +533,25 @@ mod tests {
         cleanup(&journal);
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn record_rejects_symlink_journal_without_touching_target() {
+        use std::os::unix::fs::symlink;
+
+        let journal = test_journal_file();
+        let victim = journal.parent().unwrap().join("victim.log");
+        fs::create_dir_all(journal.parent().unwrap()).unwrap();
+        fs::write(&victim, b"keep me").unwrap();
+        symlink(&victim, &journal).unwrap();
+
+        let outcomes = vec![(PathBuf::from("/selected"), None)];
+        let error = record_to(&journal, JournalAction::Delete, &outcomes)
+            .expect_err("a symlink journal must never be followed");
+        assert_eq!(error.kind(), io::ErrorKind::InvalidInput);
+        assert_eq!(fs::read(&victim).unwrap(), b"keep me");
+        cleanup(&journal);
+    }
+
     #[test]
     fn empty_outcomes_do_not_create_a_file() {
         let journal = test_journal_file();
@@ -388,6 +599,30 @@ mod tests {
         assert_eq!(fresh.lines().count(), 1);
         assert!(fresh.contains("C:\\after-rotate"));
         cleanup(&journal);
+    }
+
+    #[test]
+    fn owner_pid_check_accepts_current_and_rejects_impossible_ids() {
+        assert!(journal_pid_alive(std::process::id()));
+        assert!(!journal_pid_alive(0));
+        assert!(!journal_pid_alive(u32::MAX));
+    }
+
+    #[test]
+    fn skipped_and_cancelled_are_not_errors_or_successes() {
+        let path = test_journal_file();
+        let rows = [
+            (PathBuf::from("excluded"), Some(SKIPPED.into())),
+            (PathBuf::from("stopped"), Some("shred cancelled".into())),
+        ];
+        record_to(&path, JournalAction::Delete, &rows).unwrap();
+        record_compact_to(&path, JournalAction::Delete, &rows).unwrap();
+        let text = fs::read_to_string(&path).unwrap();
+        assert!(text.contains("\tskipped\texcluded"));
+        assert!(text.contains("\tcancelled\tstopped"));
+        assert!(text.contains("0 succeeded, 1 skipped, 1 cancelled"));
+        assert!(!text.contains("error:"));
+        cleanup(&path);
     }
 
     #[test]

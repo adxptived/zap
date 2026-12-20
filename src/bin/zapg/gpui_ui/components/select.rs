@@ -72,6 +72,7 @@ impl RenderOnce for Select {
         let radius_sm = theme.radius_sm;
         let radius_md = theme.radius_md;
 
+        let focus_color = theme.success;
         let mut root = div().relative().child(
             div()
                 .id(self.id)
@@ -79,7 +80,7 @@ impl RenderOnce for Select {
                 .px(px(10.))
                 .py(px(5.))
                 .rounded(radius_sm)
-                .bg(theme.bg_base)
+                .bg(theme.bg_surface)
                 .border_1()
                 .border_color(if self.open {
                     border_strong
@@ -93,6 +94,8 @@ impl RenderOnce for Select {
                 .cursor_pointer()
                 .hover(move |s| s.bg(bg_hover).border_color(border_strong))
                 .active(move |s| s.bg(bg_active))
+                .tab_index(0)
+                .focus(move |s| s.border_color(focus_color))
                 .on_click(move |ev, window, cx| {
                     if let Some(ref cb) = on_toggle {
                         cb(ev, window, cx);
@@ -114,6 +117,9 @@ impl RenderOnce for Select {
 
         if self.open {
             let mut menu = div()
+                // Deferred popup controls must never activate a row or settings
+                // toggle underneath the menu, including in virtualized lists.
+                .occlude()
                 .mt(px(4.))
                 .min_w(px(164.))
                 .p(px(4.))
@@ -132,6 +138,8 @@ impl RenderOnce for Select {
                 menu = menu.child(
                     div()
                         .id(("select-opt", idx))
+                        .border_1()
+                        .border_color(gpui::transparent_black())
                         .px(px(8.))
                         .py(px(5.))
                         .rounded(radius_sm)
@@ -146,7 +154,10 @@ impl RenderOnce for Select {
                             gpui::transparent_black()
                         })
                         .hover(move |s| s.bg(bg_hover))
+                        .tab_index(0)
+                        .focus(move |s| s.border_color(focus_color))
                         .on_click(move |_, window, cx| {
+                            cx.stop_propagation();
                             if let Some(ref cb) = on_select {
                                 cb(&idx, window, cx);
                             }

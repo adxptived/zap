@@ -2,88 +2,222 @@
 //!
 //! Split into focused modules:
 //! * [`app`] — application state, worker thread, batch-session logic
-//! * GPUI or legacy rendering adapter
+//! * GPUI as the single Windows UI. Non-Windows builds expose controller
+//!   tests, not a second implementation of the program.
 
 #![cfg_attr(windows, windows_subsystem = "windows")]
+#![cfg_attr(not(windows), allow(dead_code))]
 
 mod app;
-#[cfg(all(windows, feature = "gpui"))]
+#[cfg(all(test, not(windows)))]
+#[path = "gpui_ui/controls.rs"]
+mod gpui_controls_test;
+#[cfg(all(test, not(windows)))]
+#[path = "gpui_ui/hud.rs"]
+mod gpui_hud_tests;
+#[cfg(windows)]
 mod gpui_ui;
 mod i18n;
+mod retry_handoff;
 mod taskbar;
-#[cfg(not(all(windows, feature = "gpui")))]
-mod ui;
-
-use std::fs::File;
-use std::path::PathBuf;
-use std::sync::mpsc;
-#[cfg(not(all(windows, feature = "gpui")))]
-use std::sync::Arc;
-use std::thread;
-use std::time::Duration;
-
-#[cfg(not(all(windows, feature = "gpui")))]
-use eframe::egui;
+#[cfg(windows)]
+use app::ZapApp;
+use app::{BatchReceiver, BatchSession};
+use std::{fs::File, path::PathBuf, sync::mpsc, thread, time::Duration};
 use zap::{batch, path_utils};
 
-use app::{BatchReceiver, BatchSession, ZapApp};
-
-pub const APP_NAME: &str = "Zap";
 pub const MAX_THREADS: usize = zap::parallelism::MAX_WORKERS;
-pub const WINDOW_WIDTH: f32 = 460.0;
-/// Initial height; the UI then fits the window to its content.
-pub const WINDOW_HEIGHT_NORMAL: f32 = 280.0;
-pub const WINDOW_HEIGHT_MIN: f32 = 160.0;
-pub const WINDOW_HEIGHT_MAX: f32 = 760.0;
 
-fn main() -> Result<(), Box<dyn std::error::Error>> {
-    let args = parse_args();
+#[cfg(not(windows))]
+fn main() -> std::process::ExitCode {
+    eprintln!("Zap requires the GPUI Windows build. Use zap --help for the command line.");
+    std::process::ExitCode::FAILURE
+}
 
-    // Installer / uninstaller hooks: no window, exit code reports success.
-    #[cfg(windows)]
+#[cfg(windows)]
+fn main() -> std::process::ExitCode {
+    use zap::failure_report::{diagnostics, Notice};
+    // A failed graphics backend must not spawn another viewer recursively.
+    let argv = batch::checked_arguments(std::env::args_os().skip(1));
+    let headless = std::env::var_os("ZAP_HEADLESS").is_some();
+    let fail = |event: &'static str| {
+        diagnostics(event, 0);
+        std::process::ExitCode::FAILURE
+    };
+    let routed = argv.and_then(|args| ipc_route(&args).map(|route| (args, route)));
+    // The worker sends resolved settings. Skip roaming AppData for the HUD.
+    let settings = if matches!(routed, Ok((_, Some(Ipc::Status)))) {
+        zap::settings::Settings::default()
+    } else {
+        zap::settings::Settings::load()
+    };
+    let language = settings.language.resolve();
+    let ru = language == zap::settings::Language::Russian;
+    let problem = |message: &str, hint: &str| Notice {
+        title: if ru {
+            "Zap: операция не запущена"
+        } else {
+            "Zap: operation not started"
+        }
+        .to_owned(),
+        message: message.to_owned(),
+        hint: hint.to_owned(),
+    };
+    let invalid = || {
+        problem(
+            if ru {
+                "Некорректные параметры или недоступный список целей."
+            } else {
+                "Invalid parameters or an unreadable selection."
+            },
+            if ru {
+                "Проверьте параметры и выберите объекты заново. Лимит списка: 4096 путей и 8 МиБ."
+            } else {
+                "Check options and select the items again. List limit: 4096 paths and 8 MiB."
+            },
+        )
+    };
+    let show = |notice: Notice, ack: bool| {
+        if headless {
+            fail("notice_unavailable")
+        } else if gpui_ui::notice::launch(notice, language, ack) {
+            std::process::ExitCode::SUCCESS
+        } else {
+            fail("gui_unavailable")
+        }
+    };
+    let Ok((argv, route)) = routed else {
+        let _ = show(invalid(), false);
+        return fail("gui_invalid");
+    };
+    match route {
+        Some(_) if headless => return fail("viewer_unavailable"),
+        Some(Ipc::Status) => {
+            return if gpui_ui::hud::launch().is_ok() {
+                std::process::ExitCode::SUCCESS
+            } else {
+                fail("hud_failed")
+            }
+        }
+        Some(Ipc::Notice) => {
+            return match Notice::read_from(std::io::stdin().lock()) {
+                Ok(n) => show(n, true),
+                Err(_) => fail("notice_invalid"),
+            }
+        }
+        Some(Ipc::Report | Ipc::Elevated) => {
+            let elevated = route == Some(Ipc::Elevated);
+            let Ok(report) = (if elevated {
+                retry_handoff::decode(argv[0].to_str().unwrap_or_default())
+            } else {
+                zap::failure_report::FailureReport::read_from(std::io::stdin().lock())
+            }) else {
+                return fail("report_invalid");
+            };
+            let mut app = ZapApp::new(Vec::new(), None, None);
+            app.apply_settings(settings);
+            app.receive_report(report);
+            if elevated {
+                app.report_ack_pending = false;
+            }
+            return if gpui_ui::run(app) {
+                std::process::ExitCode::SUCCESS
+            } else {
+                fail("gui_unavailable")
+            };
+        }
+        None => {}
+    }
+    let args = parse_args_from(argv);
+    if args.invalid {
+        let _ = show(invalid(), false);
+        return fail("gui_invalid");
+    }
     if args.register_menu || args.unregister_menu {
         let result = if args.register_menu {
-            zap::context_menu::MenuTargets::beside_current_exe().and_then(|targets| {
-                zap::context_menu::apply(&zap::settings::Settings::load(), &targets)
-            })
+            zap::context_menu::MenuTargets::beside_current_exe()
+                .and_then(|targets| zap::context_menu::apply(&settings, &targets))
         } else {
             zap::context_menu::unregister()
         };
-        std::process::exit(if result.is_ok() { 0 } else { 1 });
+        if result.is_err() {
+            let _ = show(
+                problem(
+                    if ru {
+                        "Не удалось изменить меню Проводника."
+                    } else {
+                        "Could not change the Explorer menu."
+                    },
+                    if ru {
+                        "Проверьте установку Zap и повторите в настройках."
+                    } else {
+                        "Check the installation and try again in Settings."
+                    },
+                ),
+                false,
+            );
+            return fail("startup_failed");
+        }
+        return std::process::ExitCode::SUCCESS;
     }
+    if headless {
+        return fail("viewer_unavailable");
+    }
+    match prepare_app(args, settings) {
+        Ok(Some(app)) => {
+            if gpui_ui::run(app) {
+                std::process::ExitCode::SUCCESS
+            } else {
+                fail("gui_unavailable")
+            }
+        }
+        Ok(None) => std::process::ExitCode::SUCCESS,
+        Err(_) => {
+            let _ = show(Notice::selection_error(language), false);
+            fail("selection_rejected")
+        }
+    }
+}
 
-    let settings = zap::settings::Settings::load();
-
+#[cfg(windows)]
+fn prepare_app(
+    args: GuiArgs,
+    settings: zap::settings::Settings,
+) -> Result<Option<ZapApp>, Box<dyn std::error::Error>> {
     // In batch mode: non-coordinators must exit silently without opening
     // a window. Only the process that wins the lock shows the GUI. The
     // coordinator writes its own paths immediately, then collects the
     // rest from siblings asynchronously so the window appears instantly.
-    #[cfg(windows)]
     let com_paths = if args.com_server == Some(zap::shell_verb::VerbKind::Dialog) {
         let paths = zap::shell_verb::serve_once(
             zap::shell_verb::VerbKind::Dialog,
             Duration::from_secs(60),
         )?;
         if paths.is_empty() {
-            return Ok(());
+            return Ok(None);
         }
+        batch::validate_input(&paths)?;
         allow_foreground();
         Some(paths)
     } else {
         None
     };
-    #[cfg(not(windows))]
-    let com_paths: Option<Vec<PathBuf>> = None;
 
     let (paths, batch_session, batch_rx) = if let Some(paths) = com_paths {
         (paths, None, None)
     } else if args.batch {
         let config = format!(
-            "recycle={} shred={} no_journal={} threads={:?} impact={:?}",
-            args.recycle, args.shred, args.no_journal, args.threads, args.impact
+            "preview={} delete={} recycle={} shred={} no_journal={} threads={:?} impact={:?}",
+            args.dry_run,
+            args.delete,
+            args.recycle,
+            args.shred,
+            args.no_journal,
+            args.threads,
+            args.impact
         );
         match try_become_coordinator(&batch::batch_scope("zapg", &config), &args.paths) {
-            CoordinatorOutcome::NotCoordinator => return Ok(()),
+            CoordinatorOutcome::NotCoordinator => return Ok(None),
             CoordinatorOutcome::Coordinator {
                 paths,
                 batch_session,
@@ -100,7 +234,14 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         ZapApp::new(paths, args.threads, None)
     };
     app.apply_settings(settings);
+    app.manifest = args.manifest;
+    app.dry_run = args.dry_run;
+    app.preview_locked = args.dry_run;
     // Explicit command-line flags override the saved defaults.
+    if args.delete {
+        app.recycle = false;
+        app.shred = false;
+    }
     if args.recycle {
         app.recycle = true;
         app.shred = false;
@@ -122,48 +263,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     if args.settings {
         app.open_settings();
     }
-    launch_ui(app)
-}
-
-#[cfg(all(windows, feature = "gpui"))]
-fn launch_ui(app: ZapApp) -> Result<(), Box<dyn std::error::Error>> {
-    gpui_ui::run(app);
-    Ok(())
-}
-
-#[cfg(not(all(windows, feature = "gpui")))]
-fn launch_ui(app: ZapApp) -> Result<(), Box<dyn std::error::Error>> {
-    let mut viewport = egui::ViewportBuilder::default()
-        .with_title(APP_NAME)
-        .with_inner_size([WINDOW_WIDTH, WINDOW_HEIGHT_NORMAL])
-        .with_min_inner_size([WINDOW_WIDTH, WINDOW_HEIGHT_MIN])
-        .with_max_inner_size([WINDOW_WIDTH, WINDOW_HEIGHT_MAX])
-        .with_resizable(false)
-        .with_maximize_button(false);
-
-    if let Some(icon) = load_app_icon() {
-        viewport = viewport.with_icon(Arc::new(icon));
-    }
-
-    if let Some(position) = initial_window_position() {
-        viewport = viewport.with_position(position);
-    }
-
-    let options = eframe::NativeOptions {
-        viewport,
-        ..Default::default()
-    };
-
-    eframe::run_native(
-        APP_NAME,
-        options,
-        Box::new(|cc| {
-            cc.egui_ctx.set_theme(egui::ThemePreference::System);
-            ui::configure_style(&cc.egui_ctx);
-            Ok(Box::new(app))
-        }),
-    )?;
-    Ok(())
+    Ok(Some(app))
 }
 
 enum CoordinatorOutcome {
@@ -182,25 +282,27 @@ fn try_become_coordinator(scope: &str, own_paths: &[PathBuf]) -> CoordinatorOutc
     let paths_dir = batch::batch_paths_dir(scope);
     let lock_file = batch::batch_lock_file(scope);
 
-    batch::cleanup_stale_batch(&paths_dir, &lock_file);
-
     // Write own paths now — siblings need them even if we win the lock.
-    if batch::write_batch_paths(&paths_dir, own_paths).is_err() {
-        return CoordinatorOutcome::Coordinator {
-            paths: own_paths.to_vec(),
+    let rejected = || {
+        let (tx, rx) = mpsc::channel();
+        let _ = tx.send(None);
+        CoordinatorOutcome::Coordinator {
+            paths: Vec::new(),
             batch_session: None,
-            batch_rx: {
-                let (tx, rx) = mpsc::channel();
-                let _ = tx.send(Some((own_paths.to_vec(), None)));
-                rx
-            },
-        };
-    }
-
-    // Fast lock race — this is the only sync delay (~0ms).
-    let mut lock: File = match batch::try_acquire_lock(&lock_file) {
-        Ok(l) => l,
-        Err(_) => return CoordinatorOutcome::NotCoordinator,
+            batch_rx: rx,
+        }
+    };
+    let Ok(own_paths) = own_paths
+        .iter()
+        .map(std::path::absolute)
+        .collect::<std::io::Result<Vec<_>>>()
+    else {
+        return rejected();
+    };
+    let mut lock: File = match batch::publish_group(&paths_dir, &lock_file, &own_paths) {
+        Ok(Some(lock)) => lock,
+        Ok(None) => return CoordinatorOutcome::NotCoordinator,
+        Err(_) => return rejected(),
     };
 
     // We won the lock — spawn the slow batch collection in background
@@ -216,7 +318,11 @@ fn try_become_coordinator(scope: &str, own_paths: &[PathBuf]) -> CoordinatorOutc
             batch::BATCH_QUIET_POLLS,
             batch::BATCH_MAX_POLLS,
         );
-        let mut collected = batch::read_batch_paths(&paths_dir_clone);
+        let Ok(mut collected) = batch::try_read_batch_paths(&paths_dir_clone) else {
+            let _ = batch::try_release_and_collect(&paths_dir_clone, &lock_file_clone, Some(lock));
+            let _ = tx.send(None);
+            return;
+        };
         path_utils::dedup_paths(&mut collected);
         let session = BatchSession {
             paths_dir: paths_dir_clone,
@@ -229,7 +335,7 @@ fn try_become_coordinator(scope: &str, own_paths: &[PathBuf]) -> CoordinatorOutc
     });
 
     CoordinatorOutcome::Coordinator {
-        paths: own_paths.to_vec(),
+        paths: own_paths,
         batch_session: None,
         batch_rx: rx,
     }
@@ -237,8 +343,12 @@ fn try_become_coordinator(scope: &str, own_paths: &[PathBuf]) -> CoordinatorOutc
 
 #[derive(Default)]
 struct GuiArgs {
+    invalid: bool,
     batch: bool,
+    manifest: Option<(PathBuf, Vec<PathBuf>)>,
+    dry_run: bool,
     recycle: bool,
+    delete: bool,
     shred: bool,
     no_journal: bool,
     settings: bool,
@@ -251,43 +361,81 @@ struct GuiArgs {
     paths: Vec<PathBuf>,
 }
 
-fn parse_args() -> GuiArgs {
-    parse_args_from(std::env::args_os().skip(1))
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Ipc {
+    Notice,
+    Report,
+    Elevated,
+    Status,
+}
+/// IPC modes take exactly one argument, before registration or any handoff.
+fn ipc_route(argv: &[std::ffi::OsString]) -> std::io::Result<Option<Ipc>> {
+    for a in argv.iter().take_while(|s| *s != "--") {
+        let route = match a.to_str() {
+            Some("--notice") => Ipc::Notice,
+            Some("--failure-report") => Ipc::Report,
+            Some(s) if s.starts_with(retry_handoff::PREFIX) => Ipc::Elevated,
+            Some("--status-window") => Ipc::Status,
+            _ => continue,
+        };
+        if argv.len() != 1 {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "an IPC mode must be used alone",
+            ));
+        }
+        return Ok(Some(route));
+    }
+    Ok(None)
 }
 
 fn parse_args_from(args: impl IntoIterator<Item = std::ffi::OsString>) -> GuiArgs {
     let mut parsed = GuiArgs::default();
+    let mut handoff = None;
+    let Ok(args) = batch::checked_arguments(args) else {
+        parsed.invalid = true;
+        return parsed;
+    };
+    let count = args.len();
     let mut args = args.into_iter();
     while let Some(arg) = args.next() {
         match arg.to_str() {
+            Some("--") => {
+                #[cfg(windows)]
+                {
+                    parsed.invalid |= parsed.com_server.is_some();
+                }
+                parsed.paths.extend(args.map(PathBuf::from));
+                break;
+            }
             Some("--batch") => parsed.batch = true,
+            Some("--dry-run") => parsed.dry_run = true,
             Some("--recycle") => parsed.recycle = true,
+            Some("--delete") => parsed.delete = true,
             Some("--shred") => parsed.shred = true,
             Some("--no-journal") => parsed.no_journal = true,
-            Some("--paths-file") => {
-                if let Some(value) = args.next() {
-                    if let Ok(loaded) = batch::read_paths_file(std::path::Path::new(&value)) {
-                        parsed.paths.extend(loaded);
-                    }
+            Some("--paths-file" | "--consume-paths-file") => {
+                let consume = arg == "--consume-paths-file";
+                let Some(path) = args.next() else {
+                    parsed.invalid = true;
+                    break;
+                };
+                if path.is_empty() || handoff.is_some() {
+                    parsed.invalid = true;
+                    break;
                 }
-            }
-            Some("--consume-paths-file") => {
-                if let Some(value) = args.next() {
-                    if let Ok(loaded) =
-                        batch::read_and_remove_paths_file(std::path::Path::new(&value))
-                    {
-                        parsed.paths.extend(loaded);
-                    }
-                }
+                handoff = Some((PathBuf::from(path), consume));
             }
             Some("--settings") => parsed.settings = true,
             Some("--register-menu") => parsed.register_menu = true,
             Some("--unregister-menu") => parsed.unregister_menu = true,
             #[cfg(windows)]
             Some(zap::shell_verb::COM_SERVER_FLAG) => {
+                parsed.invalid |= parsed.com_server.is_some();
                 parsed.com_server = args
                     .next()
                     .and_then(|v| v.to_str().and_then(zap::shell_verb::VerbKind::from_arg));
+                parsed.invalid |= parsed.com_server != Some(zap::shell_verb::VerbKind::Dialog);
             }
             Some(s)
                 if s.eq_ignore_ascii_case("-Embedding") || s.eq_ignore_ascii_case("/Embedding") =>
@@ -298,14 +446,17 @@ fn parse_args_from(args: impl IntoIterator<Item = std::ffi::OsString>) -> GuiArg
                 parsed.impact = args
                     .next()
                     .and_then(|v| v.to_str().and_then(zap::parallelism::Impact::parse));
+                parsed.invalid |= parsed.impact.is_none();
             }
             Some("--threads") | Some("-j") => {
+                parsed.threads = None;
                 if let Some(value) = args.next() {
                     parsed.threads = value
                         .to_str()
                         .and_then(|v| v.parse::<usize>().ok())
                         .filter(|v| (1..=MAX_THREADS).contains(v));
                 }
+                parsed.invalid |= parsed.threads.is_none();
             }
             _ => {
                 // Never treat an unrecognized flag as a path to delete —
@@ -315,13 +466,53 @@ fn parse_args_from(args: impl IntoIterator<Item = std::ffi::OsString>) -> GuiArg
                     .to_str()
                     .is_some_and(|s| s.len() > 1 && s.starts_with('-'))
                 {
+                    parsed.invalid = true;
                     continue;
                 }
                 parsed.paths.push(PathBuf::from(arg));
             }
         }
     }
-    path_utils::dedup_paths(&mut parsed.paths);
+    parsed.invalid |=
+        (parsed.recycle && parsed.shred) || (parsed.delete && (parsed.recycle || parsed.shred));
+    parsed.invalid |= (parsed.register_menu || parsed.unregister_menu) && count != 1;
+    #[cfg(windows)]
+    {
+        parsed.invalid |= parsed.com_server.is_some()
+            && (!parsed.paths.is_empty()
+                || handoff.is_some()
+                || parsed.batch
+                || parsed.settings
+                || parsed.dry_run
+                || parsed.delete
+                || parsed.shred
+                || parsed.recycle
+                || parsed.no_journal
+                || parsed.threads.is_some()
+                || parsed.impact.is_some());
+    }
+    parsed.invalid |= batch::validate_input(&parsed.paths).is_err();
+    if !parsed.invalid {
+        if let Some((path, consume)) = handoff {
+            match batch::read_paths_file(&path) {
+                Ok(files)
+                    if !files.is_empty()
+                        && batch::validate_combined(&parsed.paths, &files).is_ok() =>
+                {
+                    if consume && !parsed.dry_run {
+                        parsed.manifest = Some((path, files.clone()));
+                    }
+                    parsed.paths.extend(files);
+                }
+                _ => parsed.invalid = true,
+            }
+        }
+    }
+    if parsed.invalid {
+        parsed.paths.clear();
+    } else {
+        path_utils::dedup_paths(&mut parsed.paths);
+    }
     parsed
 }
 
@@ -338,101 +529,92 @@ fn allow_foreground() {
     }
 }
 
-#[cfg(all(windows, not(feature = "gpui")))]
-fn initial_window_position() -> Option<egui::Pos2> {
-    use std::ffi::c_void;
-
-    #[repr(C)]
-    #[allow(non_snake_case)]
-    struct Point {
-        x: i32,
-        y: i32,
-    }
-
-    #[repr(C)]
-    #[allow(non_snake_case)]
-    struct Rect {
-        left: i32,
-        top: i32,
-        right: i32,
-        bottom: i32,
-    }
-
-    #[repr(C)]
-    #[allow(non_snake_case)]
-    struct MonitorInfo {
-        cbSize: u32,
-        rcMonitor: Rect,
-        rcWork: Rect,
-        dwFlags: u32,
-    }
-
-    type HMonitor = *mut c_void;
-    const MONITOR_DEFAULTTONEAREST: u32 = 2;
-
-    extern "system" {
-        fn GetCursorPos(lpPoint: *mut Point) -> i32;
-        fn MonitorFromPoint(pt: Point, dwFlags: u32) -> HMonitor;
-        fn GetMonitorInfoW(hMonitor: HMonitor, lpmi: *mut MonitorInfo) -> i32;
-    }
-
-    let mut cursor = Point { x: 0, y: 0 };
-    if unsafe { GetCursorPos(&mut cursor) } == 0 {
-        return None;
-    }
-    let monitor = unsafe { MonitorFromPoint(cursor, MONITOR_DEFAULTTONEAREST) };
-    if monitor.is_null() {
-        return None;
-    }
-
-    let mut info = MonitorInfo {
-        cbSize: std::mem::size_of::<MonitorInfo>() as u32,
-        rcMonitor: Rect {
-            left: 0,
-            top: 0,
-            right: 0,
-            bottom: 0,
-        },
-        rcWork: Rect {
-            left: 0,
-            top: 0,
-            right: 0,
-            bottom: 0,
-        },
-        dwFlags: 0,
-    };
-    if unsafe { GetMonitorInfoW(monitor, &mut info) } == 0 {
-        return None;
-    }
-
-    let work = info.rcWork;
-    let x = work.left + ((work.right - work.left) - WINDOW_WIDTH as i32) / 2;
-    let y = work.top + ((work.bottom - work.top) - WINDOW_HEIGHT_NORMAL as i32) / 2;
-    Some(egui::pos2(x.max(work.left) as f32, y.max(work.top) as f32))
-}
-
-#[cfg(not(windows))]
-fn initial_window_position() -> Option<egui::Pos2> {
-    None
-}
-
-#[cfg(not(all(windows, feature = "gpui")))]
-fn load_app_icon() -> Option<egui::IconData> {
-    let png_bytes = include_bytes!("../../../assets/branding/zap.png");
-    let img = image::load_from_memory(png_bytes).ok()?.into_rgba8();
-    let (w, h) = (img.width(), img.height());
-    Some(egui::IconData {
-        rgba: img.into_raw(),
-        width: w,
-        height: h,
-    })
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
     use std::ffi::OsString;
 
+    #[test]
+    fn worker_report_is_exclusive_and_respects_literal_names() {
+        assert_eq!(
+            ipc_route(&["--failure-report".into()]).unwrap(),
+            Some(Ipc::Report)
+        );
+        for conflicting in [
+            "--register-menu",
+            "--dry-run",
+            "--consume-paths-file",
+            "target.txt",
+        ] {
+            assert!(ipc_route(&[conflicting.into(), "--failure-report".into()]).is_err());
+        }
+        let literals = ["--", "--failure-report", "--register-menu"].map(OsString::from);
+        assert_eq!(ipc_route(&literals).unwrap(), None);
+        let parsed = parse_args_from(literals);
+        assert!(!parsed.register_menu);
+        assert_eq!(parsed.paths.len(), 2);
+    }
+    #[test]
+    fn gui_parser_accepts_exact_budget_and_rejects_overflow_without_consuming() {
+        let dir = std::env::temp_dir().join(format!("zap-gui-budget-{}", std::process::id()));
+        std::fs::create_dir(&dir).unwrap();
+        let list = dir.join("owned.paths");
+        let roots: Vec<_> = (0..batch::MAX_INPUT_PATHS)
+            .map(|i| PathBuf::from(format!("item-{i}")))
+            .collect();
+        batch::write_paths_file(&list, &roots).unwrap();
+        for repeated in [true, false] {
+            let parsed = parse_args_from([
+                OsString::from("--consume-paths-file"),
+                list.clone().into_os_string(),
+                OsString::from(if repeated { "item-1" } else { "extra" }),
+            ]);
+            assert!(parsed.invalid && parsed.paths.is_empty() && list.exists());
+        }
+        let parsed = parse_args_from([
+            OsString::from("--consume-paths-file"),
+            list.clone().into_os_string(),
+        ]);
+        assert!(!parsed.invalid && list.exists() && parsed.manifest.is_some());
+        let preview = parse_args_from([
+            "--dry-run".into(),
+            "--consume-paths-file".into(),
+            list.clone().into_os_string(),
+        ]);
+        assert!(!preview.invalid && preview.manifest.is_none() && list.exists());
+        std::fs::remove_file(&list).unwrap();
+        assert_eq!(parsed.paths.len(), batch::MAX_INPUT_PATHS);
+        std::fs::remove_dir(dir).unwrap();
+    }
+    #[test]
+    fn gui_parser_rejects_ambiguous_operands_before_consuming_a_list() {
+        let dir = std::env::temp_dir().join(format!("zap-gui-parse-{}", std::process::id()));
+        std::fs::create_dir(&dir).unwrap();
+        let list = dir.join("owned.paths");
+        batch::write_paths_file(&list, &[dir.join("sample")]).unwrap();
+        for flags in [
+            vec!["--register-menu"],
+            vec!["--unregister-menu"],
+            vec!["--threads", "65"],
+            vec!["--unknown"],
+            vec!["--recycle", "--shred"],
+            vec!["--impact", "invalid"],
+        ] {
+            let parsed = parse_args_from(
+                [
+                    OsString::from("--consume-paths-file"),
+                    list.clone().into_os_string(),
+                ]
+                .into_iter()
+                .chain(flags.into_iter().map(OsString::from)),
+            );
+            assert!(parsed.invalid && parsed.paths.is_empty() && list.exists());
+        }
+        assert!(parse_args_from([OsString::from("--paths-file")]).invalid);
+        assert!(parse_args_from([OsString::from("--threads")]).invalid);
+        std::fs::remove_file(list).unwrap();
+        std::fs::remove_dir(dir).unwrap();
+    }
     #[test]
     fn parse_args_supports_no_journal_without_treating_it_as_a_path() {
         let args = parse_args_from([
@@ -447,9 +629,16 @@ mod tests {
     }
 
     #[test]
+    fn preview_mode_is_not_silently_ignored() {
+        let args = parse_args_from(["--dry-run", "--batch", "report.txt"].map(OsString::from));
+        assert!(args.dry_run && args.batch);
+        assert_eq!(args.paths, vec![PathBuf::from("report.txt")]);
+    }
+
+    #[test]
     fn parse_args_supports_consume_paths_file() {
         let dir = std::env::temp_dir().join(format!("zapg-cli-paths-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir(&dir).unwrap();
         let paths_file = dir.join("dialog.paths");
         let sample = vec![
             PathBuf::from(r"C:\tmp\first.txt"),
@@ -470,7 +659,25 @@ mod tests {
                 PathBuf::from(r"C:\tmp\second.txt"),
             ]
         );
-        assert!(!paths_file.exists());
+        assert!(paths_file.exists() && args.manifest.is_some());
         let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+#[cfg(all(test, windows))]
+#[test]
+fn com_dialog_never_accepts_operation_overrides() {
+    use std::ffi::OsString;
+    for flag in [
+        "--dry-run",
+        "--shred",
+        "--recycle",
+        "--delete",
+        "--no-journal",
+        "--batch",
+        "--settings",
+    ] {
+        let args = [zap::shell_verb::COM_SERVER_FLAG, "dialog", flag].map(OsString::from);
+        assert!(parse_args_from(args).invalid);
     }
 }

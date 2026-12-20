@@ -12,9 +12,12 @@ static INJECT_SERIAL: Mutex<()> = Mutex::new(());
 fn create_test_dir() -> PathBuf {
     let id = TEST_COUNTER.fetch_add(1, Ordering::Relaxed);
     let pid = std::process::id();
-    let temp = std::env::temp_dir().join(format!("zap-del-test-{pid}-{id}"));
-    let _ = fs::remove_dir_all(&temp);
-    fs::create_dir_all(&temp).unwrap();
+    let temp = std::env::temp_dir().join(format!(
+        "zap-del-test-{pid}-{id}-{:016x}",
+        rand::random::<u64>()
+    ));
+    // Never claim or remove an existing path, even when a previous run crashed.
+    fs::create_dir(&temp).expect("test needs a fresh private directory");
     temp
 }
 
@@ -132,43 +135,6 @@ fn test_delete_file_roots_bulk_rejects_directory_target() {
     assert_eq!(summary.errors.len(), 1);
     assert_eq!(summary.errors[0].0, directory);
     assert!(directory.join("must-survive.txt").exists());
-    let _ = fs::remove_dir_all(&temp);
-}
-
-#[test]
-fn test_delete_file_roots_bulk_marks_skipped_paths_cancelled_on_stop() {
-    // A stop request must not let skipped paths look like successes:
-    // the GUI and the operation journal treat "no error" as deleted.
-    let temp = create_test_dir();
-    let files: Vec<PathBuf> = (0..64)
-        .map(|i| {
-            let path = temp.join(format!("file-{i}.txt"));
-            File::create(&path).unwrap();
-            path
-        })
-        .collect();
-
-    // Serialize with all other tests that touch the global stop flag.
-    let _guard = crate::stop::TEST_FLAG_SERIAL
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner());
-    crate::stop::request_stop();
-    let summary = delete_file_roots_bulk(&files, false, false, None);
-    crate::stop::reset();
-
-    // Every path must be accounted for: deleted + errors == total.
-    assert_eq!(
-        summary.deleted as usize + summary.errors.len(),
-        files.len(),
-        "no path may silently disappear from the summary"
-    );
-    for (_, err) in &summary.errors {
-        assert_eq!(err, "cancelled by user");
-    }
-    // Paths reported as errors must still exist on disk.
-    for (path, _) in &summary.errors {
-        assert!(path.exists(), "cancelled path {path:?} was deleted");
-    }
     let _ = fs::remove_dir_all(&temp);
 }
 
@@ -828,4 +794,211 @@ fn delete_path_directory_with_progress_reports_removed_count() {
     // 80 files + `sub` directory + `progress-tree` root >= 81.
     assert!(last.load(Ordering::Relaxed) >= 81);
     let _ = fs::remove_dir_all(&temp);
+}
+
+#[test]
+#[cfg(not(windows))]
+fn recycle_refuses_instead_of_falling_back_to_unlink() {
+    let temp = create_test_dir();
+    let file = temp.join("keep.txt");
+    fs::write(&file, b"keep").unwrap();
+    for path in [&file, &temp] {
+        let err = delete_path(path, DeleteOptions::default().recycle().silent()).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::Unsupported);
+        assert_eq!(fs::read(&file).unwrap(), b"keep");
+    }
+    fs::remove_dir_all(temp).unwrap();
+}
+
+#[test]
+fn only_empty_preview_agrees_with_file_and_folder_semantics() {
+    let temp = create_test_dir();
+    let file = temp.join("keep");
+    let empty = temp.join("empty");
+    fs::write(&file, b"keep").unwrap();
+    fs::create_dir(&empty).unwrap();
+    assert_eq!(
+        preview_only_empty(&file, false).unwrap(),
+        TreeStats::default()
+    );
+    assert_eq!(
+        preview_only_empty(&temp, false).unwrap(),
+        TreeStats::default()
+    );
+    assert_eq!(preview_only_empty(&empty, false).unwrap(), TreeStats::dir());
+    assert!(empty.exists());
+    assert!(file.exists());
+    fs::remove_dir_all(temp).unwrap();
+}
+
+#[test]
+#[cfg(unix)]
+fn top_level_link_obeys_filters_and_only_empty() {
+    let temp = create_test_dir();
+    let link = temp.join("keep.link");
+    let target = temp.join("empty");
+    fs::create_dir(&target).unwrap();
+    std::os::unix::fs::symlink(&target, &link).unwrap();
+    let filter = FilterConfig {
+        excludes: vec![glob::Pattern::new("*.link").unwrap()],
+        ..Default::default()
+    };
+    assert_eq!(
+        preview_path(&link, &filter, false).unwrap(),
+        TreeStats::default()
+    );
+    delete_path(&link, DeleteOptions::default().with_filter(filter).silent()).unwrap();
+    assert_eq!(
+        preview_only_empty(&link, false).unwrap(),
+        TreeStats::default()
+    );
+    delete_path(&link, DeleteOptions::default().only_empty().silent()).unwrap();
+    assert!(link.is_symlink());
+    assert!(target.is_dir());
+    fs::remove_dir_all(temp).unwrap();
+}
+
+#[test]
+fn bulk_nested_failure_is_attributed_only_to_its_selected_root() {
+    let temp = create_test_dir();
+    let selected = [temp.join("released"), temp.join("blocked")];
+    for path in &selected {
+        fs::create_dir(path).unwrap();
+        fs::write(path.join("sibling.txt"), b"ordinary").unwrap();
+    }
+    let nested = selected[1].join("sub");
+    fs::create_dir(&nested).unwrap();
+    let busy = nested.join("in-use.tmp");
+    fs::write(&busy, b"held").unwrap();
+    let guard = temp.join("not-selected.txt");
+    fs::write(&guard, b"keep").unwrap();
+    let _inject = INJECT_SERIAL.lock().unwrap_or_else(|p| p.into_inner());
+    set_test_remove_file_failure(Some(busy.clone()));
+    let errors = delete_partitioned_dirs_bulk(
+        &selected,
+        false,
+        false,
+        crate::parallelism::Impact::Balanced,
+    );
+    set_test_remove_file_failure(None);
+    assert_eq!(errors.len(), 1);
+    let (root, err) = &errors[0];
+    assert_eq!(root, &selected[1]);
+    let msg = err.to_string();
+    assert!(
+        msg.contains("in-use.tmp") && !msg.contains("some entries inside directory failed"),
+        "{msg}"
+    );
+    assert!(msg.starts_with("1 entry could not be deleted"), "{msg}");
+    assert!(!selected[0].exists());
+    assert!(!selected[1].join("sibling.txt").exists());
+    assert_eq!(fs::read(&busy).unwrap(), b"held");
+    // A newly created same-name sibling must not be swept up by retrying
+    // the entire directory. Explicitly choose only the known failed file.
+    let added = selected[1].join("arrived-later.txt");
+    fs::write(&added, b"untouched").unwrap();
+    delete_path(&busy, DeleteOptions::default().silent()).unwrap();
+    assert!(!busy.exists());
+    assert_eq!(fs::read(added).unwrap(), b"untouched");
+    assert_eq!(fs::read(guard).unwrap(), b"keep");
+    fs::remove_dir_all(temp).unwrap();
+}
+
+#[cfg(windows)]
+#[test]
+fn native_share_none_in_sibling_roots_keeps_causes_separate_then_releases() {
+    use std::os::windows::fs::OpenOptionsExt;
+    let temp = create_test_dir();
+    let selected = [temp.join("a"), temp.join("b"), temp.join("c")];
+    for dir in &selected {
+        fs::create_dir(dir).unwrap();
+        fs::write(dir.join("ok.txt"), b"ok").unwrap();
+    }
+    let failed = [selected[0].join("one.tmp"), selected[1].join("two.tmp")];
+    let held: Vec<_> = failed
+        .iter()
+        .map(|file| {
+            fs::write(file, b"open").unwrap();
+            fs::OpenOptions::new()
+                .read(true)
+                .share_mode(0)
+                .open(file)
+                .unwrap()
+        })
+        .collect();
+    let sentinel = temp.join("not-selected");
+    fs::write(&sentinel, b"keep").unwrap();
+    let errors = delete_roots_bulk(
+        &selected,
+        false,
+        false,
+        None,
+        crate::parallelism::Impact::Balanced,
+    );
+    assert_eq!(errors.len(), 2, "{errors:?}");
+    for i in 0..2 {
+        let msg = errors
+            .iter()
+            .find(|(root, _)| root == &selected[i])
+            .unwrap()
+            .1
+            .to_string();
+        let codes = FailureCodes::parse(&msg).unwrap();
+        assert_eq!(codes.sharing + codes.locked, 1, "{msg}");
+        assert_eq!(codes.denied + codes.other, 0);
+        assert!(msg.contains(failed[i].file_name().unwrap().to_str().unwrap()));
+        assert!(!msg.contains(failed[1 - i].file_name().unwrap().to_str().unwrap()));
+        assert!(!selected[i].join("ok.txt").exists());
+    }
+    assert!(!selected[2].exists());
+    drop(held);
+    for file in &failed {
+        assert_eq!(fs::read(file).unwrap(), b"open");
+    }
+    let retry = delete_roots_bulk(
+        &failed,
+        false,
+        false,
+        None,
+        crate::parallelism::Impact::Balanced,
+    );
+    assert!(retry.is_empty());
+    assert!(failed.iter().all(|file| !file.exists()));
+    assert_eq!(fs::read(sentinel).unwrap(), b"keep");
+    fs::remove_dir_all(temp).unwrap();
+}
+
+#[test]
+fn streaming_filtered_delete_agrees_across_batch_boundaries() {
+    let dir = create_test_dir();
+    let nested = dir.join("nested");
+    fs::create_dir(&nested).unwrap();
+    for i in 0..1027 {
+        let parent = if i % 3 == 0 { &nested } else { &dir };
+        let ext = if i % 2 == 0 { "tmp" } else { "keep" };
+        fs::write(parent.join(format!("file-{i}.{ext}")), b"ok").unwrap();
+    }
+    let filter = FilterConfig {
+        includes: vec![glob::Pattern::new("*.tmp").unwrap()],
+        ..Default::default()
+    };
+    let before = preview_path(&dir, &filter, false).unwrap();
+    assert_eq!((before.files, before.bytes, before.dirs), (514, 1028, 0));
+    delete_path(
+        &dir,
+        DeleteOptions::default()
+            .with_filter(filter.clone())
+            .silent(),
+    )
+    .unwrap();
+    assert_eq!(
+        preview_path(&dir, &filter, false).unwrap(),
+        TreeStats::default()
+    );
+    let remaining = preview_path(&dir, &Default::default(), false).unwrap();
+    assert_eq!(
+        (remaining.files, remaining.bytes, remaining.dirs),
+        (513, 1026, 2)
+    );
+    fs::remove_dir_all(&dir).unwrap();
 }

@@ -4,6 +4,7 @@ use gpui::{
     div, prelude::*, px, svg, App, ClickEvent, ElementId, IntoElement, SharedString, Window,
 };
 
+use crate::gpui_ui::controls::palette::LAVENDER;
 use crate::gpui_ui::theme::Theme;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -24,6 +25,8 @@ pub struct Button {
     variant: ButtonVariant,
     disabled: bool,
     compact: bool,
+    keyboard: bool,
+    equal: bool,
     on_click: Option<ClickHandler>,
 }
 
@@ -36,6 +39,8 @@ impl Button {
             variant: ButtonVariant::Secondary,
             disabled: false,
             compact: false,
+            keyboard: true,
+            equal: false,
             on_click: None,
         }
     }
@@ -60,6 +65,17 @@ impl Button {
         self
     }
 
+    pub fn equal(mut self) -> Self {
+        self.equal = true;
+        self
+    }
+
+    // Irreversible operations keep their explicit Ctrl+Enter path.
+    pub fn pointer_only(mut self) -> Self {
+        self.keyboard = false;
+        self
+    }
+
     pub fn on_click(
         mut self,
         handler: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
@@ -72,59 +88,44 @@ impl Button {
 impl RenderOnce for Button {
     fn render(self, _window: &mut Window, cx: &mut App) -> impl IntoElement {
         let theme = cx.global::<Theme>();
-        let (bg, fg, border, hover_bg, active_bg, hover_border) = match self.variant {
-            ButtonVariant::Primary => (
-                theme.accent_bg,
-                theme.accent_fg,
-                theme.accent_bg,
-                gpui::rgb(0xE4E4E7).into(),
-                gpui::rgb(0xD4D4D8).into(),
-                theme.accent_bg,
-            ),
-            ButtonVariant::Secondary => (
-                theme.bg_surface,
-                theme.text_primary,
-                theme.border_subtle,
-                theme.bg_hover,
-                theme.bg_active,
-                theme.border_strong,
-            ),
-            ButtonVariant::Ghost => (
-                gpui::transparent_black(),
-                theme.text_secondary,
-                gpui::transparent_black(),
-                theme.bg_hover,
-                theme.bg_active,
-                theme.border_subtle,
-            ),
-            ButtonVariant::Danger => (
-                theme.danger_soft,
-                theme.danger,
-                theme.danger.opacity(0.35),
-                theme.danger.opacity(0.22),
-                theme.danger.opacity(0.32),
-                theme.danger,
-            ),
+        let (bg, fg) = match self.variant {
+            ButtonVariant::Primary => (theme.accent_bg, theme.accent_fg),
+            ButtonVariant::Secondary => (theme.bg_surface, theme.text_primary),
+            ButtonVariant::Ghost => (gpui::transparent_black(), theme.text_secondary),
+            ButtonVariant::Danger => (theme.danger_soft, theme.danger),
+        };
+        let fill: gpui::Background = if self.variant == ButtonVariant::Primary {
+            gpui::linear_gradient(
+                180.,
+                gpui::linear_color_stop(gpui::rgb(LAVENDER[0]), 0.),
+                gpui::linear_color_stop(gpui::rgb(LAVENDER[1]), 1.),
+            )
+        } else {
+            bg.into()
         };
 
         let mut el = div()
             .id(self.id)
             .flex()
+            .flex_none()
             .items_center()
             .justify_center()
-            .gap(px(6.))
-            .rounded(theme.radius_sm)
+            .gap(px(7.))
+            .rounded_full()
             .border_1()
-            .border_color(border)
-            .bg(bg)
+            .border_color(if self.variant == ButtonVariant::Secondary {
+                theme.border_subtle
+            } else {
+                gpui::transparent_black()
+            })
+            .bg(fill)
             .text_color(fg)
-            .text_size(px(12.5))
-            .font_weight(gpui::FontWeight::MEDIUM);
-
-        if self.compact {
-            el = el.px(px(8.)).py(px(4.));
-        } else {
-            el = el.px(px(12.)).py(px(7.));
+            .text_size(px(if self.compact { 12. } else { 13. }))
+            .font_weight(gpui::FontWeight::SEMIBOLD)
+            .h(px(if self.compact { 32. } else { 38. }))
+            .px(px(if self.compact { 10. } else { 15. }));
+        if self.equal {
+            el = el.flex_1().min_w_0();
         }
 
         if let Some(icon_path) = self.icon {
@@ -138,14 +139,37 @@ impl RenderOnce for Button {
         if self.disabled {
             el.opacity(0.4)
         } else {
-            let focus_border = theme.border_strong;
+            let focus_border = match self.variant {
+                ButtonVariant::Primary => theme.accent_fg,
+                ButtonVariant::Secondary => theme.success,
+                _ => theme.success,
+            };
             let el = el
                 .cursor_pointer()
-                .hover(move |s| s.bg(hover_bg).border_color(hover_border))
-                .active(move |s| s.bg(active_bg))
-                .focus(move |s| s.border_color(focus_border));
+                .hover({
+                    let hover = theme.bg_hover;
+                    move |s| {
+                        if self.variant == ButtonVariant::Ghost {
+                            s.bg(hover)
+                        } else {
+                            s.opacity(0.9)
+                        }
+                    }
+                })
+                .active(|s| s.opacity(0.74))
+                .focus(move |s| s.border_color(focus_border))
+                .tab_index(0);
             if let Some(handler) = self.on_click {
-                el.on_click(move |ev, window, cx| handler(ev, window, cx))
+                el.on_click(move |ev, window, cx| {
+                    if crate::gpui_ui::controls::button_activation_enabled(
+                        self.keyboard,
+                        matches!(ev, gpui::ClickEvent::Mouse(_)),
+                        matches!(ev, gpui::ClickEvent::Keyboard(key)
+                            if matches!(key.button, gpui::KeyboardButton::Space | gpui::KeyboardButton::Enter)),
+                    ) {
+                        handler(ev, window, cx);
+                    }
+                })
             } else {
                 el
             }

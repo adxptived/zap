@@ -83,24 +83,45 @@ impl MenuAction {
         }
     }
 
+    /// Pure dispatch contract; building it never creates the handoff or runs a process.
+    pub fn launch(self) -> Launch {
+        match self {
+            Self::Dialog => Launch {
+                executable: "zapg.exe",
+                args: &["--consume-paths-file"],
+                windowless: false,
+            },
+            Self::Recycle => Launch {
+                executable: "zapw.exe",
+                args: &["--yes", "--recycle", "--consume-paths-file"],
+                windowless: true,
+            },
+            Self::QuickDelete => Launch {
+                executable: "zapw.exe",
+                args: &["--yes", "--consume-paths-file"],
+                windowless: true,
+            },
+        }
+    }
+
     pub fn label(self, lang: Language, layout: MenuLayout) -> &'static str {
         match (lang.resolve(), layout, self) {
             (Language::Russian, MenuLayout::Submenu, Self::Dialog) => "Удалить с подтверждением…",
             (Language::Russian, MenuLayout::Submenu, Self::Recycle) => "Переместить в корзину",
             (Language::Russian, MenuLayout::Submenu, Self::QuickDelete) => {
-                "Быстрое удаление (без подтверждения)"
+                "Удалить навсегда (без подтверждения)"
             }
             (Language::Russian, MenuLayout::Flat, Self::Dialog) => "Zap: удалить с подтверждением…",
             (Language::Russian, MenuLayout::Flat, Self::Recycle) => "Zap: переместить в корзину",
             (Language::Russian, MenuLayout::Flat, Self::QuickDelete) => {
-                "Zap: быстрое удаление (без подтверждения)"
+                "Zap: удалить навсегда (без подтверждения)"
             }
             (_, MenuLayout::Submenu, Self::Dialog) => "Delete with confirmation…",
             (_, MenuLayout::Submenu, Self::Recycle) => "Move to Recycle Bin",
-            (_, MenuLayout::Submenu, Self::QuickDelete) => "Quick delete (no confirmation)",
+            (_, MenuLayout::Submenu, Self::QuickDelete) => "Delete permanently (no confirmation)",
             (_, MenuLayout::Flat, Self::Dialog) => "Zap: Delete with confirmation…",
             (_, MenuLayout::Flat, Self::Recycle) => "Zap: Move to Recycle Bin",
-            (_, MenuLayout::Flat, Self::QuickDelete) => "Zap: Quick delete (no confirmation)",
+            (_, MenuLayout::Flat, Self::QuickDelete) => "Zap: Delete permanently (no confirmation)",
         }
     }
 
@@ -111,13 +132,20 @@ impl MenuAction {
                 "Переместить выбранные объекты в корзину через Zap"
             }
             (Language::Russian, Self::QuickDelete) => {
-                "Быстро и безвозвратно удалить выбранные объекты через Zap"
+                "Удалить выбранные объекты навсегда, без подтверждения"
             }
             (_, Self::Dialog) => "Open Zap confirmation dialog for selected items",
             (_, Self::Recycle) => "Move selected items to the Recycle Bin using Zap",
             (_, Self::QuickDelete) => "Permanently delete selected items without confirmation",
         }
     }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Launch {
+    pub executable: &'static str,
+    pub args: &'static [&'static str],
+    pub windowless: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -194,6 +222,16 @@ impl ShellMenuConfig {
             }
         }
         cfg
+    }
+
+    pub fn visible(&self, has_selection: bool, flags: u32) -> bool {
+        const CMF_DEFAULTONLY: u32 = 0x0001;
+        const CMF_NOVERBS: u32 = 0x0008;
+        const CMF_EXTENDEDVERBS: u32 = 0x0100;
+        self.enabled
+            && has_selection
+            && (flags & (CMF_DEFAULTONLY | CMF_NOVERBS)) == 0
+            && (!self.shift_only || (flags & CMF_EXTENDEDVERBS) != 0)
     }
 
     /// Actions to display in menu order, each paired with `separator_before`.

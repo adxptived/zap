@@ -207,6 +207,47 @@ fn handle_info(handle: HANDLE) -> io::Result<ByHandleFileInformation> {
     Ok(info)
 }
 
+/// Non-destructive identity for an explicit retry review. A metadata-only
+/// handle can be opened even when a normal reader would hit a sharing lock.
+/// Do not follow the leaf link and never retain a handle across the operation.
+pub(crate) fn retry_file_identity(path: &Path) -> Option<[u64; 5]> {
+    let wide = to_wide(path);
+    // SAFETY: wide is a live NUL-terminated path. Request no file access;
+    // OPEN_EXISTING cannot create a target. All sharing modes stay allowed.
+    let h = unsafe {
+        CreateFileW(
+            wide.as_ptr(),
+            0,
+            FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+            std::ptr::null(),
+            OPEN_EXISTING,
+            FILE_FLAG_OPEN_REPARSE_POINT,
+            std::ptr::null_mut(),
+        )
+    };
+    if h == INVALID_HANDLE_VALUE {
+        return None;
+    }
+    // SAFETY: CreateFileW transferred this non-invalid handle to us.
+    let owned = unsafe { OwnedHandle::from_raw_handle(h as _) };
+    let info = handle_info(owned.as_raw_handle() as HANDLE).ok()?;
+    let combine = |hi: u32, lo: u32| (u64::from(hi) << 32) | u64::from(lo);
+    let id = combine(info.nFileIndexHigh, info.nFileIndexLow);
+    if info.dwFileAttributes & (FILE_ATTRIBUTE_REPARSE_POINT | FILE_ATTRIBUTE_DIRECTORY) != 0
+        || info.nNumberOfLinks != 1
+        || id == 0
+    {
+        return None;
+    }
+    Some([
+        info.dwVolumeSerialNumber.into(),
+        id,
+        combine(info.ftCreationTime.high, info.ftCreationTime.low),
+        combine(info.ftLastWriteTime.high, info.ftLastWriteTime.low),
+        combine(info.nFileSizeHigh, info.nFileSizeLow),
+    ])
+}
+
 /// Number of hard links to an open file. Overwriting a file with more than
 /// one link would destroy the data seen through the other names too.
 pub fn link_count(file: &std::fs::File) -> io::Result<u32> {
@@ -754,12 +795,20 @@ impl Drop for DirHandle {
 impl DirHandle {
     /// Open the directory at `path` (the traversal root).
     pub fn open(path: &Path) -> io::Result<Self> {
+        Self::open_with_access(path, 0)
+    }
+
+    pub(crate) fn open_for_delete(path: &Path) -> io::Result<Self> {
+        Self::open_with_access(path, ACCESS_DELETE)
+    }
+
+    fn open_with_access(path: &Path, extra: u32) -> io::Result<Self> {
         let handle = with_wide_path_nul(path, |wide| {
             // SAFETY: `wide` is NUL-terminated and outlives the call.
             unsafe {
                 CreateFileW(
                     wide.as_ptr(),
-                    FILE_LIST_DIRECTORY | FILE_READ_ATTRIBUTES | SYNCHRONIZE,
+                    FILE_LIST_DIRECTORY | FILE_READ_ATTRIBUTES | SYNCHRONIZE | extra,
                     FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
                     std::ptr::null(),
                     OPEN_EXISTING,
@@ -1081,16 +1130,6 @@ pub fn is_posix_delete_unsupported(err: &io::Error) -> bool {
     )
 }
 
-/// Returns `true` if `path` carries the reparse-point attribute.
-///
-/// On Windows, junctions (`mklink /J`) are reparse-points but `jwalk` reports
-/// them as regular directories (`jwalk::FileType::is_symlink()` is `false`).
-/// Without this check the scanner would walk *into* the junction target —
-/// exactly the safety hazard `follow_links(false)` is supposed to prevent.
-///
-/// Cost: one `GetFileAttributesW` syscall (no handle, no buffer). Faster
-/// than `std::fs::symlink_metadata`, which opens a handle, queries
-/// `BasicInformation`, and closes the handle.
 /// Query Win32 file attributes in a single `GetFileAttributesW` syscall (no handle).
 pub fn file_attributes(path: &Path) -> io::Result<u32> {
     with_wide_path_nul(path, |wide| {

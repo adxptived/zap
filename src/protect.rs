@@ -17,25 +17,16 @@ pub fn is_filesystem_root(path: &Path) -> io::Result<bool> {
 }
 
 pub fn sanitize_path(path: &Path) -> io::Result<PathBuf> {
-    let canonical = std::fs::canonicalize(path)?;
-    #[cfg(windows)]
-    let canonical = strip_verbatim(canonical);
-    Ok(canonical)
+    // Preserve verbatim syntax and unpaired UTF-16 for all filesystem I/O.
+    std::fs::canonicalize(path)
 }
 
-/// On Windows, canonicalize returns a verbatim path (`\\?\C:\...` or
-/// `\\?\UNC\server\share\...`). Strip the prefix so comparisons in
-/// `is_protected_path` work and `parent()` reports volume roots correctly.
+/// Comparison only; never use this spelling to open a filesystem object.
 #[cfg(windows)]
-fn strip_verbatim(canonical: PathBuf) -> PathBuf {
-    let s = canonical.to_string_lossy();
-    if let Some(unc) = s.strip_prefix(r"\\?\UNC\") {
-        return PathBuf::from(format!(r"\\{unc}"));
-    }
-    if let Some(stripped) = s.strip_prefix(r"\\?\") {
-        return PathBuf::from(stripped);
-    }
-    canonical
+fn comparison_path(path: &str) -> &str {
+    path.strip_prefix(r"\\?\UNC\")
+        .or_else(|| path.strip_prefix(r"\\?\"))
+        .unwrap_or(path)
 }
 
 /// Metadata and canonical identity captured at the destructive API boundary.
@@ -166,7 +157,7 @@ struct ProtectedConfig {
     /// Folders protected themselves (their contents stay deletable): the
     /// current profile and its well-known folders wherever they really
     /// live — a profile outside `<SystemDrive>\Users`, Documents redirected
-    /// to another drive, OneDrive. Lower-cased.
+    /// to another drive, OneDrive.
     exact: Vec<String>,
 }
 
@@ -193,7 +184,7 @@ const PROTECTED_USER_SUBDIRS: &[&str] = &[
 ];
 
 /// `{profile}`, `{profile}\<each PROTECTED_USER_SUBDIRS>` and the extra
-/// folders, lower-cased, for [`ProtectedConfig::exact`].
+/// folders, for [`ProtectedConfig::exact`].
 #[cfg(windows)]
 fn exact_entries(profile: Option<&str>, extra: impl IntoIterator<Item = String>) -> Vec<String> {
     let mut exact: Vec<String> = Vec::new();
@@ -205,9 +196,6 @@ fn exact_entries(profile: Option<&str>, extra: impl IntoIterator<Item = String>)
         }
     }
     exact.extend(extra.into_iter().filter(|p| !p.is_empty()));
-    for entry in &mut exact {
-        *entry = entry.to_lowercase();
-    }
     exact.sort();
     exact.dedup();
     exact
@@ -440,7 +428,14 @@ fn registry_user_shell_folders() -> Option<Vec<String>> {
     }
 
     let mut folders = Vec::new();
-    let mut name_buf = [0u16; 260];
+    // Registry value names are limited by Windows to 16,383 UTF-16 units,
+    // but callers can still feed us malformed or adversarial data. Keep the
+    // buffers bounded and grow them when RegEnumValueW reports a larger value.
+    // The old fixed name buffer retried ERROR_MORE_DATA forever for a long
+    // value name because only the data buffer was resized.
+    const MAX_VALUE_NAME_UNITS: usize = 16 * 1024;
+    const MAX_VALUE_DATA_BYTES: usize = 1024 * 1024;
+    let mut name_buf = vec![0u16; 260];
     let mut data_buf = vec![0u8; 1024];
     let mut index = 0u32;
 
@@ -465,7 +460,22 @@ fn registry_user_shell_folders() -> Option<Vec<String>> {
             break;
         }
         if status == ERROR_MORE_DATA {
-            data_buf.resize(data_len as usize, 0);
+            // `name_len` and `data_len` contain the required capacities for
+            // the failed call. Resize whichever buffer is short, then retry
+            // the same index. If the registry contains an unreasonable
+            // value, skip it instead of spinning or allocating without bound.
+            let required_name = (name_len as usize).saturating_add(1);
+            let required_data = data_len as usize;
+            if required_name > MAX_VALUE_NAME_UNITS || required_data > MAX_VALUE_DATA_BYTES {
+                index = index.saturating_add(1);
+                continue;
+            }
+            if required_name > name_buf.len() {
+                name_buf.resize(required_name, 0);
+            }
+            if required_data > data_buf.len() {
+                data_buf.resize(required_data, 0);
+            }
             continue;
         }
         index += 1;
@@ -474,8 +484,10 @@ fn registry_user_shell_folders() -> Option<Vec<String>> {
         }
         let u16_len = (data_len as usize) / 2;
         let mut wide: Vec<u16> = data_buf[..u16_len * 2]
-            .chunks_exact(2)
-            .map(|c| u16::from_le_bytes([c[0], c[1]]))
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|c| u16::from_le_bytes(*c))
             .collect();
         while wide.last() == Some(&0) {
             wide.pop();
@@ -596,33 +608,43 @@ fn ascii_ci_starts_with(haystack: &[u8], needle: &[u8]) -> bool {
     haystack.len() >= needle.len() && haystack[..needle.len()].eq_ignore_ascii_case(needle)
 }
 
-/// Compare two backslash-separated paths component-wise, ASCII
-/// case-insensitively, ignoring empty components (doubled separators).
-/// Zero allocations — replaces the collect-and-join approach.
 #[cfg(windows)]
-fn components_ci_eq(a: &[u8], b: &[u8]) -> bool {
-    let mut ai = a.split(|&c| c == b'\\').filter(|s| !s.is_empty());
-    let mut bi = b.split(|&c| c == b'\\').filter(|s| !s.is_empty());
-    loop {
-        match (ai.next(), bi.next()) {
-            (None, None) => return true,
-            (Some(x), Some(y)) if x.eq_ignore_ascii_case(y) => {}
-            _ => return false,
-        }
+fn ordinal_eq(a: &str, b: &str) -> bool {
+    if a.is_ascii() && b.is_ascii() {
+        return a.eq_ignore_ascii_case(b);
     }
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn CompareStringOrdinal(
+            a: *const u16,
+            na: i32,
+            b: *const u16,
+            nb: i32,
+            ignore_case: i32,
+        ) -> i32;
+    }
+    let a: Vec<_> = a.encode_utf16().collect();
+    let b: Vec<_> = b.encode_utf16().collect();
+    // SAFETY: lengths count UTF-16 units in the live buffers. CSTR_EQUAL = 2.
+    unsafe { CompareStringOrdinal(a.as_ptr(), a.len() as i32, b.as_ptr(), b.len() as i32, 1) == 2 }
 }
 
 #[cfg(windows)]
-fn components_ci_is_strict_prefix(prefix: &[u8], full: &[u8]) -> bool {
-    let mut pi = prefix.split(|&c| c == b'\\').filter(|s| !s.is_empty());
-    let mut fi = full.split(|&c| c == b'\\').filter(|s| !s.is_empty());
-    loop {
-        match (pi.next(), fi.next()) {
-            (None, Some(_)) => return true,
-            (Some(a), Some(b)) if a.eq_ignore_ascii_case(b) => {}
-            _ => return false,
+fn parts(path: &str) -> impl Iterator<Item = &str> {
+    comparison_path(path)
+        .split(['\\', '/'])
+        .filter(|s| !s.is_empty())
+}
+
+#[cfg(windows)]
+fn components_match(prefix: &str, full: &str, strict_prefix: bool) -> bool {
+    let mut rest = parts(full);
+    for part in parts(prefix) {
+        if !rest.next().is_some_and(|other| ordinal_eq(part, other)) {
+            return false;
         }
     }
+    rest.next().is_some() == strict_prefix
 }
 
 #[cfg(windows)]
@@ -630,24 +652,19 @@ fn children_cannot_be_protected_with(cfg: &ProtectedConfig, canonical_parent: &P
     if canonical_parent.as_os_str().is_empty() {
         return false;
     }
-    let path_str = canonical_parent.to_string_lossy();
-    let mut pb_parent = path_str.as_bytes();
-    while pb_parent.last() == Some(&b'\\') {
-        pb_parent = &pb_parent[..pb_parent.len() - 1];
-    }
-    if pb_parent.is_empty() {
+    let Some(parent) = canonical_parent.to_str() else {
+        return false;
+    };
+    let parent = comparison_path(parent).trim_end_matches('\\');
+    if parent.is_empty()
+        || cfg
+            .exact
+            .iter()
+            .any(|folder| components_match(parent, folder, true))
+    {
         return false;
     }
-
-    // Any exact protected folder strictly beneath `canonical_parent`?
-    if cfg.exact.iter().any(|folder| {
-        let fb = folder.as_bytes();
-        fb.len() > pb_parent.len()
-            && ascii_ci_starts_with(fb, pb_parent)
-            && fb[pb_parent.len()] == b'\\'
-    }) {
-        return false;
-    }
+    let pb_parent = parent.as_bytes();
 
     for (i, prefix) in cfg.prefixes.iter().enumerate() {
         let pb = prefix.as_bytes();
@@ -682,7 +699,7 @@ fn children_cannot_be_protected_with(cfg: &ProtectedConfig, canonical_parent: &P
             let user_rel = &rest[start..];
             if PROTECTED_USER_SUBDIRS
                 .iter()
-                .any(|dir| components_ci_is_strict_prefix(user_rel, dir.as_bytes()))
+                .any(|dir| components_match(std::str::from_utf8(user_rel).unwrap(), dir, true))
             {
                 return false;
             }
@@ -715,12 +732,12 @@ pub fn is_protected_path(path: &Path) -> bool {
 #[cfg(windows)]
 fn is_protected_with(cfg: &ProtectedConfig, path: &Path) -> bool {
     let path_str = path.to_string_lossy();
-    let path_bytes = path_str.as_bytes();
+    let path_bytes = comparison_path(&path_str).as_bytes();
 
     if cfg
         .exact
         .iter()
-        .any(|folder| components_ci_eq(path_bytes, folder.as_bytes()))
+        .any(|folder| components_match(&path_str, folder, false))
     {
         return true;
     }
@@ -761,7 +778,7 @@ fn is_protected_with(cfg: &ProtectedConfig, path: &Path) -> bool {
             let user_rel = &rest[start..];
             if PROTECTED_USER_SUBDIRS
                 .iter()
-                .any(|dir| components_ci_eq(user_rel, dir.as_bytes()))
+                .any(|dir| components_match(std::str::from_utf8(user_rel).unwrap(), dir, false))
             {
                 return true;
             }
@@ -917,29 +934,48 @@ mod tests {
 
     #[test]
     #[cfg(windows)]
-    fn test_strip_verbatim_prefix() {
-        assert_eq!(
-            strip_verbatim(PathBuf::from(r"\\?\C:\dir")),
-            PathBuf::from(r"C:\dir")
-        );
-        assert_eq!(
-            strip_verbatim(PathBuf::from(r"\\?\UNC\server\share\dir")),
-            PathBuf::from(r"\\server\share\dir")
-        );
-        assert_eq!(
-            strip_verbatim(PathBuf::from(r"C:\plain")),
-            PathBuf::from(r"C:\plain")
-        );
+    fn native_parent_preserves_utf16() {
+        use std::os::windows::ffi::OsStringExt;
+        let temp = create_test_dir();
+        let parent = temp.join(std::ffi::OsString::from_wide(&[0xd800]));
+        std::fs::create_dir(&parent).unwrap();
+        let native = validate_parent_dir(&parent, false).unwrap();
+        assert_eq!(native, std::fs::canonicalize(&parent).unwrap());
+        assert!(native.to_str().is_none());
+        crate::winapi::DirHandle::open(&native).unwrap();
+        std::fs::remove_dir(&parent).unwrap();
+        std::fs::remove_dir(temp).unwrap();
+    }
+
+    #[test]
+    #[cfg(windows)]
+    fn redirected_unicode_protection() {
+        let cfg = ProtectedConfig {
+            prefixes: vec![],
+            users_index: 0,
+            exact: exact_entries(
+                None,
+                [
+                    r"E:\Данные\Документы".into(),
+                    r"\\server\share\École".into(),
+                ],
+            ),
+        };
+        for folder in [r"\\?\E:\ДАННЫЕ\документы", r"\\?\UNC\SERVER\share\école"] {
+            let folder = Path::new(folder);
+            assert!(is_protected_with(&cfg, folder));
+            assert!(!children_cannot_be_protected_with(
+                &cfg,
+                folder.parent().unwrap()
+            ));
+            assert!(!is_protected_with(&cfg, &folder.join("content")));
+        }
     }
 
     #[test]
     #[cfg(windows)]
     fn test_network_share_root_is_filesystem_root() {
-        // `\\server\share\` (and a mapped drive letter, which canonicalizes
-        // to it) is the root of a remote volume and must be refused.
-        assert!(strip_verbatim(PathBuf::from(r"\\?\UNC\server\share\"))
-            .parent()
-            .is_none());
+        assert!(Path::new(r"\\?\UNC\server\share\").parent().is_none());
         let share = Path::new(r"\\localhost\C$\");
         if share.exists() {
             let err = validate_delete_target(share, true)

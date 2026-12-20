@@ -119,39 +119,46 @@ impl EntryRemover {
         if self.shred && !is_dir && !is_link {
             return self.shred_entry(parent, name);
         }
-        crate::delete::retry::retry_transient(self.impact, || self.unlink(parent, name, is_dir))
+        self.unlink(parent, name, is_dir)
     }
 
     /// Remove `name` from `parent` without needing to know file vs dir type
     /// upfront (reparse points are always unlinked, never traversed).
     pub(crate) fn unlink_any(&self, parent: &DirHandle, name: &[u16]) -> io::Result<()> {
-        crate::delete::retry::retry_transient(self.impact, || {
-            match parent.delete_file_on_close(name) {
-                winapi::FastDeleteOutcome::Deleted => return Ok(()),
-                winapi::FastDeleteOutcome::IsDir | winapi::FastDeleteOutcome::Fallback => {}
-                winapi::FastDeleteOutcome::Err(err) => return Err(err),
-            }
-            let handle = parent.open_nt_entry_any(name)?;
-            match self.delete_open_nt(&handle) {
-                Err(err) if err.kind() == io::ErrorKind::PermissionDenied => {
-                    drop(handle);
-                    let Ok(handle) =
-                        parent.open_entry_any(name, ACCESS_DELETE | ACCESS_WRITE_ATTRIBUTES)
-                    else {
-                        return Err(err);
-                    };
-                    if !winapi::clear_readonly(&handle).unwrap_or(false) {
-                        return Err(err);
-                    }
-                    self.delete_open(&handle)
+        match parent.delete_file_on_close(name) {
+            winapi::FastDeleteOutcome::Deleted => return Ok(()),
+            winapi::FastDeleteOutcome::IsDir | winapi::FastDeleteOutcome::Fallback => {}
+            winapi::FastDeleteOutcome::Err(err) => return Err(err),
+        }
+        let handle = parent.open_nt_entry_any(name)?;
+        match self.delete_open_nt(&handle) {
+            Err(err)
+                if err.kind() == io::ErrorKind::PermissionDenied
+                    && !matches!(err.raw_os_error(), Some(32 | 33)) =>
+            {
+                drop(handle);
+                let Ok(handle) =
+                    parent.open_entry_any(name, ACCESS_DELETE | ACCESS_WRITE_ATTRIBUTES)
+                else {
+                    return Err(err);
+                };
+                if !winapi::clear_readonly(&handle).unwrap_or(false) {
+                    return Err(err);
                 }
-                other => other,
+                self.delete_open(&handle)
             }
-        })
+            other => other,
+        }
     }
 
     /// Delete an already-open empty directory handle.
     pub(crate) fn delete_open_dir(&self, dir: &DirHandle) -> io::Result<()> {
+        if self.shred {
+            return self.delete_open_dir_once(dir);
+        }
+        crate::delete::retry::retry_pinned(dir, self.impact, |held| self.delete_open_dir_once(held))
+    }
+    fn delete_open_dir_once(&self, dir: &DirHandle) -> io::Result<()> {
         if self.posix_supported.load(Ordering::Relaxed) {
             match dir.delete_posix() {
                 Err(err) if winapi::is_posix_delete_unsupported(&err) => {
@@ -164,6 +171,14 @@ impl EntryRemover {
     }
 
     fn delete_open_nt(&self, handle: &winapi::NtHandle) -> io::Result<()> {
+        if self.shred {
+            return self.delete_open_nt_once(handle);
+        }
+        crate::delete::retry::retry_pinned(handle, self.impact, |held| {
+            self.delete_open_nt_once(held)
+        })
+    }
+    fn delete_open_nt_once(&self, handle: &winapi::NtHandle) -> io::Result<()> {
         if self.posix_supported.load(Ordering::Relaxed) {
             match handle.delete_posix() {
                 Err(err) if winapi::is_posix_delete_unsupported(&err) => {
@@ -179,7 +194,10 @@ impl EntryRemover {
     fn unlink(&self, parent: &DirHandle, name: &[u16], is_dir: bool) -> io::Result<()> {
         let handle = parent.open_nt_entry(name, is_dir)?;
         match self.delete_open_nt(&handle) {
-            Err(err) if err.kind() == io::ErrorKind::PermissionDenied => {
+            Err(err)
+                if err.kind() == io::ErrorKind::PermissionDenied
+                    && !matches!(err.raw_os_error(), Some(32 | 33)) =>
+            {
                 drop(handle);
                 // A read-only entry on a volume without POSIX delete: the
                 // attribute has to go first, which needs a handle with
@@ -204,7 +222,10 @@ impl EntryRemover {
         let access = ACCESS_DELETE | ACCESS_WRITE_DATA;
         let handle = match parent.open_entry(name, access, false) {
             // Read-only files refuse write access: clear the attribute first.
-            Err(err) if err.kind() == io::ErrorKind::PermissionDenied => {
+            Err(err)
+                if err.kind() == io::ErrorKind::PermissionDenied
+                    && !matches!(err.raw_os_error(), Some(32 | 33)) =>
+            {
                 let attrs = parent.open_entry(name, ACCESS_WRITE_ATTRIBUTES, false)?;
                 if !winapi::clear_readonly(&attrs)? {
                     return Err(err);
@@ -228,6 +249,12 @@ impl EntryRemover {
     /// Delete an open entry: POSIX semantics where the volume supports
     /// them, the classic disposition otherwise.
     fn delete_open(&self, handle: &OwnedHandle) -> io::Result<()> {
+        if self.shred {
+            return self.delete_open_once(handle);
+        }
+        crate::delete::retry::retry_pinned(handle, self.impact, |held| self.delete_open_once(held))
+    }
+    fn delete_open_once(&self, handle: &OwnedHandle) -> io::Result<()> {
         if self.posix_supported.load(Ordering::Relaxed) {
             match winapi::delete_posix(handle) {
                 Err(err) if winapi::is_posix_delete_unsupported(&err) => {
@@ -244,7 +271,7 @@ pub(crate) struct TreeDeleter<'a> {
     impact: Impact,
     sink: &'a dyn FailureSink,
     /// Entries removed so far (files, links and directories).
-    pub removed: AtomicU64,
+    removed: &'a AtomicU64,
     on_progress: Option<&'a (dyn Fn(u64) + Sync)>,
     remover: EntryRemover,
 }
@@ -254,12 +281,13 @@ impl<'a> TreeDeleter<'a> {
         shred: bool,
         impact: Impact,
         sink: &'a dyn FailureSink,
+        removed: &'a AtomicU64,
         on_progress: Option<&'a (dyn Fn(u64) + Sync)>,
     ) -> Self {
         Self {
             impact,
             sink,
-            removed: AtomicU64::new(0),
+            removed,
             on_progress,
             remover: EntryRemover::new(impact, shred),
         }
@@ -277,13 +305,6 @@ impl<'a> TreeDeleter<'a> {
                 false
             }
         }
-    }
-
-    /// Unlink one entry relative to `parent` without knowing file vs dir upfront.
-    pub(crate) fn unlink_any(&self, parent: &DirHandle, name: &[u16]) -> io::Result<()> {
-        self.remover.unlink_any(parent, name)?;
-        self.record_removed();
-        Ok(())
     }
 
     /// Delete a direct child directory `name` (at `sub_path`) relative to an
@@ -304,7 +325,10 @@ impl<'a> TreeDeleter<'a> {
         let (handle, has_delete_access) = match parent.open_child_for_delete(name) {
             Ok(h) => (h, true),
             Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(()),
-            Err(err) if err.kind() == io::ErrorKind::PermissionDenied => {
+            Err(err)
+                if err.kind() == io::ErrorKind::PermissionDenied
+                    && !matches!(err.raw_os_error(), Some(32 | 33)) =>
+            {
                 match parent.open_child(name) {
                     Ok(h) => (h, false),
                     Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
@@ -322,7 +346,9 @@ impl<'a> TreeDeleter<'a> {
                     "cancelled by user",
                 ));
             }
-            return Err(io::Error::other("some entries inside directory failed"));
+            // The caller attaches this root's own bounded report. Do not
+            // expose an anonymous error for a failed descendant.
+            return Err(io::Error::other("directory not completely processed"));
         }
         if has_delete_access {
             match self.remover.delete_open_dir(&handle) {
@@ -337,7 +363,7 @@ impl<'a> TreeDeleter<'a> {
                 }
                 Err(err)
                     if err.kind() == io::ErrorKind::PermissionDenied
-                        || crate::delete::retry::is_transient_lock(&err) => {}
+                        && !matches!(err.raw_os_error(), Some(32 | 33)) => {}
                 Err(err) => {
                     drop(handle);
                     return Err(err);
@@ -423,6 +449,11 @@ impl<'a> TreeDeleter<'a> {
             if crate::stop::is_stop_requested() {
                 return false;
             }
+            // A count cap alone is insufficient on filesystems supporting
+            // unusually long names. Keep scratch names within 64 Ki UTF-16 units.
+            if names.len().saturating_add(raw.name.len()) > 64 * 1024 {
+                flush(&mut files, &mut subdirs, &mut names);
+            }
             let name_start = names.len() as u32;
             let name_len = raw.name.len() as u32;
             names.extend_from_slice(raw.name);
@@ -470,7 +501,10 @@ impl<'a> TreeDeleter<'a> {
         let (handle, has_delete_access) = match parent.open_child_for_delete(sub.name) {
             Ok(h) => (h, true),
             Err(err) if err.kind() == io::ErrorKind::NotFound => return true,
-            Err(err) if err.kind() == io::ErrorKind::PermissionDenied => {
+            Err(err)
+                if err.kind() == io::ErrorKind::PermissionDenied
+                    && !matches!(err.raw_os_error(), Some(32 | 33)) =>
+            {
                 match parent.open_child(sub.name) {
                     Ok(h) => (h, false),
                     Err(e) if e.kind() == io::ErrorKind::NotFound => return true,
@@ -503,7 +537,7 @@ impl<'a> TreeDeleter<'a> {
                 }
                 Err(err)
                     if err.kind() == io::ErrorKind::PermissionDenied
-                        || crate::delete::retry::is_transient_lock(&err) => {}
+                        && !matches!(err.raw_os_error(), Some(32 | 33)) => {}
                 Err(err) => {
                     drop(handle);
                     self.sink.record(&sub_path, &err);
@@ -535,6 +569,7 @@ impl<'a> TreeDeleter<'a> {
             if crate::stop::is_stop_requested() {
                 return false;
             }
+            let depth = MAX_PARALLEL_DEPTH + stack.len();
             let top = stack.last_mut().expect("root frame remains until return");
             let (dir, handle) = top
                 .child
@@ -550,6 +585,11 @@ impl<'a> TreeDeleter<'a> {
                     };
                     if raw.is_dir() && !raw.is_reparse_point() {
                         let next_path = winapi::join_wide(dir, &next.name);
+                        if depth >= crate::scan::DEPTH_LIMIT {
+                            self.sink.record(&next_path, &crate::scan::depth_limit());
+                            top.clean = false;
+                            continue;
+                        }
                         match handle.open_child(&next.name) {
                             Ok(child) => stack.push(frame(Some((next, next_path, child)))),
                             Err(err) if err.kind() == io::ErrorKind::NotFound => {}
