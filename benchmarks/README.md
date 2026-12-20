@@ -18,16 +18,16 @@ pwsh -File .\benchmarks\status-smoke.ps1 -ZapwExe .\target\release\zapw.exe
 ## Scenario definitions
 
 - `tree` — direct CLI deletion of one disposable tree.
-- `cli-batches` / `explorer-files` — synthetic CLI batches; these do **not** measure Explorer COM activation.
-- `shell-verb` uses the registered Explorer verb through `benchmarks/shell-verb-harness.ps1`; it must be run on a disposable folder after menu registration. The harness intentionally fails when the installed verb is absent, rather than falling back to direct CLI deletion.
-- `status-smoke.ps1` validates selected-item deletion and preservation of a control item.
+- `cli-batches` / `explorer-files` — synthetic CLI batches supporting `-DryRun` (preview, then harness cleanup); these do **not** measure Explorer COM activation.
+- `shell-verb` requires the English flat menu and uses the registered Explorer verb through `benchmarks/shell-verb-harness.ps1`; it must be run on a disposable folder after menu registration. The harness intentionally fails when the installed verb is absent, rather than falling back to direct CLI deletion.
+- `status-smoke.ps1` validates selected-item deletion and preservation of a control item. It reports a new sibling `zapg.exe` window as an observation, not a requirement: settings and short operations can suppress the HUD.
 
 The summary CSV uses nearest-rank percentiles: p50 is the smallest sample at or above the 50th percentile, and p95 uses the same rule at 95%. Traced runs must not be compared with untraced runs.
 
 ## Explorer 4000-file manual checklist
 
 1. Create a disposable folder with 4000 files + 10 subfolders.
-2. Select all 4010 items in Windows Explorer → right-click → Zap → **Quick delete**.
+2. Select all 4010 items in Windows Explorer → right-click → Zap → **Delete permanently (no confirmation)**.
 3. While running / immediately after, check process count: `(Get-Process zapw -ErrorAction SilentlyContinue | Measure-Object).Count`.
 4. Verify remaining entries in the folder (`0` expected).
 5. Repeat for **Move to Recycle Bin** and **Delete with confirmation…** (1 `zapg` window, 4010 items listed).
@@ -70,6 +70,8 @@ For UI parity, also test preview, confirmation, drop, recycle, shred, Stop and
 Pause on disposable targets, then close while running and while paused. Verify
 that **Return** leaves the operation unchanged, **Stop and close** waits for the
 worker, and reopening the app doesn't resume the old operation. Repeat on the
-release binary with RDP, integrated graphics, and different monitor DPIs. The
-legacy comparison build is `cargo build -p zapg --no-default-features`; it writes
-to the same binary path, so save an independently named copy if comparing both.
+release binary with RDP, integrated graphics and different monitor DPIs.
+GPUI is mandatory in the Windows application, even with default features disabled.
+Read-only synthetic notices, failure reports, HUD data and the isolated Windows
+lock probe are described in docs/VERIFY_RU.md. Do not use the active shell verb
+harness to check item visibility. An older build is only for a separate A/B test.

@@ -20,6 +20,7 @@ if ($actualHash -ne $expectedHash) {
 Write-Host 'Hash verified' -ForegroundColor green
 
 Write-Host 'Installing Zap' -ForegroundColor cyan
-& $installerPath /VERYSILENT | Out-Null
+$setup = Start-Process -FilePath $installerPath -ArgumentList '/VERYSILENT', '/NORESTART' -Wait -PassThru
+if ($setup.ExitCode -ne 0) { throw "Zap setup failed (exit code $($setup.ExitCode))" }
 
 Write-Host 'Successfully Installed Zap' -ForegroundColor green

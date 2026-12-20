@@ -141,12 +141,12 @@ function Build-Release {
 
 function Build-Optimized {
     Write-Step "Cargo optimized release build"
-    Invoke-Checked "cargo" "build" "--profile" "release-optimized"
+    Invoke-Checked "cargo" "build" "--locked" "--workspace" "--profile" "release-optimized"
 }
 
 function Run-Tests {
     Write-Step "Cargo tests"
-    Invoke-Checked "cargo" "test"
+    Invoke-Checked "cargo" "test" "--locked" "--workspace" "--" "--test-threads=1"
 }
 
 function Run-Lint {
@@ -154,7 +154,7 @@ function Run-Lint {
     Invoke-Checked "cargo" "fmt" "--" "--check"
 
     Write-Step "Clippy"
-    Invoke-Checked "cargo" "clippy" "--all-targets" "--" "-D" "warnings"
+    Invoke-Checked "cargo" "clippy" "--locked" "--workspace" "--all-targets" "--" "-D" "warnings"
 }
 
 function Stage-Binaries {
@@ -179,15 +179,32 @@ function Stage-Binaries {
 
 function Build-Portable {
     Write-Step "Portable ZIP"
+    New-Item -ItemType Directory -Force -Path (Split-Path $PortablePath) | Out-Null
     $PortableDir = Join-Path $BuildDir "portable"
     Remove-Item -LiteralPath $PortableDir -Recurse -Force -ErrorAction SilentlyContinue
     New-Item -ItemType Directory -Force -Path $PortableDir | Out-Null
-    foreach ($Name in @("zap.exe", "zapw.exe", "zapg.exe", "zapg.exe.manifest", "zapw.exe.manifest", "zap.ico")) {
+    $PortableFiles = @("zap.exe", "zapw.exe", "zapg.exe", "zap_shell.dll", "zapg.exe.manifest", "zapw.exe.manifest", "zap.ico")
+    foreach ($Name in $PortableFiles) {
         Copy-RequiredFile (Join-Path $BinDir $Name) (Join-Path $PortableDir $Name)
     }
     if (Test-Path -LiteralPath $PortablePath) { Remove-Item -LiteralPath $PortablePath -Force }
     Compress-Archive -Path (Join-Path $PortableDir "*") -DestinationPath $PortablePath -CompressionLevel Optimal
     Require-File $PortablePath
+    Add-Type -AssemblyName System.IO.Compression.FileSystem
+    $zip = [IO.Compression.ZipFile]::OpenRead($PortablePath)
+    try {
+        if ($zip.Entries.Count -ne $PortableFiles.Count) { throw 'Unexpected portable ZIP contents' }
+        foreach ($Name in $PortableFiles) {
+            $entry = $zip.GetEntry($Name)
+            if (!$entry -or !$entry.Length) { throw "Missing or empty ZIP entry: $Name" }
+            $stream = $entry.Open()
+            try { $hash = (Get-FileHash -InputStream $stream -Algorithm SHA256).Hash }
+            finally { $stream.Dispose() }
+            if ($hash -ne (Get-FileHash -LiteralPath (Join-Path $BinDir $Name)).Hash) {
+                throw "ZIP content mismatch: $Name"
+            }
+        }
+    } finally { $zip.Dispose() }
 }
 
 function Build-Installer {
@@ -198,7 +215,13 @@ function Build-Installer {
     $Version = (Select-String -Path (Join-Path $Root "Cargo.toml") -Pattern '^version\s*=\s*"([^"]+)"' | Select-Object -First 1).Matches[0].Groups[1].Value
     Invoke-Checked $InnoCompiler "/DMyAppVersion=$Version" (Join-Path $DistDir "zap.iss")
     Require-File $InstallerPath
+    if (!(Get-Item -LiteralPath $InstallerPath).Length) { throw 'Empty installer' }
     Sign-Files @($InstallerPath)
+    $checksums = foreach ($path in @($InstallerPath, $PortablePath)) {
+        "{0}  {1}" -f (Get-FileHash -LiteralPath $path -Algorithm SHA256).Hash, (Split-Path $path -Leaf)
+    }
+    $checksums | Set-Content -LiteralPath (Join-Path $DistDir 'output\SHA256SUMS') -Encoding ASCII
+    $checksums
 }
 
 function Clean-Artifacts {

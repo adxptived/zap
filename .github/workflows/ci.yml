@@ -21,7 +21,7 @@ jobs:
       - name: Check formatting
         run: cargo fmt --all -- --check
       - name: Clippy (deny warnings)
-        run: cargo clippy --all-targets -- -D warnings
+        run: cargo clippy --locked --workspace --all-targets -- -D warnings
 
   test:
     name: Test (${{ matrix.os }})
@@ -35,7 +35,10 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
       - name: Run tests
-        run: cargo test --all-targets
+        run: cargo test --locked --workspace --future-incompat-report -- --test-threads=1
+      - name: Windows Clippy
+        if: runner.os == 'Windows'
+        run: cargo clippy --locked --workspace --all-targets -- -D warnings
 
   build:
     name: Release build (Windows)
@@ -45,16 +48,19 @@ jobs:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
-      - name: Build release binaries
-        run: cargo build --release
-      - name: Compile GPUI frontend
-        run: cargo check --bin zapg --features gpui
+      - name: Build locked optimized workspace and verify packages
+        shell: powershell
+        run: .\rebuild.ps1 -Full
       - name: Upload binaries
         uses: actions/upload-artifact@v4
         with:
           name: zap-windows-x64
           path: |
-            target/release/zap.exe
-            target/release/zapw.exe
-            target/release/zapg.exe
+            bin/zap.exe
+            bin/zapw.exe
+            bin/zapg.exe
+            bin/zap_shell.dll
+            dist/output/Zap-Setup.exe
+            dist/output/Zap-Portable.zip
+            dist/output/SHA256SUMS
           if-no-files-found: error

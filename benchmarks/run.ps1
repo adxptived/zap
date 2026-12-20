@@ -49,11 +49,12 @@ if ($Scenario -eq 'explorer-files') {
       $allPaths.Add($filePath)
     }
     $sw = [Diagnostics.Stopwatch]::StartNew()
+    $mode = if ($DryRun) { '--dry-run' } else { '--yes' }
     $batchSize = 250
     for ($offset = 0; $offset -lt $allPaths.Count; $offset += $batchSize) {
       $take = [math]::Min($batchSize, $allPaths.Count - $offset)
       $batch = $allPaths.GetRange($offset, $take)
-      $argList = @('--yes', '--no-journal', '--no-size-preview', '--impact', 'balanced', '--') + $batch
+      $argList = @($mode, '--no-journal', '--no-size-preview', '--impact', 'balanced', '--') + $batch
       & $exe @argList
       if ($LASTEXITCODE -ne 0) {
         throw "zap exited with code $LASTEXITCODE at offset $offset"
@@ -61,8 +62,9 @@ if ($Scenario -eq 'explorer-files') {
     }
     $sw.Stop()
     $remaining = @(Get-ChildItem -LiteralPath $root -Force).Count
-    if ($remaining -ne 0) {
-      throw "Expected 0 remaining entries in $root, found $remaining"
+    $expected = if ($DryRun) { $allPaths.Count } else { 0 }
+    if ($remaining -ne $expected) {
+      throw "Expected $expected remaining entries in $root, found $remaining"
     }
     Write-Output ("explorer-files: count={0} subdirs=10 wall_ms={1:F1}" -f $Count, $sw.Elapsed.TotalMilliseconds)
   } finally {
@@ -85,8 +87,7 @@ if ($Scenario -eq 'shell-verb') {
       }
       $control = Join-Path $root 'control.txt'; [IO.File]::WriteAllText($control, 'control')
       $sw = [Diagnostics.Stopwatch]::StartNew()
-      & pwsh -NoProfile -File $shellHarness -Root $root -Selected $selected
-      if ($LASTEXITCODE -ne 0) { throw "Explorer shell harness failed: $LASTEXITCODE" }
+      & $shellHarness -Root $root -Selected $selected.ToArray()
       do { Start-Sleep -Milliseconds 50 } while ((@(Get-ChildItem -LiteralPath $root -Filter 'selected-*.txt').Count -gt 0) -and $sw.Elapsed.TotalSeconds -lt 120)
       $sw.Stop()
       $remaining = @(Get-ChildItem -LiteralPath $root -Filter 'selected-*.txt').Count

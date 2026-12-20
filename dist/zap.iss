@@ -42,7 +42,7 @@ Name: "english"; MessagesFile: "compiler:Default.isl"
 Source: "..\bin\zap.exe"; DestDir: "{app}\bin"; Flags: ignoreversion
 Source: "..\bin\zapw.exe"; DestDir: "{app}\bin"; Flags: ignoreversion
 Source: "..\bin\zapg.exe"; DestDir: "{app}\bin"; Flags: ignoreversion
-Source: "..\bin\zap_shell.dll"; DestDir: "{app}\bin"; Flags: ignoreversion restartreplace uninsrestartdelete; BeforeInstall: MoveOldShellDll
+Source: "..\bin\zap_shell.dll"; DestDir: "{app}\bin"; Flags: ignoreversion uninsrestartdelete; BeforeInstall: PrepareShellExtension
 Source: "..\bin\zapg.exe.manifest"; DestDir: "{app}\bin"; Flags: ignoreversion
 Source: "..\bin\zapw.exe.manifest"; DestDir: "{app}\bin"; Flags: ignoreversion
 Source: "..\bin\zap.ico"; DestDir: "{app}\bin"; Flags: ignoreversion
@@ -52,8 +52,8 @@ Source: "..\bin\zap.ico"; DestDir: "{app}\bin"; Flags: ignoreversion
 ; Python helpers replaced by zapg.exe --register-menu / --unregister-menu
 Type: files; Name: "{app}\bin\register-context-menu.exe"
 Type: files; Name: "{app}\bin\unregister-context-menu.exe"
-; Staged renames of in-use shell extension DLL from prior upgrades
-Type: files; Name: "{app}\bin\zap_shell.dll.old*"
+; Do not delete staged DLLs during setup: Explorer may still have one mapped.
+; They are harmless and can be cleaned after a reboot.
 ; Start Menu group of the pre-rename "Turbo Delete" installs
 Type: filesandordirs; Name: "{userprograms}\Turbo Delete"
 
@@ -62,11 +62,30 @@ Name: "{group}\Zap"; Filename: "{app}\bin\zapg.exe"
 Name: "{group}\Zap Settings"; Filename: "{app}\bin\zapg.exe"; Parameters: "--settings"
 
 [Code]
-procedure MoveOldShellDll();
+var
+    RegistrationFailed: Boolean;
+
+function RunMenuCommand(Argument: String): Boolean;
+var
+    Code: Integer;
+begin
+    Result := Exec(ExpandConstant('{app}\bin\zapg.exe'), Argument, '', SW_HIDE, ewWaitUntilTerminated, Code);
+    Result := Result and (Code = 0);
+    if not Result then
+        Log(Format('zapg %s failed (code %d)', [Argument, Code]));
+end;
+
+procedure PrepareShellExtension();
 var
     DllPath, TempPath: String;
     I: Integer;
 begin
+    // Remove old registrations before copying a DLL that Explorer may have
+    // loaded. The notification is asynchronous and never re-enters Explorer
+    // during this installer callback.
+    if FileExists(ExpandConstant('{app}\bin\zapg.exe')) then
+        if not RunMenuCommand('--unregister-menu') then
+            RaiseException('Could not unregister the old Zap menu.');
     DllPath := ExpandConstant('{app}\bin\zap_shell.dll');
     if not FileExists(DllPath) then
         exit;
@@ -83,18 +102,27 @@ end;
 
 procedure CurStepChanged(CurStep: TSetupStep);
 begin
-    if CurStep = ssPostInstall 
-     then EnvAddPath(ExpandConstant('{app}') +'\bin');
+    if CurStep = ssPostInstall then begin
+        EnvAddPath(ExpandConstant('{app}') +'\bin');
+        RegistrationFailed := not RunMenuCommand('--register-menu');
+        if RegistrationFailed then
+            SuppressibleMsgBox('Zap files installed, but Explorer menu registration failed.', mbError, MB_OK, IDOK);
+    end;
+end;
+
+function GetCustomSetupExitCode(): Integer;
+begin
+    Result := 0;
+    if RegistrationFailed then Result := 10;
 end;
 
 procedure CurUninstallStepChanged(CurUninstallStep: TUninstallStep);
 begin
+    if CurUninstallStep = usUninstall then begin
+        if FileExists(ExpandConstant('{app}\bin\zapg.exe')) then
+            if not RunMenuCommand('--unregister-menu') then
+                SuppressibleMsgBox('Could not remove the Zap Explorer menu.', mbError, MB_OK, IDOK);
+    end;
     if CurUninstallStep = usPostUninstall
     then EnvRemovePath(ExpandConstant('{app}') +'\bin');
 end;
-
-[Run]
-Filename: "{app}\bin\zapg.exe"; Parameters: "--register-menu"; Flags: runascurrentuser waituntilterminated
-
-[UninstallRun]
-Filename: "{app}\bin\zapg.exe"; Parameters: "--unregister-menu"; Flags: runascurrentuser waituntilterminated; RunOnceId: "UnregisterZapContextMenu"
