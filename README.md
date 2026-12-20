@@ -14,30 +14,13 @@
   <a href="LICENSE.txt"><img src="https://img.shields.io/badge/license-Apache--2.0-blue" alt="License" /></a>
 </p>
 
-<p align="center">
-  <img src="assets/screenshots/gpui-main.png" width="407" alt="Zap GPUI main window" />
-</p>
+> **Zap Next · local GPUI candidate, not an upstream installer.**
+> Build these sources. Old published screenshots and installers do not represent
+> this candidate. Read [Windows verification and fixture instructions](docs/VERIFY_RU.md)
+> before trying it with any files. The GUI runs on Windows. Every Zap-owned window
+> uses GPUI, including worker status, startup errors and structured failure reports.
 
-Deleting `node_modules`, build output or a huge checkout with Explorer can take
-minutes. Zap does it in seconds: it walks and deletes the tree in parallel and
-removes each folder the moment it is empty. Right-click, confirm, done.
-
-## Download
-
-| File | |
-| --- | --- |
-| [`Zap-Setup.exe`](https://github.com/adxptived/zap/releases/latest/download/Zap-Setup.exe) | Installs Zap and adds it to the Explorer menu |
-| [`Zap-Portable.zip`](https://github.com/adxptived/zap/releases/latest/download/Zap-Portable.zip) | The same programs, no installation |
-
-Or from PowerShell:
-
-```powershell
-irm https://raw.githubusercontent.com/adxptived/zap/master/dist/install.ps1 | iex
-```
-
-The installer is per-user (no admin rights) and puts `zap` on your `PATH`.
-The binaries are not code-signed yet, so Windows SmartScreen may ask once:
-**More info → Run anyway**.
+**Large queues.** Folders stream through bounded batches. Explicit input lists have a separate hard limit of 4096 roots and 8 MiB of native path data. An invalid or oversized selection is rejected, not partially executed. For a busy computer start with `--impact low`. Use preview first. Do not substitute the parent folder for a subset of files: this would also select unrelated entries.
 
 ## Using it
 
@@ -45,37 +28,31 @@ Right-click files or folders in Explorer and open **Zap**:
 
 | Menu item | What happens |
 | --- | --- |
-| **Delete with confirmation…** | Opens the dialog above: size, item count, and a choice of action |
-| **Move to Recycle Bin** | Recycled immediately, restorable with Undo |
-| **Quick delete (no confirmation)** | Deleted permanently and immediately; a message appears only if something fails |
+| **Delete with confirmation…** | Opens a review dialog: size, item count, and a choice of action |
+| **Move to Recycle Bin** | Moved to the bin when supported. A failed recycle is not converted into deletion. |
+| **Delete permanently (no confirmation)** | Starts a permanent operation immediately. Check your selection first; no undo. |
 
-Right-clicking the empty space of a folder offers **Delete current folder…**,
+Right-clicking the empty space of a folder offers **Zap: Delete open folder…**,
 which always asks first.
 
 ### Operation results
 
-Zap separates the overall result from individual failures. A run that removes
-41 of 42 items is shown as **Partially completed**, not as a total failure. The
-result view lists each item that could not be removed and explains why it was
-skipped, for example because another process is using the file or access was
-denied. You can retry only failed items, retry them as administrator, copy a
-full report, or open the journal.
+The read-only report groups failed roots by cause. Open a row for the full path
+and details; copy one path or the report explicitly. Successful and cancelled
+items are excluded from retries. Only unchanged, independently verified regular
+files may go back to a review queue, with the original method. Unverified files,
+links, whole folders and filtered requests need a new selection. A report is
+never an instruction to delete; the operator must still start the reviewed job.
 
-If **Ignore individual errors** is enabled in Settings, Zap continues after
-per-item failures. Those objects are marked as skipped and remain available in
-the report; the setting never turns a failed deletion into a success.
+Opening a locked file can fail when another app is using it. Close the owning
+app or wait, then review what remains. Zap does not terminate that application.
+Where a Windows handle is already available, a short cancel-aware wait may
+retry the same operation on that same handle, not reopen the path by name.
 
-Multi-selects of any size (thousands of files and folders) are delivered to a
-single Zap process via an Explorer COM `DropTarget` handler, so Explorer stays
-responsive and nothing is lost. When upgrading from an older version without the
-installer, re-register the menu once in **Zap Settings** (or `zapg --register-menu`).
-
-In the dialog you can delete permanently, move to the Recycle Bin, or use
-**Secure delete** (overwrite, then delete). **Preview only** shows what would
-be removed without touching anything. You can also drop more files onto the
-window, remove items before starting, pause or stop a run, and copy a failure
-report. If something is locked by another program, **Retry as administrator**
-retries just those items.
+Use Ctrl+O for files, Ctrl+Shift+O for folders or Ctrl+L for a path. Preview
+with Ctrl+P. Permanent operations need intentional input: a plain Enter on the
+queue is not a destructive shortcut. Stop does not undo completed operations.
+Overwriting data is not a guarantee of physical erasure on an SSD or backup.
 
 ### Settings
 
@@ -85,8 +62,9 @@ Open **Zap Settings** from the Start menu, the dialog, or `zapg --settings`:
 - the Explorer menu: submenu or flat, icons, which actions, Shift-only;
 - the default action, auto-close after success, failure messages, worker threads;
 - the status HUD: enabled state, monitor, corner/custom position, and dismissal delay;
-- **Ignore individual errors**, which continues the run while keeping skipped items in the report;
-- the operation journal — every run is logged to `%LOCALAPPDATA%\zap\journal.log`;
+- background error dialogs may be suppressed; doing so never turns a failure into a success;
+- the operation journal — enabled destructive runs write to `%LOCALAPPDATA%\zap\journal.log`;
+- Windows Recycle Bin — open Explorer to review, restore, or empty recycled items;
 - diagnostic tracing — `%LOCALAPPDATA%\zap\diagnostics.log`, rotated automatically when it reaches 5 MB.
 
 ## Safety
@@ -142,19 +120,23 @@ are protected the same way.
 
 ## Building
 
-Requirements: Rust (MSVC toolchain) and, for the installer, Inno Setup 6.
+The Cargo workspace contains the CLI and detached `zapw.exe` worker, the Windows GPUI `zapg.exe` confirmation/settings/HUD viewer, and the `zap_shell.dll` Explorer extension. The worker sends status to the viewer over IPC; keep the components together.
+
+Requirements: Rust stable (CLI and GUI minimum 1.89) x64 MSVC, C++ build tools, Windows SDK including fxc.exe (GPUI_FXC_PATH if needed), and Inno Setup 6 for installer builds. Keep the worker and viewer in the same application directory.
 
 ```shell
-cargo build --release      # zap.exe, zapg.exe, zapw.exe in target\release
+cargo build --locked --workspace --release  # three executables and zap_shell.dll in target\release
 rebuild.bat                # optimized build + installer and portable ZIP
 ```
 
 The release pipeline writes both artifacts to `dist/output`:
 
 - `Zap-Setup.exe` — per-user installer with Explorer integration;
-- `Zap-Portable.zip` — self-contained portable binaries and manifests.
+- `Zap-Portable.zip` — portable binaries, shell DLL, icon and manifests.
 
-For packaging-only work, use:
+`rebuild.ps1 -Full` uses the locked `release-optimized` workspace profile, checks ZIP entries against the staged files, and writes `SHA256SUMS` for both packages. Verify hashes before distribution; they do not establish signing status.
+
+To repackage already staged files in `bin`, use:
 
 ```powershell
 .\rebuild.ps1 -Installer
@@ -164,8 +146,8 @@ Before sending changes:
 
 ```shell
 cargo fmt
-cargo clippy --all-targets -- -D warnings
-cargo test
+cargo clippy --locked --workspace --all-targets -- -D warnings
+cargo test --locked --workspace -- --test-threads=1
 ```
 
 Set `ZAP_SIGN_CERT_THUMBPRINT` to have `rebuild.ps1` sign the binaries and the
