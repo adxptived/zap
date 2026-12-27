@@ -1,5 +1,6 @@
 use super::report::{lock_failures, DeletionFailure};
 use super::*;
+
 use std::fs::{self, File};
 use std::io::Write;
 use std::path::PathBuf;
@@ -1001,4 +1002,44 @@ fn streaming_filtered_delete_agrees_across_batch_boundaries() {
         (513, 1026, 2)
     );
     fs::remove_dir_all(&dir).unwrap();
+}
+
+#[test]
+fn filtered_delete_continues_past_inaccessible_directory() {
+    let temp = create_test_dir();
+    let mut deep = temp.join("aaa_unreadable");
+    for _ in 0..crate::scan::DEPTH_LIMIT {
+        deep.push("d");
+    }
+    fs::create_dir_all(&deep).unwrap();
+
+    let sibling = temp.join("zzz_sibling");
+    fs::create_dir(&sibling).unwrap();
+    let root_delete = temp.join("root_delete.tmp");
+    let root_keep = temp.join("root_keep.txt");
+    let sibling_delete = sibling.join("sibling_delete.tmp");
+    let sibling_keep = sibling.join("sibling_keep.txt");
+    fs::write(&root_delete, b"delete").unwrap();
+    fs::write(&root_keep, b"keep").unwrap();
+    fs::write(&sibling_delete, b"delete").unwrap();
+    fs::write(&sibling_keep, b"keep").unwrap();
+
+    let filter = FilterConfig {
+        includes: vec![glob::Pattern::new("*.tmp").unwrap()],
+        ..Default::default()
+    };
+    let result = delete_path(&temp, DeleteOptions::default().with_filter(filter).silent());
+    assert!(
+        result.is_err(),
+        "unreadable directory must still be reported as a failure"
+    );
+    assert!(
+        !root_delete.exists() && !sibling_delete.exists(),
+        "inaccessible directory must not abort filtered deletion of accessible sibling files"
+    );
+    assert!(
+        root_keep.exists() && sibling_keep.exists(),
+        "non-matching files must be preserved"
+    );
+    let _ = fs::remove_dir_all(&temp);
 }

@@ -11,6 +11,9 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 pub const BATCH_POLL_INTERVAL: Duration = Duration::from_millis(100);
 pub const BATCH_QUIET_POLLS: usize = 10;
 pub const BATCH_MAX_POLLS: usize = 120;
+/// Age threshold after which renamed `*.abandoned-<hex>` batch directories
+/// are considered stale and removed best-effort during batch startup.
+pub const STALE_ABANDONED_DIR_AGE: Duration = Duration::from_secs(60 * 60);
 /// These are explicit input roots, NOT descendants walked inside a folder.
 /// Count duplicates before deduplication. Windows measures UTF-16 bytes;
 /// Unix keeps the original OS bytes and therefore preserves non-UTF-8 names.
@@ -41,12 +44,12 @@ pub(crate) fn native_bytes(s: &std::ffi::OsStr) -> usize {
 }
 
 #[derive(Default)]
-pub(crate) struct InputBudget {
+pub struct InputBudget {
     bytes: usize,
     count: usize,
 }
 impl InputBudget {
-    pub(crate) fn push(&mut self, path: &Path) -> io::Result<()> {
+    pub fn push(&mut self, path: &Path) -> io::Result<()> {
         if self.count >= MAX_INPUT_PATHS {
             return Err(selection_error());
         }
@@ -410,6 +413,13 @@ pub fn publish_group(dir: &Path, lock_file: &Path, paths: &[PathBuf]) -> io::Res
     if let Some(parent) = lock_file.parent().filter(|p| !p.as_os_str().is_empty()) {
         fs::create_dir_all(parent)?;
         ensure_plain_directory(parent)?;
+        cleanup_stale_abandoned_dirs(parent);
+    }
+    if let Some(dir_parent) = dir
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty() && lock_file.parent() != Some(*p))
+    {
+        cleanup_stale_abandoned_dirs(dir_parent);
     }
     let _gate = publication_gate(lock_file)?;
     let lock = coordination_file(lock_file)?;
@@ -798,7 +808,106 @@ fn remove_stale_batch_records(paths_dir: &Path, before_nanos: u128) {
     let _ = fs::remove_dir(paths_dir);
 }
 
+fn is_abandoned_dir_name(name: &std::ffi::OsStr) -> bool {
+    let Some(name) = name.to_str() else {
+        return false;
+    };
+    let Some((stem, ext)) = name.rsplit_once('.') else {
+        return false;
+    };
+    if stem.is_empty() {
+        return false;
+    }
+    let Some(hex) = ext.strip_prefix("abandoned-") else {
+        return false;
+    };
+    hex.len() == 32 && hex.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
+fn is_symlink_or_reparse(meta: &fs::Metadata) -> bool {
+    if meta.file_type().is_symlink() {
+        return true;
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        if meta.file_attributes() & crate::winapi::FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+            return true;
+        }
+    }
+    false
+}
+
+/// Remove a plain abandoned batch directory without ever following symlinks or
+/// Windows reparse points. Bounded recursion prevents pathological nesting.
+fn remove_abandoned_dir_safely(path: &Path, depth: usize) {
+    if depth > 4 || ensure_plain_directory(path).is_err() {
+        return;
+    }
+    let Ok(entries) = fs::read_dir(path) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let child = entry.path();
+        let Ok(meta) = fs::symlink_metadata(&child) else {
+            continue;
+        };
+        if is_symlink_or_reparse(&meta) {
+            if meta.is_dir() {
+                let _ = fs::remove_dir(&child);
+            } else {
+                let _ = fs::remove_file(&child);
+            }
+        } else if meta.is_dir() {
+            remove_abandoned_dir_safely(&child, depth + 1);
+        } else {
+            let _ = fs::remove_file(&child);
+        }
+    }
+    let _ = fs::remove_dir(path);
+}
+
+fn cleanup_stale_abandoned_dirs_older_than(parent: &Path, max_age: Duration) {
+    if ensure_plain_directory(parent).is_err() {
+        return;
+    }
+    let Ok(entries) = fs::read_dir(parent) else {
+        return;
+    };
+    let now = SystemTime::now();
+    for entry in entries.flatten() {
+        if !is_abandoned_dir_name(&entry.file_name()) {
+            continue;
+        }
+        let path = entry.path();
+        let Ok(meta) = fs::symlink_metadata(&path) else {
+            continue;
+        };
+        if !meta.is_dir() || is_symlink_or_reparse(&meta) {
+            continue;
+        }
+        let is_stale = meta
+            .modified()
+            .ok()
+            .and_then(|modified| now.duration_since(modified).ok())
+            .is_some_and(|age| age >= max_age);
+        if is_stale {
+            remove_abandoned_dir_safely(&path, 0);
+        }
+    }
+}
+
+/// Best-effort cleanup of stale `*.abandoned-<hex>` batch directories older
+/// than [`STALE_ABANDONED_DIR_AGE`] (1 hour) in `parent`. Never follows
+/// symlinks/reparse points and never fails the current batch.
+pub fn cleanup_stale_abandoned_dirs(parent: &Path) {
+    cleanup_stale_abandoned_dirs_older_than(parent, STALE_ABANDONED_DIR_AGE);
+}
+
 pub fn cleanup_stale_batch(paths_dir: &Path, lock_file: &Path) {
+    if let Some(parent) = paths_dir.parent().filter(|p| !p.as_os_str().is_empty()) {
+        cleanup_stale_abandoned_dirs(parent);
+    }
     let snapshot = match lock_snapshot(lock_file) {
         Ok(snapshot) => snapshot,
         Err(_) => return,
@@ -1406,5 +1515,72 @@ mod tests {
         assert!(lock_snapshot(&lock_file).is_err());
         assert_eq!(fs::read(&victim).unwrap(), b"99999\n100\n");
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn cleanup_stale_abandoned_dirs_removes_only_stale_matching_plain_dirs() {
+        let parent = temp_dir();
+        let stale =
+            parent.join("zap-batch-v2-paths-old.abandoned-0123456789abcdef0123456789abcdef");
+        let non_matching = parent.join("keep-other-dir");
+        let bad_hex = parent.join("zap-batch-v2-paths-bad.abandoned-not-hex");
+        let regular_file =
+            parent.join("zap-batch-v2-paths-file.abandoned-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa");
+
+        fs::create_dir(&stale).unwrap();
+        fs::write(stale.join("record.txt"), b"00\n").unwrap();
+        fs::create_dir(&non_matching).unwrap();
+        fs::create_dir(&bad_hex).unwrap();
+        fs::write(&regular_file, b"keep").unwrap();
+
+        #[cfg(windows)]
+        let (junction_target, junction_link) = {
+            let target = parent.join("junction-target");
+            let link =
+                parent.join("zap-batch-v2-paths-link.abandoned-bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb");
+            fs::create_dir(&target).unwrap();
+            fs::write(target.join("precious.txt"), b"do not delete").unwrap();
+            let status = std::process::Command::new("cmd")
+                .args(["/c", "mklink", "/J"])
+                .arg(&link)
+                .arg(&target)
+                .output()
+                .unwrap();
+            assert!(status.status.success());
+            (target, link)
+        };
+
+        thread::sleep(Duration::from_millis(120));
+
+        let recent =
+            parent.join("zap-batch-v2-paths-new.abandoned-fedcba9876543210fedcba9876543210");
+        fs::create_dir(&recent).unwrap();
+        fs::write(recent.join("fresh.txt"), b"00\n").unwrap();
+
+        cleanup_stale_abandoned_dirs_older_than(&parent, Duration::from_millis(60));
+
+        assert!(!stale.exists(), "stale abandoned directory must be removed");
+        assert!(recent.exists(), "recent abandoned directory must be kept");
+        assert!(non_matching.exists(), "unrelated directory must be kept");
+        assert!(bad_hex.exists(), "non-hex abandoned name must be kept");
+        assert!(
+            regular_file.exists(),
+            "regular file with matching name must be kept"
+        );
+
+        #[cfg(windows)]
+        {
+            assert!(
+                junction_link.exists(),
+                "reparse point / junction must not be removed"
+            );
+            assert!(
+                junction_target.join("precious.txt").exists(),
+                "target behind junction must never be touched"
+            );
+            let _ = fs::remove_dir(&junction_link);
+        }
+
+        let _ = fs::remove_dir_all(&parent);
     }
 }

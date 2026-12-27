@@ -80,6 +80,10 @@ const PHRASES: &[(&str, &str)] = &[
     ("Recycle Bin is available only on Windows; nothing was removed", "Корзина доступна только в Windows. Ничего не удалено."),
     ("cannot safely recycle this link or reparse point; left untouched", "Ссылку или точку повторной обработки нельзя безопасно переместить в корзину. Объект не изменён."),
     ("Recycle Bin operation failed", "Не удалось переместить в корзину"),
+    ("Shell did not confirm recycling; the item may have been deleted permanently", "Windows не подтвердила перемещение в корзину. Объект мог быть удалён безвозвратно."),
+    ("Retry target changed", "Файл изменился после ошибки, повтор отменён"),
+    ("shred target identity unavailable or changed", "файл для перезаписи изменился или недоступен"),
+    ("directory depth limit reached (256); select a smaller subtree", "слишком глубокая вложенность (256 уровней); выберите папку глубже"),
     (
         "cannot be moved to the Recycle Bin (too large, or the drive has none); nothing was deleted",
         "нельзя переместить в корзину (слишком большой объект или на диске нет корзины); ничего не удалено",

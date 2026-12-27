@@ -15,7 +15,7 @@ use std::fs::{self, File, OpenOptions};
 use std::io::{self, BufWriter, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::sync::{LazyLock, Mutex};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime};
 
 static JOURNAL_MUTEX: LazyLock<Mutex<()>> = LazyLock::new(|| Mutex::new(()));
 
@@ -226,6 +226,9 @@ pub fn record_compact_to(
             error.as_deref().unwrap_or("error")
         ));
     }
+    if failures.len() > 20 {
+        summary.push_str(&format!("; and {} more", failures.len() - 20));
+    }
     record_to(path, action, &[(PathBuf::from("<batch>"), Some(summary))])
 }
 
@@ -266,113 +269,31 @@ pub fn record_to(path: &Path, action: JournalAction, outcomes: &[PathOutcome]) -
     w.flush()
 }
 
+/// Held while writing. The kernel releases it when the process ends, so a
+/// crash can never leave the journal blocked. The file itself stays behind.
 struct JournalFileLock {
-    path: PathBuf,
+    _file: File,
 }
 
 impl JournalFileLock {
     fn acquire(journal: &Path) -> io::Result<Self> {
-        let path = journal.with_extension("lock");
+        let mut options = OpenOptions::new();
+        options.create(true).truncate(false).write(true);
+        set_no_follow(&mut options);
+        let file = options.open(journal.with_extension("guard"))?;
         for _ in 0..100 {
-            match OpenOptions::new().write(true).create_new(true).open(&path) {
-                Ok(mut file) => {
-                    writeln!(file, "{}", std::process::id())?;
-                    return Ok(Self { path });
+            match file.try_lock() {
+                Ok(()) => return Ok(Self { _file: file }),
+                Err(fs::TryLockError::WouldBlock) => {
+                    std::thread::sleep(Duration::from_millis(5));
                 }
-                Err(err) if err.kind() == io::ErrorKind::AlreadyExists => {
-                    let stale = fs::metadata(&path)
-                        .ok()
-                        .and_then(|meta| meta.modified().ok())
-                        .and_then(|modified| modified.elapsed().ok())
-                        .is_some_and(|age| age > Duration::from_secs(30));
-                    if stale {
-                        // A slow but live writer must not lose its lock merely
-                        // because it crossed the age threshold. Rename first,
-                        // and only when the recorded owner is not alive. The
-                        // unique retired name avoids deleting a newly-created
-                        // lock if another process wins the race.
-                        let owner_alive = fs::read_to_string(&path)
-                            .ok()
-                            .and_then(|text| text.lines().next()?.parse::<u32>().ok())
-                            .is_some_and(journal_pid_alive);
-                        if owner_alive {
-                            std::thread::sleep(Duration::from_millis(5));
-                            continue;
-                        }
-                        let retired = path.with_extension(format!(
-                            "lock.stale-{}-{}",
-                            std::process::id(),
-                            SystemTime::now()
-                                .duration_since(UNIX_EPOCH)
-                                .unwrap_or_default()
-                                .as_nanos()
-                        ));
-                        if fs::rename(&path, &retired).is_ok() {
-                            let _ = fs::remove_file(retired);
-                        }
-                    } else {
-                        std::thread::sleep(Duration::from_millis(5));
-                    }
-                }
-                Err(err) => return Err(err),
+                Err(fs::TryLockError::Error(err)) => return Err(err),
             }
         }
         Err(io::Error::new(
             io::ErrorKind::WouldBlock,
             "journal is busy in another process",
         ))
-    }
-}
-
-#[cfg(windows)]
-fn journal_pid_alive(pid: u32) -> bool {
-    use std::ffi::c_void;
-    #[link(name = "kernel32")]
-    extern "system" {
-        fn OpenProcess(dw_desired_access: u32, inherit: i32, process_id: u32) -> *mut c_void;
-        fn CloseHandle(handle: *mut c_void) -> i32;
-        fn GetExitCodeProcess(handle: *mut c_void, exit_code: *mut u32) -> i32;
-    }
-    const PROCESS_QUERY_LIMITED_INFORMATION: u32 = 0x1000;
-    const STILL_ACTIVE: u32 = 259;
-    if pid == 0 {
-        return false;
-    }
-    // SAFETY: the handle is closed on every successful OpenProcess path.
-    unsafe {
-        let handle = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
-        if handle.is_null() {
-            return false;
-        }
-        let mut exit_code = 0;
-        let ok = GetExitCodeProcess(handle, &mut exit_code);
-        CloseHandle(handle);
-        ok != 0 && exit_code == STILL_ACTIVE
-    }
-}
-
-#[cfg(unix)]
-fn journal_pid_alive(pid: u32) -> bool {
-    unsafe extern "C" {
-        fn kill(pid: i32, signal: i32) -> i32;
-    }
-    if pid == 0 || pid > i32::MAX as u32 {
-        return false;
-    }
-    // Signal 0 checks process existence without delivering a signal. EPERM
-    // still means the process exists, only that it is not ours to inspect.
-    let result = unsafe { kill(pid as i32, 0) };
-    result == 0 || io::Error::last_os_error().raw_os_error() == Some(1)
-}
-
-#[cfg(not(any(windows, unix)))]
-fn journal_pid_alive(_pid: u32) -> bool {
-    false
-}
-
-impl Drop for JournalFileLock {
-    fn drop(&mut self) {
-        let _ = fs::remove_file(&self.path);
     }
 }
 
@@ -423,8 +344,8 @@ fn read_tail_lines(path: &Path, limit: usize) -> io::Result<Vec<String>> {
         Err(err) => return Err(err),
     };
     let len = file.metadata()?.len();
-    // Journal records are short in normal operation. Read at most 1 MiB from
-    // the tail and expand only when the requested lines do not fit.
+    // Journal records are short in normal operation. Start with a small tail
+    // and expand only when the requested lines do not fit.
     let mut window = (64 * 1024_u64).min(len);
     loop {
         file.seek(SeekFrom::Start(len.saturating_sub(window)))?;
@@ -437,7 +358,9 @@ fn read_tail_lines(path: &Path, limit: usize) -> io::Result<Vec<String>> {
         }
         let text = String::from_utf8_lossy(&bytes);
         let lines: Vec<String> = text.lines().map(str::to_owned).collect();
-        if lines.len() >= limit || window == len || window >= 1024 * 1024 {
+        // The whole file is bounded by rotation, so never stop short: the
+        // caller continues with the rotated file and would leave a gap.
+        if lines.len() >= limit || window == len {
             return Ok(lines
                 .into_iter()
                 .rev()
@@ -602,10 +525,28 @@ mod tests {
     }
 
     #[test]
-    fn owner_pid_check_accepts_current_and_rejects_impossible_ids() {
-        assert!(journal_pid_alive(std::process::id()));
-        assert!(!journal_pid_alive(0));
-        assert!(!journal_pid_alive(u32::MAX));
+    fn lock_excludes_other_writers_and_is_released_on_drop() {
+        let journal = test_journal_file();
+        fs::create_dir_all(journal.parent().unwrap()).unwrap();
+        let held = JournalFileLock::acquire(&journal).unwrap();
+        let busy = JournalFileLock::acquire(&journal).err().expect("busy");
+        assert_eq!(busy.kind(), io::ErrorKind::WouldBlock);
+        drop(held);
+        JournalFileLock::acquire(&journal).unwrap();
+        cleanup(&journal);
+    }
+
+    #[test]
+    fn a_long_history_is_read_without_a_gap_before_the_rotated_file() {
+        let journal = test_journal_file();
+        fs::create_dir_all(journal.parent().unwrap()).unwrap();
+        fs::write(journal.with_extension("1.log"), "old\n").unwrap();
+        let rows: String = (0..30_000).map(|i| format!("{i:0>60}\n")).collect();
+        fs::write(&journal, rows).unwrap();
+        let lines = read_recent_from(&journal, 30_001).unwrap();
+        assert_eq!(lines.len(), 30_001);
+        assert_eq!(lines[0], "old");
+        cleanup(&journal);
     }
 
     #[test]

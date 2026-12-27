@@ -19,6 +19,143 @@ const BATCH_WRITTEN_FLAG: &str = "--zapw-batch-written";
 const WORKER_POLL_INTERVAL: Duration = Duration::from_millis(25);
 const WORKER_QUIET_POLLS: usize = 20; // 500 ms after Explorer stops adding paths
 const WORKER_MAX_POLLS: usize = 120; // 3 s cap if Explorer keeps launching items
+const SILENT_THRESHOLD_BUDGET: Duration = Duration::from_millis(250);
+const SPAWN_DEPTH_ENV: &str = "ZAP_SPAWN_DEPTH";
+const MAX_SPAWN_DEPTH: u32 = 2;
+const WORKER_SEMAPHORE_NAME: &str = r"Local\ZapWorkerConcurrencySlots";
+const MAX_CONCURRENT_WORKERS: i32 = 4;
+
+fn next_spawn_depth_from(raw: Option<&str>) -> Option<u32> {
+    let current = raw
+        .and_then(|value| value.trim().parse::<u32>().ok())
+        .unwrap_or(0);
+    if current >= MAX_SPAWN_DEPTH {
+        None
+    } else {
+        Some(current + 1)
+    }
+}
+
+fn next_spawn_depth() -> Option<u32> {
+    let raw = std::env::var(SPAWN_DEPTH_ENV).ok();
+    next_spawn_depth_from(raw.as_deref())
+}
+
+#[cfg(windows)]
+struct WorkerSlotGuard {
+    handle: *mut std::ffi::c_void,
+    acquired: bool,
+}
+
+#[cfg(not(windows))]
+struct WorkerSlotGuard;
+
+impl WorkerSlotGuard {
+    fn acquire() -> Option<Self> {
+        Self::acquire_named(WORKER_SEMAPHORE_NAME, MAX_CONCURRENT_WORKERS)
+    }
+
+    #[cfg(windows)]
+    fn acquire_named(name: &str, max_slots: i32) -> Option<Self> {
+        use std::ffi::c_void;
+
+        #[link(name = "kernel32")]
+        extern "system" {
+            fn CreateSemaphoreW(
+                attrs: *const c_void,
+                initial_count: i32,
+                maximum_count: i32,
+                name: *const u16,
+            ) -> *mut c_void;
+            fn WaitForSingleObject(handle: *mut c_void, milliseconds: u32) -> u32;
+            fn CloseHandle(handle: *mut c_void) -> i32;
+        }
+
+        const WAIT_OBJECT_0: u32 = 0x0000_0000;
+        const WAIT_TIMEOUT: u32 = 0x0000_0102;
+        const WAIT_POLL_MS: u32 = 100;
+
+        let wide: Vec<u16> = name.encode_utf16().chain([0]).collect();
+        // SAFETY: `wide` is NUL-terminated and outlives `CreateSemaphoreW`.
+        let handle =
+            unsafe { CreateSemaphoreW(std::ptr::null(), max_slots, max_slots, wide.as_ptr()) };
+        if handle.is_null() {
+            // Fail open if the OS refuses to create the named semaphore.
+            return Some(Self {
+                handle,
+                acquired: false,
+            });
+        }
+
+        loop {
+            if zap::stop::is_stop_requested() {
+                // SAFETY: `handle` is a valid non-null semaphore handle.
+                unsafe {
+                    CloseHandle(handle);
+                }
+                return None;
+            }
+            // SAFETY: `handle` is a valid non-null semaphore handle.
+            let wait = unsafe { WaitForSingleObject(handle, WAIT_POLL_MS) };
+            match wait {
+                WAIT_OBJECT_0 => {
+                    return Some(Self {
+                        handle,
+                        acquired: true,
+                    });
+                }
+                WAIT_TIMEOUT => continue,
+                _ => {
+                    // Unexpected wait failure: close handle and fail open.
+                    // SAFETY: `handle` is a valid non-null semaphore handle.
+                    unsafe {
+                        CloseHandle(handle);
+                    }
+                    return Some(Self {
+                        handle: std::ptr::null_mut(),
+                        acquired: false,
+                    });
+                }
+            }
+        }
+    }
+
+    #[cfg(not(windows))]
+    fn acquire_named(_name: &str, _max_slots: i32) -> Option<Self> {
+        if zap::stop::is_stop_requested() {
+            None
+        } else {
+            Some(Self)
+        }
+    }
+}
+
+#[cfg(windows)]
+impl Drop for WorkerSlotGuard {
+    fn drop(&mut self) {
+        use std::ffi::c_void;
+
+        #[link(name = "kernel32")]
+        extern "system" {
+            fn ReleaseSemaphore(
+                handle: *mut c_void,
+                release_count: i32,
+                previous_count: *mut i32,
+            ) -> i32;
+            fn CloseHandle(handle: *mut c_void) -> i32;
+        }
+
+        if !self.handle.is_null() {
+            // SAFETY: `self.handle` is a valid semaphore handle owned by this guard.
+            unsafe {
+                if self.acquired {
+                    let _ = ReleaseSemaphore(self.handle, 1, std::ptr::null_mut());
+                }
+                let _ = CloseHandle(self.handle);
+            }
+        }
+    }
+}
 
 #[derive(Default)]
 struct LauncherArgs {
@@ -76,6 +213,9 @@ fn scan_launcher_args(raw_args: impl IntoIterator<Item = OsString>) -> LauncherA
 }
 
 fn main() {
+    std::panic::set_hook(Box::new(|_| {
+        zap::failure_report::diagnostics("zapw-panic", 0);
+    }));
     // The short-lived Explorer launcher must not construct a Rayon pool.
     let Ok(raw) = batch::checked_arguments(std::env::args_os().skip(1)) else {
         worker_notice(zap::failure_report::Notice::request_error);
@@ -121,11 +261,16 @@ fn main() {
 /// Spawn ourselves with --zapw-worker as a fully detached process.
 /// The original process exits in < 10 ms -- Explorer is unblocked immediately.
 fn relaunch_detached(args: &[OsString]) -> bool {
+    let Some(next_depth) = next_spawn_depth() else {
+        zap::failure_report::diagnostics("zapw_spawn_depth_limit", 0);
+        return false;
+    };
     let exe = match std::env::current_exe() {
         Ok(e) => e,
         Err(_) => return false,
     };
     let mut cmd = std::process::Command::new(exe);
+    cmd.env(SPAWN_DEPTH_ENV, next_depth.to_string());
     cmd.arg(WORKER_FLAG);
     cmd.args(args);
 
@@ -201,6 +346,7 @@ fn com_options(kind: zap::shell_verb::VerbKind, paths: Vec<PathBuf>) -> Option<c
         no_journal: false,
         newer_than_spec: None,
         older_than_spec: None,
+        ..Default::default()
     })
 }
 
@@ -240,6 +386,9 @@ fn com_main(kind: zap::shell_verb::VerbKind) -> bool {
 }
 
 fn run_worker(mut options: cli::CliOptions) -> bool {
+    let Some(_worker_slot) = WorkerSlotGuard::acquire() else {
+        return false;
+    };
     let mut seen = std::collections::HashSet::new();
     options
         .paths
@@ -260,21 +409,50 @@ fn run_worker(mut options: cli::CliOptions) -> bool {
     }
 
     let settings = zap::settings::Settings::load();
-    if !settings.journal {
-        options.no_journal = true;
-    }
-    if options.threads.is_none() {
-        options.threads = settings.threads;
-    }
-    if options.impact.is_none() {
-        options.impact = Some(settings.impact);
-    }
+    apply_settings(&mut options, &settings);
+    let effective_impact = options.impact.unwrap_or_default();
+    zap::process_priority::apply_process(effective_impact);
 
     // Only the elected worker may create a Rayon pool, and only when needed.
     // The status store is deliberately created here, after batch leadership is
     // known, so followers never create duplicate status windows.
     let lang = settings.language.resolve();
     let ru = lang == Language::Russian;
+
+    if !options.dry_run {
+        let custom_rules = custom_protected_rules(&settings.custom_protected);
+        match check_custom_protected_paths(&options.paths, &custom_rules) {
+            CustomProtectionOutcome::Allow => {}
+            CustomProtectionOutcome::Block(blocked) => {
+                if std::env::var_os("ZAP_HEADLESS").is_none() {
+                    let method = if options.recycle {
+                        Method::Recycle
+                    } else if options.shred {
+                        Method::Shred
+                    } else {
+                        Method::Delete
+                    };
+                    let skipped = (options.paths.len() as u64).saturating_sub(blocked.len() as u64);
+                    let report = FailureReport::from_failures(method, 0, skipped, blocked);
+                    notify_failures(&report, lang);
+                }
+                return false;
+            }
+            CustomProtectionOutcome::Escalate => {
+                return escalate_to_zapg(&options, EscalationReason::CustomProtected, lang);
+            }
+        }
+
+        if exceeds_silent_threshold(
+            &options.paths,
+            settings.silent_confirm_max_bytes,
+            settings.silent_confirm_max_items,
+            SILENT_THRESHOLD_BUDGET,
+        ) {
+            return escalate_to_zapg(&options, EscalationReason::Threshold, lang);
+        }
+    }
+
     let status_mode = if options.dry_run {
         zap::status::StatusMode::Preview
     } else if options.recycle {
@@ -309,8 +487,8 @@ fn run_worker(mut options: cli::CliOptions) -> bool {
     #[cfg(windows)]
     let status_thread = status.as_ref().map(|store| {
         let (handle, shown) = zap::status::spawn_hud(store.clone(), &settings);
-        // Give the viewer a head start before bulk I/O competes with loading
-        // zapg and the graphics driver. A failed viewer disconnects immediately.
+        // A short head start only: loading zapg and the graphics driver takes
+        // about a second, and the channel accepts a viewer that appears late.
         if !options.dry_run
             && (options.paths.len() > 1
                 || options
@@ -318,7 +496,7 @@ fn run_worker(mut options: cli::CliOptions) -> bool {
                     .first()
                     .is_some_and(|p| fs::symlink_metadata(p).is_ok_and(|m| m.is_dir())))
         {
-            let _ = shown.recv_timeout(Duration::from_secs(2));
+            let _ = shown.recv_timeout(Duration::from_millis(50));
         }
         handle
     });
@@ -336,8 +514,7 @@ fn run_worker(mut options: cli::CliOptions) -> bool {
     let success = failures.is_empty();
     let show_report = notify && failures.iter().any(|(_, e)| !cancelled_outcome(e));
     if let Some(ref store) = status {
-        let cancelled =
-            zap::stop::is_stop_requested() || failures.iter().any(|(_, e)| cancelled_outcome(e));
+        let cancelled = failures.iter().any(|(_, e)| cancelled_outcome(e));
         let first_err = failures
             .iter()
             .find(|(_, e)| !cancelled_outcome(e))
@@ -417,6 +594,35 @@ fn run_worker(mut options: cli::CliOptions) -> bool {
         notify_failures(&report, lang);
     }
     success
+}
+
+fn apply_settings(options: &mut cli::CliOptions, settings: &zap::settings::Settings) {
+    if !settings.journal {
+        options.no_journal = true;
+    }
+    if options.threads.is_none() {
+        options.threads = settings.threads;
+    }
+    let configured_impact = options.impact.unwrap_or(settings.impact);
+    options.impact = Some(zap::parallelism::effective_impact(
+        configured_impact,
+        settings.auto_yield_on_battery,
+    ));
+    if options.shred_passes == zap::shred::DEFAULT_SHRED_PASSES {
+        options.shred_passes = zap::shred::clamp_shred_passes(usize::from(settings.shred_passes));
+    }
+    if settings.instant_vacate {
+        options.instant_vacate = true;
+    }
+}
+
+fn instant_vacate_eligible(options: &cli::CliOptions) -> bool {
+    options.instant_vacate
+        && !options.dry_run
+        && !options.recycle
+        && !options.only_empty
+        && !options.contents_only
+        && options.filter.is_empty()
 }
 
 fn record_root_outcomes(store: &zap::status::StatusStore, outcomes: &[PathOutcome]) {
@@ -507,8 +713,38 @@ fn notify_failures(report: &FailureReport, lang: Language) {
         // Never emit a path or raw OS error to diagnostics. The viewer did not
         // start, so do not silently switch to another UI or try another method.
         zap::failure_report::diagnostics("report_unavailable", report.failed_count() as usize);
-        eprintln!("{}", emergency_message(report, lang));
+        last_resort_box("Zap", &emergency_message(report, lang));
     }
+}
+
+/// zapw has no console, so text on stderr would be lost with the viewer.
+fn last_resort_box(title: &str, text: &str) {
+    #[cfg(all(windows, not(test)))]
+    if std::env::var_os("ZAP_HEADLESS").is_none() {
+        #[link(name = "user32")]
+        extern "system" {
+            fn MessageBoxW(
+                owner: *mut std::ffi::c_void,
+                text: *const u16,
+                title: *const u16,
+                flags: u32,
+            ) -> i32;
+        }
+        const MB_ICONWARNING: u32 = 0x30;
+        let wide = |s: &str| s.encode_utf16().chain([0]).collect::<Vec<u16>>();
+        let (title, text) = (wide(title), wide(text));
+        // SAFETY: both strings are NUL-terminated and outlive the call.
+        unsafe {
+            MessageBoxW(
+                std::ptr::null_mut(),
+                text.as_ptr(),
+                title.as_ptr(),
+                MB_ICONWARNING,
+            );
+        }
+        return;
+    }
+    eprintln!("{title}: {text}");
 }
 fn worker_notice(factory: fn(Language) -> zap::failure_report::Notice) {
     if std::env::var_os("ZAP_HEADLESS").is_some() {
@@ -519,7 +755,10 @@ fn worker_notice(factory: fn(Language) -> zap::failure_report::Notice) {
     let notice = factory(settings.language.resolve());
     if zap::failure_report::send_notice(&notice).is_err() {
         zap::failure_report::diagnostics("notice_unavailable", 1);
-        eprintln!("Zap: {}. {} {}", notice.title, notice.message, notice.hint);
+        last_resort_box(
+            &notice.title,
+            &format!("{}\n\n{}", notice.message, notice.hint),
+        );
     }
 }
 
@@ -545,6 +784,326 @@ fn emergency_message(report: &FailureReport, lang: Language) -> String {
         "\n\nCheck your zapg.exe installation. No retry was started."
     });
     text
+}
+
+fn is_reparse_or_symlink(meta: &fs::Metadata) -> bool {
+    if meta.file_type().is_symlink() {
+        return true;
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
+        meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0
+    }
+    #[cfg(not(windows))]
+    {
+        false
+    }
+}
+
+/// Fast, bounded check before silent deletion. Walks target paths without
+/// following symlinks or Windows reparse points, stopping immediately once
+/// `max_bytes` or `max_items` is exceeded or `time_budget` elapses.
+fn exceeds_silent_threshold(
+    paths: &[PathBuf],
+    max_bytes: u64,
+    max_items: u64,
+    time_budget: Duration,
+) -> bool {
+    if max_bytes == 0 && max_items == 0 {
+        return false;
+    }
+
+    let start = std::time::Instant::now();
+    let mut items: u64 = 0;
+    let mut bytes: u64 = 0;
+    let mut dir_stack: Vec<PathBuf> = Vec::new();
+
+    for path in paths {
+        if start.elapsed() >= time_budget {
+            return true;
+        }
+        let Ok(meta) = fs::symlink_metadata(path) else {
+            continue;
+        };
+        items = items.saturating_add(1);
+        if max_items > 0 && items > max_items {
+            return true;
+        }
+        if is_reparse_or_symlink(&meta) {
+            continue;
+        }
+        if meta.is_file() {
+            bytes = bytes.saturating_add(meta.len());
+            if max_bytes > 0 && bytes > max_bytes {
+                return true;
+            }
+        } else if meta.is_dir() {
+            dir_stack.push(path.clone());
+        }
+    }
+
+    while let Some(dir) = dir_stack.pop() {
+        if start.elapsed() >= time_budget {
+            return true;
+        }
+        let Ok(entries) = fs::read_dir(&dir) else {
+            continue;
+        };
+        for entry in entries {
+            if items.is_multiple_of(64) && start.elapsed() >= time_budget {
+                return true;
+            }
+            let Ok(entry) = entry else {
+                continue;
+            };
+            let Ok(meta) = entry.metadata() else {
+                continue;
+            };
+            items = items.saturating_add(1);
+            if max_items > 0 && items > max_items {
+                return true;
+            }
+            if is_reparse_or_symlink(&meta) {
+                continue;
+            }
+            if meta.is_file() {
+                bytes = bytes.saturating_add(meta.len());
+                if max_bytes > 0 && bytes > max_bytes {
+                    return true;
+                }
+            } else if meta.is_dir() {
+                dir_stack.push(entry.path());
+            }
+        }
+    }
+
+    false
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum CustomProtectionOutcome {
+    Allow,
+    Escalate,
+    Block(Vec<(PathBuf, String)>),
+}
+
+fn custom_protected_rules(
+    entries: &[zap::settings::CustomProtectedEntry],
+) -> Vec<zap::protect::CustomProtectedRule> {
+    entries
+        .iter()
+        .map(|entry| zap::protect::CustomProtectedRule {
+            pattern: entry.pattern.clone(),
+            level: if entry.block {
+                zap::protect::CustomProtectLevel::Block
+            } else {
+                zap::protect::CustomProtectLevel::DoubleConfirm
+            },
+        })
+        .collect()
+}
+
+fn check_custom_protected_paths(
+    paths: &[PathBuf],
+    rules: &[zap::protect::CustomProtectedRule],
+) -> CustomProtectionOutcome {
+    if rules.is_empty() {
+        return CustomProtectionOutcome::Allow;
+    }
+
+    let mut blocked = Vec::new();
+    let mut needs_confirm = false;
+
+    for path in paths {
+        let mut matched = zap::protect::check_custom_protected(path, rules);
+        if !matches!(
+            matched.as_ref().map(|m| m.level),
+            Some(zap::protect::CustomProtectLevel::Block)
+        ) {
+            if let Ok(meta) = fs::symlink_metadata(path) {
+                if !is_reparse_or_symlink(&meta) {
+                    if let Ok(canonical) = zap::protect::sanitize_path(path) {
+                        if let Some(canon_match) =
+                            zap::protect::check_custom_protected(&canonical, rules)
+                        {
+                            if canon_match.level == zap::protect::CustomProtectLevel::Block
+                                || matched.is_none()
+                            {
+                                matched = Some(canon_match);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        if let Some(m) = matched {
+            match m.level {
+                zap::protect::CustomProtectLevel::Block => {
+                    blocked.push((
+                        path.clone(),
+                        format!(
+                            "refusing to delete custom-protected path (matched rule: {})",
+                            m.pattern
+                        ),
+                    ));
+                }
+                zap::protect::CustomProtectLevel::DoubleConfirm => {
+                    needs_confirm = true;
+                }
+            }
+        }
+    }
+
+    if !blocked.is_empty() {
+        CustomProtectionOutcome::Block(blocked)
+    } else if needs_confirm {
+        CustomProtectionOutcome::Escalate
+    } else {
+        CustomProtectionOutcome::Allow
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum EscalationReason {
+    Threshold,
+    CustomProtected,
+}
+
+fn format_escalation_launch_error(
+    reason: EscalationReason,
+    err: &std::io::Error,
+    lang: Language,
+) -> String {
+    let ru = lang == Language::Russian;
+    match (reason, ru) {
+        (EscalationReason::Threshold, true) => format!(
+            "Выбор превышает порог тихого удаления, но не удалось запустить zapg.exe для подтверждения ({err}).\n\nНи один файл не был удалён. Проверьте установку zapg.exe."
+        ),
+        (EscalationReason::Threshold, false) => format!(
+            "Selection exceeds the silent-delete threshold, but zapg.exe could not be launched for confirmation ({err}).\n\nNo files were deleted. Check your zapg.exe installation."
+        ),
+        (EscalationReason::CustomProtected, true) => format!(
+            "Выбор содержит защищённый путь, требующий подтверждения, но не удалось запустить zapg.exe ({err}).\n\nНи один файл не был удалён. Проверьте установку zapg.exe."
+        ),
+        (EscalationReason::CustomProtected, false) => format!(
+            "Selection contains a protected path requiring confirmation, but zapg.exe could not be launched ({err}).\n\nNo files were deleted. Check your zapg.exe installation."
+        ),
+    }
+}
+
+fn launch_zapg_confirmation_with(
+    zapg_exe: &Path,
+    options: &cli::CliOptions,
+    reason: EscalationReason,
+    lang: Language,
+) -> Result<(), String> {
+    let Some(next_depth) = next_spawn_depth() else {
+        zap::failure_report::diagnostics("zapw_spawn_depth_limit", options.paths.len());
+        let err = std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            "spawn recursion depth limit reached",
+        );
+        return Err(format_escalation_launch_error(reason, &err, lang));
+    };
+    let handoff = batch::batch_root().join(format!(
+        "zapw-escalate-{}-{:016x}.paths",
+        std::process::id(),
+        rand::random::<u64>()
+    ));
+    if let Err(err) = batch::write_paths_file(&handoff, &options.paths) {
+        return Err(format_escalation_launch_error(reason, &err, lang));
+    }
+
+    let mut cmd = std::process::Command::new(zapg_exe);
+    cmd.env(SPAWN_DEPTH_ENV, next_depth.to_string());
+    if options.recycle {
+        cmd.arg("--recycle");
+    } else if options.shred {
+        cmd.arg("--shred");
+    } else {
+        cmd.arg("--delete");
+    }
+    if options.no_journal {
+        cmd.arg("--no-journal");
+    }
+    if let Some(threads) = options.threads {
+        cmd.arg("--threads").arg(threads.to_string());
+    }
+    if let Some(impact) = options.impact {
+        cmd.arg("--impact").arg(impact.key());
+    }
+    cmd.arg("--consume-paths-file").arg(&handoff);
+
+    match cmd.spawn() {
+        Ok(_) => Ok(()),
+        Err(err) => {
+            let _ = fs::remove_file(&handoff);
+            Err(format_escalation_launch_error(reason, &err, lang))
+        }
+    }
+}
+
+fn escalate_to_zapg(options: &cli::CliOptions, reason: EscalationReason, lang: Language) -> bool {
+    let exe_name = if cfg!(windows) { "zapg.exe" } else { "zapg" };
+    let zapg_exe = match std::env::current_exe() {
+        Ok(exe) => exe.with_file_name(exe_name),
+        Err(err) => {
+            let msg = format_escalation_launch_error(reason, &err, lang);
+            zap::failure_report::diagnostics("escalation_launch_failed", options.paths.len());
+            last_resort_box("Zap", &msg);
+            return false;
+        }
+    };
+    match launch_zapg_confirmation_with(&zapg_exe, options, reason, lang) {
+        Ok(()) => true,
+        Err(msg) => {
+            zap::failure_report::diagnostics("escalation_launch_failed", options.paths.len());
+            last_resort_box("Zap", &msg);
+            false
+        }
+    }
+}
+
+/// Capture retry file identities in parallel inside a Rayon pool when the
+/// selection is large enough to benefit, matching `zapg` behavior.
+fn capture_retry_identities(
+    ids: &mut RetryIdentities,
+    paths: &[PathBuf],
+    threads: Option<usize>,
+    impact: zap::parallelism::Impact,
+) {
+    const PARALLEL_THRESHOLD: usize = 32;
+    const CHUNK_SIZE: usize = 256;
+
+    let capture_chunks = |ids: &mut RetryIdentities| {
+        for chunk in paths.chunks(CHUNK_SIZE) {
+            if zap::stop::is_stop_requested() {
+                break;
+            }
+            ids.capture(chunk);
+        }
+    };
+
+    if paths.len() < PARALLEL_THRESHOLD || rayon::current_thread_index().is_some() {
+        capture_chunks(ids);
+        return;
+    }
+
+    if let Some(workers) = threads {
+        if let Ok(pool) = zap::parallelism::deletion_pool(Some(workers), impact) {
+            pool.install(|| capture_chunks(ids));
+            return;
+        }
+    } else {
+        zap::parallelism::init_global_pool_for(impact);
+        rayon::join(|| capture_chunks(ids), || {});
+        return;
+    }
+
+    capture_chunks(ids);
 }
 
 /// Whether top-level paths should be deleted in parallel via `par_iter`.
@@ -579,7 +1138,12 @@ fn run_silent_delete_collect_with_status(
     observation: &mut Observation,
 ) -> Vec<(PathBuf, String)> {
     if let Some(ids) = observation.identities.as_mut() {
-        ids.capture(&options.paths);
+        capture_retry_identities(
+            ids,
+            &options.paths,
+            options.threads,
+            options.impact.unwrap_or_default(),
+        );
     }
     let outcomes = run_silent_delete_outcomes(options, lang, status);
     observation.completed = observation
@@ -655,9 +1219,11 @@ fn run_silent_delete_outcomes(
         && !options.dry_run
         && !options.recycle
         && !options.only_empty
+        && !options.contents_only
         && options.filter.is_empty()
     {
         let impact = options.impact.unwrap_or_default();
+        let vacate_dirs = instant_vacate_eligible(options);
         let run_mixed = |use_current_pool: bool| -> Vec<PathOutcome> {
             if !use_current_pool && options.paths.len() >= 64 {
                 zap::parallelism::init_global_pool_for(impact);
@@ -683,9 +1249,10 @@ fn run_silent_delete_outcomes(
                 if partition.files.is_empty() {
                     std::collections::HashMap::new()
                 } else {
-                    delete::delete_partitioned_files_bulk_with_progress(
+                    delete::delete_partitioned_files_bulk_with_shred_passes(
                         &partition.files,
                         options.shred,
+                        options.shred_passes,
                         false,
                         None,
                         impact,
@@ -712,6 +1279,23 @@ fn run_silent_delete_outcomes(
                 });
             }
             if partition.dirs.len() >= 2 {
+                let mut staged_to_original: std::collections::HashMap<PathBuf, PathBuf> =
+                    std::collections::HashMap::new();
+                let dirs_to_delete: Vec<PathBuf> = partition
+                    .dirs
+                    .iter()
+                    .map(|dir| {
+                        if vacate_dirs {
+                            if let zap::instant_vacate::VacateOutcome::Vacated(vacated) =
+                                zap::instant_vacate::try_vacate_directory(dir)
+                            {
+                                staged_to_original.insert(vacated.staged_path.clone(), dir.clone());
+                                return vacated.staged_path;
+                            }
+                        }
+                        dir.clone()
+                    })
+                    .collect();
                 let callback = |done: u64| {
                     if let Some(store) = status {
                         // TreeDeleter reports a cumulative count across the
@@ -719,20 +1303,44 @@ fn run_silent_delete_outcomes(
                         store.update(|s| s.entries_removed = file_base.saturating_add(done));
                     }
                 };
-                let dir_failures = delete::delete_partitioned_dirs_bulk_with_progress(
-                    &partition.dirs,
+                let dir_failures = delete::delete_partitioned_dirs_bulk_with_shred_passes(
+                    &dirs_to_delete,
                     options.shred,
+                    options.shred_passes,
                     false,
                     impact,
                     status.map(|_| &callback as &(dyn Fn(u64) + Sync)),
                 );
+                let mut failed_staged = std::collections::HashSet::new();
                 for (dir, err) in dir_failures {
-                    failures.insert(dir, err.to_string());
+                    if let Some(original) = staged_to_original.get(&dir) {
+                        failed_staged.insert(dir);
+                        failures.insert(original.clone(), err.to_string());
+                    } else {
+                        failures.insert(dir, err.to_string());
+                    }
+                }
+                for staged in staged_to_original.keys() {
+                    if !failed_staged.contains(staged) {
+                        zap::instant_vacate::mark_vacated_cleaned(staged);
+                    }
                 }
             } else if let Some(dir) = partition.dirs.first() {
                 if zap::stop::is_stop_requested() {
                     failures.insert(dir.clone(), "cancelled by user".to_owned());
                 } else {
+                    let vacated = if vacate_dirs {
+                        match zap::instant_vacate::try_vacate_directory(dir) {
+                            zap::instant_vacate::VacateOutcome::Vacated(v) => Some(v),
+                            zap::instant_vacate::VacateOutcome::FallbackRequired(_) => None,
+                        }
+                    } else {
+                        None
+                    };
+                    let target_dir = vacated
+                        .as_ref()
+                        .map(|v| v.staged_path.as_path())
+                        .unwrap_or(dir.as_path());
                     let mut opts = options.to_delete_options(true, false).silent();
                     if let Some(store) = status.cloned() {
                         opts = opts.with_progress(std::sync::Arc::new(move |done| {
@@ -741,8 +1349,15 @@ fn run_silent_delete_outcomes(
                             });
                         }));
                     }
-                    if let Err(err) = delete::delete_path(dir, opts) {
-                        failures.insert(dir.clone(), err.to_string());
+                    match delete::delete_path(target_dir, opts) {
+                        Ok(()) => {
+                            if let Some(v) = vacated {
+                                zap::instant_vacate::mark_vacated_cleaned(&v.staged_path);
+                            }
+                        }
+                        Err(err) => {
+                            failures.insert(dir.clone(), err.to_string());
+                        }
                     }
                 }
             }
@@ -798,6 +1413,18 @@ fn run_silent_delete_outcomes(
             // "Move to Recycle Bin" entry delete permanently.
             let mut opts = options.to_delete_options(false, false).silent();
             let is_dir = fs::symlink_metadata(path).is_ok_and(|m| m.is_dir());
+            let vacated = if is_dir && instant_vacate_eligible(options) {
+                match zap::instant_vacate::try_vacate_directory(path) {
+                    zap::instant_vacate::VacateOutcome::Vacated(v) => Some(v),
+                    zap::instant_vacate::VacateOutcome::FallbackRequired(_) => None,
+                }
+            } else {
+                None
+            };
+            let target_path = vacated
+                .as_ref()
+                .map(|v| v.staged_path.as_path())
+                .unwrap_or(path);
             if is_dir {
                 if let Some(store) = status.cloned() {
                     let dir_base = prev_entries.load(std::sync::atomic::Ordering::Relaxed);
@@ -808,7 +1435,12 @@ fn run_silent_delete_outcomes(
                     }));
                 }
             }
-            let res = delete::delete_path_outcome(path, opts);
+            let res = delete::delete_path_outcome(target_path, opts);
+            if matches!(res, Ok(delete::DeleteOutcome::Completed)) {
+                if let Some(v) = vacated {
+                    zap::instant_vacate::mark_vacated_cleaned(&v.staged_path);
+                }
+            }
             if let Some(store) = status {
                 if is_dir {
                     let snap_entries = store.snapshot().entries_removed;
@@ -920,6 +1552,7 @@ mod tests {
             no_journal: true,
             newer_than_spec: None,
             older_than_spec: None,
+            ..Default::default()
         }
     }
 
@@ -1286,5 +1919,320 @@ mod tests {
         assert!(rec.silent);
 
         assert!(com_options(VerbKind::Dialog, sample).is_none());
+    }
+
+    #[test]
+    fn exceeds_silent_threshold_honors_disabled_item_and_byte_limits() {
+        let root = std::env::temp_dir().join(format!(
+            "zapw-threshold-test-{}-{:016x}",
+            std::process::id(),
+            rand::random::<u64>()
+        ));
+        fs::create_dir_all(&root).unwrap();
+        fs::write(root.join("a.bin"), vec![0u8; 100]).unwrap();
+        fs::write(root.join("b.bin"), vec![0u8; 100]).unwrap();
+
+        let targets = vec![root.clone()];
+        // Disabled (0/0) always returns false.
+        assert!(!exceeds_silent_threshold(
+            &targets,
+            0,
+            0,
+            SILENT_THRESHOLD_BUDGET
+        ));
+        // Under/at threshold: 3 items (root + 2 files), 200 bytes.
+        assert!(!exceeds_silent_threshold(
+            &targets,
+            200,
+            3,
+            SILENT_THRESHOLD_BUDGET
+        ));
+        // Exceeds item count.
+        assert!(exceeds_silent_threshold(
+            &targets,
+            0,
+            2,
+            SILENT_THRESHOLD_BUDGET
+        ));
+        // Exceeds byte count.
+        assert!(exceeds_silent_threshold(
+            &targets,
+            199,
+            0,
+            SILENT_THRESHOLD_BUDGET
+        ));
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn exceeds_silent_threshold_does_not_follow_symlinks() {
+        let root = std::env::temp_dir().join(format!(
+            "zapw-threshold-symlink-{}-{:016x}",
+            std::process::id(),
+            rand::random::<u64>()
+        ));
+        let outside = root.join("outside");
+        let target = root.join("target");
+        fs::create_dir_all(&outside).unwrap();
+        fs::create_dir_all(&target).unwrap();
+        let big_file = outside.join("big.bin");
+        fs::write(&big_file, vec![0u8; 4096]).unwrap();
+        for i in 0..10 {
+            fs::write(outside.join(format!("extra-{i}.txt")), b"data").unwrap();
+        }
+
+        let dir_link = target.join("dir_link");
+        let file_link = target.join("file_link");
+        #[cfg(windows)]
+        let link_result = std::os::windows::fs::symlink_dir(&outside, &dir_link)
+            .and_then(|()| std::os::windows::fs::symlink_file(&big_file, &file_link));
+        #[cfg(unix)]
+        let link_result = std::os::unix::fs::symlink(&outside, &dir_link)
+            .and_then(|()| std::os::unix::fs::symlink(&big_file, &file_link));
+
+        if let Err(err) = link_result {
+            if err.kind() == std::io::ErrorKind::PermissionDenied {
+                let _ = fs::remove_dir_all(&root);
+                return;
+            }
+            panic!("failed to create test symlinks: {err}");
+        }
+
+        // Only 3 items (target + 2 links) and 0 bytes if symlinks are not followed.
+        assert!(!exceeds_silent_threshold(
+            std::slice::from_ref(&target),
+            1024,
+            5,
+            SILENT_THRESHOLD_BUDGET
+        ));
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn zapg_launch_failure_surfaces_explicit_error_and_preserves_target() {
+        let root = std::env::temp_dir().join(format!(
+            "zapw-escalate-fail-{}-{:016x}",
+            std::process::id(),
+            rand::random::<u64>()
+        ));
+        fs::create_dir_all(&root).unwrap();
+        let victim = root.join("keep.txt");
+        fs::write(&victim, b"must survive").unwrap();
+
+        let missing_zapg = root.join("nonexistent-zapg.exe");
+        let options = test_options(vec![victim.clone()]);
+
+        let err_en = launch_zapg_confirmation_with(
+            &missing_zapg,
+            &options,
+            EscalationReason::Threshold,
+            Language::English,
+        )
+        .expect_err("missing zapg.exe must return an explicit error");
+        assert!(err_en.contains("zapg.exe"), "{err_en}");
+        assert!(err_en.contains("No files were deleted"), "{err_en}");
+
+        let err_ru = launch_zapg_confirmation_with(
+            &missing_zapg,
+            &options,
+            EscalationReason::CustomProtected,
+            Language::Russian,
+        )
+        .expect_err("missing zapg.exe must return an explicit error");
+        assert!(err_ru.contains("zapg.exe"), "{err_ru}");
+        assert!(err_ru.contains("Ни один файл не был удалён"), "{err_ru}");
+
+        assert!(
+            victim.exists(),
+            "failed escalation must never delete targets"
+        );
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn custom_protected_paths_block_takes_precedence_over_double_confirm() {
+        let rules = custom_protected_rules(&[
+            zap::settings::CustomProtectedEntry {
+                pattern: "*.kdbx".to_owned(),
+                block: true,
+            },
+            zap::settings::CustomProtectedEntry {
+                pattern: "*.env".to_owned(),
+                block: false,
+            },
+        ]);
+
+        assert_eq!(
+            check_custom_protected_paths(&[PathBuf::from("notes.txt")], &rules),
+            CustomProtectionOutcome::Allow
+        );
+        assert_eq!(
+            check_custom_protected_paths(&[PathBuf::from("prod.env")], &rules),
+            CustomProtectionOutcome::Escalate
+        );
+        match check_custom_protected_paths(
+            &[PathBuf::from("prod.env"), PathBuf::from("vault.kdbx")],
+            &rules,
+        ) {
+            CustomProtectionOutcome::Block(blocked) => {
+                assert_eq!(blocked.len(), 1);
+                assert_eq!(blocked[0].0, PathBuf::from("vault.kdbx"));
+                assert!(blocked[0].1.starts_with("refusing to delete "));
+            }
+            other => panic!("expected Block, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn parallel_retry_identity_capture_handles_large_batch() {
+        let root = std::env::temp_dir().join(format!(
+            "zapw-retry-par-{}-{:016x}",
+            std::process::id(),
+            rand::random::<u64>()
+        ));
+        fs::create_dir_all(&root).unwrap();
+        let paths: Vec<PathBuf> = (0..40)
+            .map(|i| {
+                let p = root.join(format!("item-{i:02}.txt"));
+                fs::write(&p, format!("payload-{i}")).unwrap();
+                p
+            })
+            .collect();
+
+        let mut ids = RetryIdentities::default();
+        capture_retry_identities(&mut ids, &paths, None, zap::parallelism::Impact::Balanced);
+        let failures: Vec<(PathBuf, String)> = paths
+            .iter()
+            .map(|p| (p.clone(), "File in use (os error 32)".to_owned()))
+            .collect();
+        let report =
+            FailureReport::from_failures(Method::Delete, 0, 0, failures).with_identities(ids);
+        assert_eq!(report.retry_candidates(), paths.len());
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn apply_settings_wires_shred_passes_instant_vacate_and_impact() {
+        let mut options = test_options(vec![PathBuf::from("sample")]);
+        options.impact = None;
+        let settings = zap::settings::Settings {
+            shred_passes: 7,
+            instant_vacate: true,
+            impact: zap::parallelism::Impact::Fast,
+            auto_yield_on_battery: true,
+            ..zap::settings::Settings::default()
+        };
+        apply_settings(&mut options, &settings);
+        assert_eq!(options.shred_passes, 7);
+        assert!(options.instant_vacate);
+        assert_eq!(
+            options.impact,
+            Some(zap::parallelism::effective_impact(
+                zap::parallelism::Impact::Fast,
+                true
+            ))
+        );
+
+        // Explicit CLI --shred-passes is preserved over settings.shred_passes.
+        let mut explicit = test_options(vec![PathBuf::from("sample")]);
+        explicit.shred_passes = 5;
+        apply_settings(&mut explicit, &settings);
+        assert_eq!(explicit.shred_passes, 5);
+    }
+
+    #[test]
+    fn instant_vacate_is_disabled_for_dry_run_recycle_and_filtered_modes() {
+        let mut options = test_options(vec![PathBuf::from("dir")]);
+        options.instant_vacate = true;
+        assert!(instant_vacate_eligible(&options));
+
+        options.dry_run = true;
+        assert!(!instant_vacate_eligible(&options));
+        options.dry_run = false;
+
+        options.recycle = true;
+        assert!(!instant_vacate_eligible(&options));
+        options.recycle = false;
+
+        options.only_empty = true;
+        assert!(!instant_vacate_eligible(&options));
+        options.only_empty = false;
+
+        options.contents_only = true;
+        assert!(!instant_vacate_eligible(&options));
+        options.contents_only = false;
+
+        options
+            .filter
+            .includes
+            .push(glob::Pattern::new("*.tmp").unwrap());
+        assert!(!instant_vacate_eligible(&options));
+    }
+
+    #[test]
+    fn next_spawn_depth_from_enforces_limit_and_handles_invalid_values() {
+        assert_eq!(next_spawn_depth_from(None), Some(1));
+        assert_eq!(next_spawn_depth_from(Some("0")), Some(1));
+        assert_eq!(next_spawn_depth_from(Some("1")), Some(2));
+        assert_eq!(next_spawn_depth_from(Some("2")), None);
+        assert_eq!(next_spawn_depth_from(Some("99")), None);
+        assert_eq!(next_spawn_depth_from(Some("garbage")), Some(1));
+    }
+
+    #[test]
+    fn worker_slot_guard_acquires_and_releases_slots_cleanly() {
+        let _serial = zap::stop::TEST_FLAG_SERIAL
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        zap::stop::reset();
+
+        let sem_name = format!(
+            r"Local\ZapWorkerSlotTest-{}-{:016x}",
+            std::process::id(),
+            rand::random::<u64>()
+        );
+        let first = WorkerSlotGuard::acquire_named(&sem_name, 2).expect("first slot");
+        let second = WorkerSlotGuard::acquire_named(&sem_name, 2).expect("second slot");
+
+        #[cfg(windows)]
+        {
+            use std::sync::{
+                atomic::{AtomicBool, Ordering},
+                Arc,
+            };
+
+            let acquired_third = Arc::new(AtomicBool::new(false));
+            let acquired_flag = Arc::clone(&acquired_third);
+            let waiter_name = sem_name.clone();
+            let waiter = thread::spawn(move || {
+                let guard = WorkerSlotGuard::acquire_named(&waiter_name, 2);
+                assert!(guard.is_some());
+                acquired_flag.store(true, Ordering::Release);
+                drop(guard);
+            });
+
+            thread::sleep(Duration::from_millis(50));
+            assert!(
+                !acquired_third.load(Ordering::Acquire),
+                "third worker must wait while both slots are held"
+            );
+
+            drop(first);
+            waiter.join().expect("waiter thread should finish");
+            assert!(
+                acquired_third.load(Ordering::Acquire),
+                "third worker must acquire slot once one is released"
+            );
+        }
+
+        #[cfg(not(windows))]
+        drop(first);
+
+        drop(second);
+        let reacquired = WorkerSlotGuard::acquire_named(&sem_name, 2);
+        assert!(reacquired.is_some());
     }
 }

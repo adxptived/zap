@@ -101,23 +101,23 @@ pub fn try_tree_stats_until(
 pub(crate) fn selected_stats(
     root: &Path,
     filter: &crate::filter::FilterConfig,
-    cancelled: impl Fn() -> bool,
+    cancelled: impl Fn() -> bool + Sync,
 ) -> std::io::Result<TreeStats> {
+    #[cfg(windows)]
+    if filter.is_empty() {
+        let handle = crate::winapi::DirHandle::open(root)?;
+        return whole_tree_stats(&handle, root, 1, &cancelled);
+    }
     use crate::scan::EntryKind;
     let mut stats = TreeStats::default();
     let remove_root = crate::scan::visit_selected(root, filter, false, &cancelled, |entry| {
-        stats += match entry.kind {
-            EntryKind::File => {
-                let len = if let Some(len) = entry.file_size {
-                    len
-                } else {
-                    std::fs::symlink_metadata(&entry.path)?.len()
-                };
-                TreeStats::file(len)
+        let bytes = match entry.file_size {
+            None if matches!(entry.kind, EntryKind::File) => {
+                Some(std::fs::symlink_metadata(&entry.path)?.len())
             }
-            EntryKind::Symlink => TreeStats::link(),
-            EntryKind::Dir { .. } => TreeStats::dir(),
+            known => known,
         };
+        stats += stat_entry(&entry.kind, bytes);
         Ok(())
     })?;
     if cancelled() {
@@ -127,6 +127,78 @@ pub(crate) fn selected_stats(
         stats += TreeStats::dir();
     }
     Ok(stats)
+}
+
+fn stat_entry(kind: &crate::scan::EntryKind, bytes: Option<u64>) -> TreeStats {
+    match kind {
+        crate::scan::EntryKind::File => TreeStats::file(bytes.unwrap_or(0)),
+        crate::scan::EntryKind::Symlink => TreeStats::link(),
+        crate::scan::EntryKind::Dir { .. } => TreeStats::dir(),
+    }
+}
+
+/// Unfiltered totals: sibling folders are listed in parallel in the current
+/// Rayon pool. `depth` is the depth of the children, as in `scan`.
+#[cfg(windows)]
+fn whole_tree_stats(
+    dir: &crate::winapi::DirHandle,
+    path: &Path,
+    depth: usize,
+    cancelled: &(impl Fn() -> bool + Sync),
+) -> std::io::Result<TreeStats> {
+    use rayon::prelude::*;
+    // Deeper levels run without recursion, so a long chain cannot exhaust
+    // a worker's stack.
+    const PARALLEL_DEPTH: usize = 32;
+    let at = |path: &Path, err: std::io::Error| {
+        std::io::Error::new(err.kind(), format!("{}: {err}", path.display()))
+    };
+    if cancelled() {
+        return Err(crate::scan::interrupted());
+    }
+    if depth > PARALLEL_DEPTH {
+        let mut stats = TreeStats::dir();
+        crate::scan::visit_selected(path, &Default::default(), false, cancelled, |entry| {
+            if matches!(entry.kind, crate::scan::EntryKind::Dir { depth: inner }
+                if inner + depth > crate::scan::DEPTH_LIMIT)
+            {
+                return Err(at(&entry.path, crate::scan::depth_limit()));
+            }
+            stats += stat_entry(&entry.kind, entry.file_size);
+            Ok(())
+        })?;
+        return Ok(stats);
+    }
+    let mut stats = TreeStats::dir();
+    let mut folders: Vec<Vec<u16>> = Vec::new();
+    let mut stopped = false;
+    dir.for_each_entry_while(|raw| {
+        if raw.is_reparse_point() {
+            stats += TreeStats::link();
+        } else if raw.is_dir() {
+            folders.push(raw.name.to_vec());
+        } else {
+            stats += TreeStats::file(raw.size);
+        }
+        stopped = cancelled();
+        !stopped
+    })
+    .map_err(|err| at(path, err))?;
+    if stopped {
+        return Err(crate::scan::interrupted());
+    }
+    let below = folders
+        .par_iter()
+        .map(|name| {
+            let child = crate::winapi::join_wide(path, name);
+            match dir.open_child(name) {
+                Ok(handle) => whole_tree_stats(&handle, &child, depth + 1, cancelled),
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(TreeStats::default()),
+                Err(err) => Err(at(&child, err)),
+            }
+        })
+        .try_reduce(TreeStats::default, |a, b| Ok(a + b))?;
+    Ok(stats + below)
 }
 
 pub fn dir_size_recursive(path: &Path) -> u64 {

@@ -146,12 +146,7 @@ extern "system" {
         dwBufferSize: u32,
     ) -> i32;
     fn GetFileInformationByHandle(hFile: HANDLE, lpFileInformation: *mut c_void) -> i32;
-    fn GetFileInformationByHandleEx(
-        hFile: HANDLE,
-        FileInformationClass: i32,
-        lpFileInformation: *mut c_void,
-        dwBufferSize: u32,
-    ) -> i32;
+    fn GetFinalPathNameByHandleW(hFile: HANDLE, path: *mut u16, len: u32, flags: u32) -> u32;
     fn LoadLibraryW(lpLibFileName: *const u16) -> *mut c_void;
     fn GetProcAddress(hModule: *mut c_void, lpProcName: *const u8) -> *const c_void;
 }
@@ -340,11 +335,46 @@ fn with_wide_path_nul<R>(path: &Path, f: impl FnOnce(&[u16]) -> R) -> R {
     f(&heap)
 }
 
+/// Difference in seconds between the Windows FILETIME epoch (1601-01-01) and
+/// the Unix epoch (1970-01-01).
+const WINDOWS_TO_UNIX_EPOCH_SECS: u64 = 11_644_473_600;
+const FILETIME_TICKS_PER_SEC: u64 = 10_000_000;
+const WINDOWS_TO_UNIX_EPOCH_TICKS: u64 = WINDOWS_TO_UNIX_EPOCH_SECS * FILETIME_TICKS_PER_SEC;
+
+/// Convert a Windows FILETIME (100ns ticks since 1601-01-01 UTC) to `SystemTime`.
+#[inline]
+fn filetime_ticks_to_system_time(ticks: u64) -> Option<std::time::SystemTime> {
+    if ticks == 0 {
+        return None;
+    }
+    if ticks >= WINDOWS_TO_UNIX_EPOCH_TICKS {
+        let unix_ticks = ticks - WINDOWS_TO_UNIX_EPOCH_TICKS;
+        let secs = unix_ticks / FILETIME_TICKS_PER_SEC;
+        let nanos = ((unix_ticks % FILETIME_TICKS_PER_SEC) * 100) as u32;
+        std::time::UNIX_EPOCH.checked_add(std::time::Duration::new(secs, nanos))
+    } else {
+        let before_ticks = WINDOWS_TO_UNIX_EPOCH_TICKS - ticks;
+        let secs = before_ticks / FILETIME_TICKS_PER_SEC;
+        let nanos = ((before_ticks % FILETIME_TICKS_PER_SEC) * 100) as u32;
+        std::time::UNIX_EPOCH.checked_sub(std::time::Duration::new(secs, nanos))
+    }
+}
+
+#[inline]
+#[cfg(test)]
+fn filetime_i64_to_system_time(ticks: i64) -> Option<std::time::SystemTime> {
+    if ticks <= 0 {
+        return None;
+    }
+    filetime_ticks_to_system_time(ticks as u64)
+}
+
 /// One child returned by [`for_each_dir_entry`].
 pub struct RawDirEntry<'a> {
     pub name: &'a [u16],
     pub attributes: u32,
     pub size: u64,
+    last_write_time_ticks: u64,
 }
 
 impl RawDirEntry<'_> {
@@ -357,6 +387,13 @@ impl RawDirEntry<'_> {
     #[inline]
     pub fn is_reparse_point(&self) -> bool {
         self.attributes & FILE_ATTRIBUTE_REPARSE_POINT != 0
+    }
+
+    /// Lazily convert the directory listing's `LastWriteTime` FILETIME to `SystemTime`.
+    /// Unfiltered deletion never pays for this conversion.
+    #[inline]
+    pub fn modified_time(&self) -> Option<std::time::SystemTime> {
+        filetime_ticks_to_system_time(self.last_write_time_ticks)
     }
 }
 
@@ -417,6 +454,8 @@ pub(crate) fn for_each_dir_entry_while(
                 name,
                 attributes: data.dwFileAttributes,
                 size: (u64::from(data.nFileSizeHigh) << 32) | u64::from(data.nFileSizeLow),
+                last_write_time_ticks: (u64::from(data.ftLastWriteTime.high) << 32)
+                    | u64::from(data.ftLastWriteTime.low),
             })
         {
             break Ok(());
@@ -449,13 +488,17 @@ fn is_dot_entry(name: &[u16]) -> bool {
 const FILE_LIST_DIRECTORY: u32 = 0x0001;
 const FILE_READ_ATTRIBUTES: u32 = 0x0080;
 const SYNCHRONIZE: u32 = 0x0010_0000;
-/// FILE_INFO_BY_HANDLE_CLASS::FileFullDirectoryInfo.
-const FILE_FULL_DIRECTORY_INFO_CLASS: i32 = 14;
-/// Byte offsets inside FILE_FULL_DIR_INFO.
-const FULL_DIR_INFO_END_OF_FILE: usize = 40;
-const FULL_DIR_INFO_ATTRIBUTES: usize = 56;
-const FULL_DIR_INFO_NAME_LENGTH: usize = 60;
-const FULL_DIR_INFO_NAME: usize = 68;
+/// NT `FILE_INFORMATION_CLASS::FileDirectoryInformation`.
+const NT_FILE_DIRECTORY_INFORMATION: i32 = 1;
+/// Byte offsets inside `FILE_DIRECTORY_INFORMATION`.
+const DIR_INFO_LAST_WRITE_TIME: usize = 24;
+const DIR_INFO_END_OF_FILE: usize = 40;
+const DIR_INFO_ATTRIBUTES: usize = 56;
+const DIR_INFO_NAME_LENGTH: usize = 60;
+const DIR_INFO_NAME: usize = 64;
+const STATUS_NO_MORE_FILES: i32 = 0x8000_0006u32 as i32;
+const STATUS_NO_SUCH_FILE: i32 = 0xC000_000Fu32 as i32;
+const STATUS_ACCESS_DENIED: i32 = 0xC000_0022u32 as i32;
 
 const OBJ_CASE_INSENSITIVE: u32 = 0x40;
 const FILE_DIRECTORY_FILE: u32 = 0x0000_0001;
@@ -465,7 +508,6 @@ pub const ACCESS_DELETE: u32 = 0x0001_0000;
 pub const ACCESS_WRITE_DATA: u32 = 0x0002;
 pub const ACCESS_WRITE_ATTRIBUTES: u32 = 0x0100;
 const FILE_SYNCHRONOUS_IO_NONALERT: u32 = 0x0000_0020;
-const FILE_DELETE_ON_CLOSE: u32 = 0x0000_1000;
 const FILE_OPEN_FOR_BACKUP_INTENT: u32 = 0x0000_4000;
 const FILE_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
 
@@ -511,6 +553,26 @@ extern "system" {
         length: u32,
         file_information_class: i32,
     ) -> i32;
+    fn NtQueryInformationFile(
+        file_handle: HANDLE,
+        io_status_block: *mut IoStatusBlock,
+        file_information: *mut c_void,
+        length: u32,
+        file_information_class: i32,
+    ) -> i32;
+    fn NtQueryDirectoryFile(
+        file_handle: HANDLE,
+        event: HANDLE,
+        apc_routine: *const c_void,
+        apc_context: *const c_void,
+        io_status_block: *mut IoStatusBlock,
+        file_information: *mut c_void,
+        length: u32,
+        file_information_class: i32,
+        return_single_entry: u8,
+        file_name: *const UnicodeString,
+        restart_scan: u8,
+    ) -> i32;
 }
 
 /// `NtOpenFile` of `name` relative to the directory handle `root`, with
@@ -521,6 +583,7 @@ fn nt_open_relative_status(
     access: u32,
     options: u32,
     sync: bool,
+    backup_intent: bool,
 ) -> Result<HANDLE, i32> {
     let Ok(bytes) = u16::try_from(name.len() * 2) else {
         return Err(0xC000_000Du32 as i32); // STATUS_INVALID_PARAMETER
@@ -548,6 +611,11 @@ fn nt_open_relative_status(
     } else {
         0
     };
+    let backup_opt = if backup_intent {
+        FILE_OPEN_FOR_BACKUP_INTENT
+    } else {
+        0
+    };
     // SAFETY: all pointers reference locals that outlive the call.
     let status = unsafe {
         NtOpenFile(
@@ -556,7 +624,7 @@ fn nt_open_relative_status(
             &attributes,
             &mut io_status,
             FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
-            options | sync_opt | FILE_OPEN_FOR_BACKUP_INTENT | FILE_OPEN_REPARSE_POINT,
+            options | sync_opt | backup_opt | FILE_OPEN_REPARSE_POINT,
         )
     };
     if status < 0 {
@@ -579,14 +647,14 @@ fn nt_open_relative(
     options: u32,
     sync: bool,
 ) -> io::Result<HANDLE> {
-    nt_open_relative_status(root, name, access, options, sync).map_err(nt_status_to_io)
+    nt_open_relative_status(root, name, access, options, sync, true).map_err(nt_status_to_io)
 }
 
 // ---------- Operations on an open entry ------------------------------------
 
 /// FILE_INFO_BY_HANDLE_CLASS values.
 const FILE_BASIC_INFO_CLASS: i32 = 0;
-const FILE_RENAME_INFO_CLASS: i32 = 3;
+const NT_FILE_RENAME_INFORMATION: i32 = 10;
 const NT_FILE_DISPOSITION_INFORMATION: i32 = 13;
 const NT_FILE_DISPOSITION_INFORMATION_EX: i32 = 64;
 const FILE_ATTRIBUTE_READONLY: u32 = 0x01;
@@ -730,7 +798,14 @@ pub fn rename_in_place(handle: &OwnedHandle, new_name: &[u16]) -> io::Result<()>
             new_name.len(),
         );
     }
-    set_info(handle, FILE_RENAME_INFO_CLASS, &buf[0], buf.len() * 8)
+    // The native call keeps a bare name in the same directory. The Win32
+    // wrapper would resolve it against the process's current directory.
+    nt_set_info_raw(
+        raw(handle),
+        NT_FILE_RENAME_INFORMATION,
+        &buf[0],
+        buf.len() * 8,
+    )
 }
 
 /// Hard-link count of an open entry.
@@ -763,13 +838,6 @@ impl NtHandle {
     pub fn delete_legacy(&self) -> io::Result<()> {
         delete_legacy_raw(self.0)
     }
-}
-
-pub enum FastDeleteOutcome {
-    Deleted,
-    IsDir,
-    Fallback,
-    Err(io::Error),
 }
 
 /// An open directory verified not to be a reparse point. Children are
@@ -823,6 +891,38 @@ impl DirHandle {
         Self::verified(handle)
     }
 
+    /// Fail unless this handle still refers to `validated`, the canonical path
+    /// that passed the protection checks. An ancestor replaced by a junction
+    /// between the check and the open would otherwise redirect the deletion.
+    pub(crate) fn ensure_validated(&self, validated: Option<&Path>) -> io::Result<()> {
+        match validated {
+            Some(validated) if self.final_path()? != validated => Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "the folder was replaced after it was checked; nothing was deleted",
+            )),
+            _ => Ok(()),
+        }
+    }
+
+    /// Current path of the open directory, spelled like `fs::canonicalize`.
+    fn final_path(&self) -> io::Result<std::path::PathBuf> {
+        use std::os::windows::ffi::OsStringExt;
+        let mut buf = vec![0u16; 512];
+        loop {
+            // SAFETY: the handle is live and the buffer length is passed along.
+            let len =
+                unsafe { GetFinalPathNameByHandleW(self.0, buf.as_mut_ptr(), buf.len() as u32, 0) }
+                    as usize;
+            if len == 0 {
+                return Err(io::Error::last_os_error());
+            }
+            if len < buf.len() {
+                return Ok(std::ffi::OsString::from_wide(&buf[..len]).into());
+            }
+            buf.resize(len + 1, 0);
+        }
+    }
+
     /// Open the child directory `name` of this directory.
     pub fn open_child(&self, name: &[u16]) -> io::Result<Self> {
         let handle = nt_open_relative(
@@ -858,32 +958,6 @@ impl DirHandle {
         delete_legacy_raw(self.0)
     }
 
-    /// Delete an entry in 2 syscalls (`NtOpenFile` with `FILE_DELETE_ON_CLOSE`
-    /// + `NtClose`) when it is a plain writable non-directory file.
-    pub fn delete_file_on_close(&self, name: &[u16]) -> FastDeleteOutcome {
-        const STATUS_ACCESS_DENIED: i32 = 0xC000_0022u32 as i32;
-        const STATUS_FILE_IS_A_DIRECTORY: i32 = 0xC000_00BAu32 as i32;
-        const STATUS_CANNOT_DELETE: i32 = 0xC000_0121u32 as i32;
-        match nt_open_relative_status(
-            self.0,
-            name,
-            ACCESS_DELETE,
-            FILE_NON_DIRECTORY_FILE | FILE_DELETE_ON_CLOSE,
-            false,
-        ) {
-            Ok(handle) => {
-                // SAFETY: `handle` was just opened with `FILE_DELETE_ON_CLOSE`.
-                unsafe {
-                    NtClose(handle);
-                }
-                FastDeleteOutcome::Deleted
-            }
-            Err(STATUS_FILE_IS_A_DIRECTORY) => FastDeleteOutcome::IsDir,
-            Err(STATUS_CANNOT_DELETE | STATUS_ACCESS_DENIED) => FastDeleteOutcome::Fallback,
-            Err(status) => FastDeleteOutcome::Err(nt_status_to_io(status)),
-        }
-    }
-
     /// Open `name` with `ACCESS_DELETE` only, closed via `NtClose`.
     pub fn open_nt_entry(&self, name: &[u16], is_dir: bool) -> io::Result<NtHandle> {
         let kind = if is_dir {
@@ -891,13 +965,27 @@ impl DirHandle {
         } else {
             FILE_NON_DIRECTORY_FILE
         };
-        let handle = nt_open_relative(self.0, name, ACCESS_DELETE, kind, false)?;
+        // Skip `FILE_OPEN_FOR_BACKUP_INTENT` on regular files to avoid extra
+        // SeAccessCheck/minifilter privilege inspection; fall back to backup
+        // intent if access is denied (e.g. elevated runs with SeRestorePrivilege).
+        let handle = match nt_open_relative_status(self.0, name, ACCESS_DELETE, kind, false, is_dir)
+        {
+            Ok(h) => h,
+            Err(STATUS_ACCESS_DENIED) if !is_dir => {
+                nt_open_relative(self.0, name, ACCESS_DELETE, kind, false)?
+            }
+            Err(status) => return Err(nt_status_to_io(status)),
+        };
         Ok(NtHandle(handle))
     }
 
     /// Open `name` with `ACCESS_DELETE` only (without forcing file vs dir), closed via `NtClose`.
     pub fn open_nt_entry_any(&self, name: &[u16]) -> io::Result<NtHandle> {
-        let handle = nt_open_relative(self.0, name, ACCESS_DELETE, 0, false)?;
+        let handle = match nt_open_relative_status(self.0, name, ACCESS_DELETE, 0, false, false) {
+            Ok(h) => h,
+            Err(STATUS_ACCESS_DENIED) => nt_open_relative(self.0, name, ACCESS_DELETE, 0, false)?,
+            Err(status) => return Err(nt_status_to_io(status)),
+        };
         Ok(NtHandle(handle))
     }
 
@@ -940,26 +1028,31 @@ impl DirHandle {
             file_attributes: u32,
             reparse_tag: u32,
         }
-        const FILE_ATTRIBUTE_TAG_INFO_CLASS: i32 = 12;
+        const NT_FILE_ATTRIBUTE_TAG_INFORMATION: i32 = 35;
 
         let dir = Self(handle); // closes the handle on every error path
         let mut tag_info = FileAttributeTagInfo {
             file_attributes: 0,
             reparse_tag: 0,
         };
+        let mut io_status = IoStatusBlock {
+            status: 0,
+            information: 0,
+        };
         // SAFETY: `dir.0` is live and `tag_info` is a valid 8-byte out-buffer.
-        let ok = unsafe {
-            GetFileInformationByHandleEx(
+        let status = unsafe {
+            NtQueryInformationFile(
                 dir.0,
-                FILE_ATTRIBUTE_TAG_INFO_CLASS,
+                &mut io_status,
                 &mut tag_info as *mut _ as *mut c_void,
                 std::mem::size_of::<FileAttributeTagInfo>() as u32,
+                NT_FILE_ATTRIBUTE_TAG_INFORMATION,
             )
         };
-        let attributes = if ok != 0 {
+        let attributes = if status >= 0 {
             tag_info.file_attributes
         } else {
-            let err = io::Error::last_os_error();
+            let err = nt_status_to_io(status);
             if is_posix_delete_unsupported(&err) {
                 handle_info(dir.0)?.dwFileAttributes
             } else {
@@ -1042,55 +1135,65 @@ impl DirListing {
         }
         loop {
             if self.offset.is_none() {
-                if self.calls > 0 && self.buf.len() < 8 * 1024 {
+                if self.calls >= 2 && self.buf.len() < 8 * 1024 {
                     self.buf.resize(8 * 1024, 0);
                 }
                 self.calls += 1;
                 let buf_bytes = self.buf.len() * 8;
-                // SAFETY: the buffer is writable and aligned for the result.
-                let ok = unsafe {
-                    GetFileInformationByHandleEx(
+                let mut io_status = IoStatusBlock {
+                    status: 0,
+                    information: 0,
+                };
+                // SAFETY: `dir.0` is a live synchronous directory handle and
+                // `self.buf` is 8-byte aligned and writable for `buf_bytes`.
+                let status = unsafe {
+                    NtQueryDirectoryFile(
                         dir.0,
-                        FILE_FULL_DIRECTORY_INFO_CLASS,
+                        std::ptr::null_mut(),
+                        std::ptr::null(),
+                        std::ptr::null(),
+                        &mut io_status,
                         self.buf.as_mut_ptr().cast(),
                         buf_bytes as u32,
+                        NT_FILE_DIRECTORY_INFORMATION,
+                        0,
+                        std::ptr::null(),
+                        0,
                     )
                 };
-                if ok == 0 {
-                    let err = io::Error::last_os_error();
-                    return match err.raw_os_error() {
-                        Some(ERROR_NO_MORE_FILES | ERROR_FILE_NOT_FOUND) => Ok(None),
-                        _ => Err(err),
+                if status < 0 {
+                    return match status {
+                        STATUS_NO_MORE_FILES | STATUS_NO_SUCH_FILE => Ok(None),
+                        _ => Err(nt_status_to_io(status)),
                     };
                 }
             }
             let buf_bytes = self.buf.len() * 8;
             let offset = self.offset.unwrap_or(0);
-            if offset > buf_bytes - FULL_DIR_INFO_NAME || !offset.is_multiple_of(8) {
+            if offset > buf_bytes - DIR_INFO_NAME || !offset.is_multiple_of(8) {
                 return Err(io::Error::new(
                     io::ErrorKind::InvalidData,
                     "invalid directory record",
                 ));
             }
             // SAFETY: the fixed header fits; its UTF-16 tail is checked below.
-            let (next, attributes, name_bytes, size, name_ptr) = unsafe {
+            let (next, attributes, name_bytes, last_write_time, size, name_ptr) = unsafe {
                 let record = self.buf.as_ptr().cast::<u8>().add(offset);
                 let read_u32 = |at: usize| record.add(at).cast::<u32>().read_unaligned();
+                let read_i64 = |at: usize| record.add(at).cast::<i64>().read_unaligned();
                 (
                     read_u32(0) as usize,
-                    read_u32(FULL_DIR_INFO_ATTRIBUTES),
-                    read_u32(FULL_DIR_INFO_NAME_LENGTH) as usize,
-                    record
-                        .add(FULL_DIR_INFO_END_OF_FILE)
-                        .cast::<i64>()
-                        .read_unaligned() as u64,
-                    record.add(FULL_DIR_INFO_NAME).cast::<u16>(),
+                    read_u32(DIR_INFO_ATTRIBUTES),
+                    read_u32(DIR_INFO_NAME_LENGTH) as usize,
+                    read_i64(DIR_INFO_LAST_WRITE_TIME),
+                    read_i64(DIR_INFO_END_OF_FILE) as u64,
+                    record.add(DIR_INFO_NAME).cast::<u16>(),
                 )
             };
             if name_bytes % 2 != 0
-                || name_bytes > buf_bytes - offset - FULL_DIR_INFO_NAME
+                || name_bytes > buf_bytes - offset - DIR_INFO_NAME
                 || next > buf_bytes - offset
-                || (next != 0 && next < FULL_DIR_INFO_NAME + name_bytes)
+                || (next != 0 && next < DIR_INFO_NAME + name_bytes)
             {
                 return Err(io::Error::new(
                     io::ErrorKind::InvalidData,
@@ -1106,6 +1209,11 @@ impl DirListing {
                     name,
                     attributes,
                     size,
+                    last_write_time_ticks: if last_write_time > 0 {
+                        last_write_time as u64
+                    } else {
+                        0
+                    },
                 }));
             }
         }
@@ -1315,6 +1423,66 @@ mod tests {
     }
 
     #[test]
+    fn rename_in_place_stays_in_the_same_directory() {
+        let dir = temp_dir();
+        fs::write(dir.join("old.txt"), b"x").unwrap();
+        let parent = DirHandle::open(&dir).unwrap();
+        let entry = parent
+            .open_entry(&wide_name("old.txt"), ACCESS_DELETE, false)
+            .unwrap();
+        let name = format!("renamed-{}", std::process::id());
+        let result = rename_in_place(&entry, &wide_name(&name));
+        drop(entry);
+        let elsewhere = std::env::current_dir().unwrap().join(&name);
+        let moved = elsewhere.exists();
+        if moved {
+            fs::remove_file(&elsewhere).unwrap();
+        }
+        assert!(!moved, "moved to the current directory");
+        result.unwrap();
+        assert!(dir.join(&name).exists());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_root_behind_a_swapped_ancestor_is_refused() {
+        let dir = temp_dir();
+        let work = dir.join("work");
+        fs::create_dir_all(work.join("target")).unwrap();
+        fs::create_dir_all(dir.join("victim").join("target")).unwrap();
+        let validated = fs::canonicalize(work.join("target")).unwrap();
+        let open = || DirHandle::open(&work.join("target")).unwrap();
+        open().ensure_validated(Some(&validated)).unwrap();
+        fs::rename(&work, dir.join("moved")).unwrap();
+        junction(&work, &dir.join("victim"));
+        let err = open().ensure_validated(Some(&validated)).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn bulk_unlink_removes_the_name_despite_a_sharing_reader() {
+        use std::os::windows::fs::OpenOptionsExt;
+        let dir = temp_dir();
+        let file = dir.join("held.txt");
+        fs::write(&file, b"x").unwrap();
+        let reader = fs::OpenOptions::new()
+            .read(true)
+            .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE)
+            .open(&file)
+            .unwrap();
+        let parent = DirHandle::open(&dir).unwrap();
+        crate::tree_delete::EntryRemover::new(Default::default(), false)
+            .unlink_any(&parent, &wide_name("held.txt"))
+            .unwrap();
+        let left = fs::read_dir(&dir).unwrap().count();
+        drop(reader);
+        drop(parent);
+        let _ = fs::remove_dir_all(&dir);
+        assert_eq!(left, 0, "reported deleted while the name still exists");
+    }
+
+    #[test]
     fn open_entry_refuses_an_entry_that_changed_type() {
         let dir = temp_dir();
         fs::create_dir(dir.join("was-a-file")).unwrap();
@@ -1381,6 +1549,53 @@ mod tests {
             .err()
             .expect("missing");
         assert_eq!(err.kind(), io::ErrorKind::NotFound);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn filetime_conversion_and_dir_listing_mtime_match_metadata() {
+        assert_eq!(filetime_ticks_to_system_time(0), None);
+        assert_eq!(filetime_i64_to_system_time(0), None);
+        assert_eq!(filetime_i64_to_system_time(-1), None);
+        assert_eq!(
+            filetime_ticks_to_system_time(WINDOWS_TO_UNIX_EPOCH_TICKS),
+            Some(std::time::UNIX_EPOCH)
+        );
+        assert_eq!(
+            filetime_ticks_to_system_time(
+                WINDOWS_TO_UNIX_EPOCH_TICKS + 123 * FILETIME_TICKS_PER_SEC + 45
+            ),
+            Some(std::time::UNIX_EPOCH + std::time::Duration::new(123, 4500))
+        );
+        assert_eq!(
+            filetime_ticks_to_system_time(WINDOWS_TO_UNIX_EPOCH_TICKS - FILETIME_TICKS_PER_SEC),
+            Some(std::time::UNIX_EPOCH - std::time::Duration::from_secs(1))
+        );
+
+        let dir = temp_dir();
+        let file = dir.join("mtime.txt");
+        fs::write(&file, b"hello").unwrap();
+        let expected = fs::metadata(&file).unwrap().modified().unwrap();
+
+        let mut from_find = None;
+        for_each_dir_entry(&dir, |entry| {
+            if String::from_utf16_lossy(entry.name) == "mtime.txt" {
+                from_find = entry.modified_time();
+            }
+        })
+        .unwrap();
+        assert_eq!(from_find, Some(expected));
+
+        let mut from_handle = None;
+        let handle = DirHandle::open(&dir).unwrap();
+        handle
+            .for_each_entry(|entry| {
+                if String::from_utf16_lossy(entry.name) == "mtime.txt" {
+                    from_handle = entry.modified_time();
+                }
+            })
+            .unwrap();
+        assert_eq!(from_handle, Some(expected));
         let _ = fs::remove_dir_all(&dir);
     }
 }

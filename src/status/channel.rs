@@ -345,7 +345,10 @@ impl HudReader {
 #[derive(Debug, PartialEq, Eq)]
 enum Delivery {
     Accepted,
+    /// Closed after the terminal frame was sent.
     Dismissed,
+    /// Hidden while the job was still running: its result was never shown.
+    HiddenEarly,
     Superseded,
 }
 
@@ -454,7 +457,7 @@ fn drive(
                     }
                 }
                 Ok(STOP) => {}
-                Ok(DISMISS) => return Ok(Delivery::Dismissed),
+                Ok(DISMISS) => return Ok(Delivery::HiddenEarly),
                 Err(RecvTimeoutError::Disconnected) => {
                     return Err(io::Error::new(
                         io::ErrorKind::BrokenPipe,
@@ -485,7 +488,7 @@ pub fn spawn_hud(
         if store.snapshot().dismiss_for_report {
             return false;
         }
-        let start = || -> io::Result<()> {
+        let start = || -> io::Result<bool> {
             use std::process::{Command, Stdio};
             let path = std::env::current_exe()?.with_file_name("zapg.exe");
             let mut child = Command::new(path)
@@ -530,14 +533,14 @@ pub fn spawn_hud(
                 .spawn(move || {
                     let _ = child.wait();
                 });
-            result.map(|_| ())
+            // A HUD hidden while the job was still running never showed its
+            // outcome, so a later failure still needs a report.
+            result.map(|delivery| delivery != Delivery::HiddenEarly)
         };
-        if start().is_err() {
+        start().unwrap_or_else(|_| {
             crate::failure_report::diagnostics("hud_unavailable", 1);
-            return false;
-        }
-        // Explicit dismissal also counts as handled. Never reopen a hidden HUD.
-        true
+            false
+        })
     });
     (handle, receiver)
 }

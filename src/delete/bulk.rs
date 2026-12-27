@@ -190,15 +190,45 @@ pub fn delete_partitioned_files_bulk_with_progress(
     impact: crate::parallelism::Impact,
     progress: Option<&(dyn Fn(u64) + Sync)>,
 ) -> BulkDeleteSummary {
+    delete_partitioned_files_bulk_with_shred_passes(
+        files,
+        shred,
+        crate::shred::DEFAULT_SHRED_PASSES,
+        allow_dangerous,
+        bar,
+        impact,
+        progress,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn delete_partitioned_files_bulk_with_shred_passes(
+    files: &[FileRoot],
+    shred: bool,
+    shred_passes: usize,
+    allow_dangerous: bool,
+    bar: Option<&ProgressBar>,
+    impact: crate::parallelism::Impact,
+    progress: Option<&(dyn Fn(u64) + Sync)>,
+) -> BulkDeleteSummary {
+    let shred_passes = crate::shred::clamp_shred_passes(shred_passes);
     #[cfg(windows)]
     {
-        delete_partitioned_files_windows(files, shred, allow_dangerous, bar, impact, progress)
+        delete_partitioned_files_windows(
+            files,
+            shred,
+            shred_passes,
+            allow_dangerous,
+            bar,
+            impact,
+            progress,
+        )
     }
     #[cfg(not(windows))]
     {
         let _ = progress;
         let paths: Vec<std::path::PathBuf> = files.iter().map(|f| f.path.clone()).collect();
-        delete_paths_legacy(&paths, shred, allow_dangerous, bar, impact)
+        delete_paths_legacy(&paths, shred, shred_passes, allow_dangerous, bar, impact)
     }
 }
 
@@ -214,9 +244,11 @@ fn normalize_parent(path: &Path) -> Option<&Path> {
 }
 
 #[cfg(windows)]
+#[allow(clippy::too_many_arguments)]
 fn delete_partitioned_files_windows(
     files: &[FileRoot],
     shred: bool,
+    shred_passes: usize,
     allow_dangerous: bool,
     bar: Option<&ProgressBar>,
     impact: crate::parallelism::Impact,
@@ -227,7 +259,7 @@ fn delete_partitioned_files_windows(
     let deleted = AtomicU64::new(0);
     let processed = AtomicU64::new(0);
     let errors = Mutex::new(Vec::<(std::path::PathBuf, String)>::new());
-    let remover = crate::tree_delete::EntryRemover::new(impact, shred);
+    let remover = crate::tree_delete::EntryRemover::with_shred_passes(impact, shred, shred_passes);
 
     let mark_cancelled = |skipped: &[&FileRoot]| {
         if skipped.is_empty() {
@@ -247,18 +279,20 @@ fn delete_partitioned_files_windows(
         }
     };
 
-    let mut groups: HashMap<Option<&Path>, Vec<&FileRoot>> = HashMap::new();
+    let mut group_map: HashMap<Option<&Path>, Vec<&FileRoot>> = HashMap::new();
     for file in files {
-        groups
+        group_map
             .entry(normalize_parent(&file.path))
             .or_default()
             .push(file);
     }
+    let groups: Vec<(Option<&Path>, Vec<&FileRoot>)> = group_map.into_iter().collect();
+    let parallel_groups = groups.len() >= 2 && (files.len() >= 32 || shred);
 
-    for (parent_opt, group) in groups {
+    let process_group = |(parent_opt, group): (Option<&Path>, Vec<&FileRoot>)| {
         if crate::stop::is_stop_requested() {
             mark_cancelled(&group);
-            continue;
+            return;
         }
         let opened = parent_opt.and_then(|parent| {
             let canonical_parent =
@@ -272,7 +306,14 @@ fn delete_partitioned_files_windows(
         let Some((canonical_parent, dir_handle)) = opened else {
             let fallback_paths: Vec<std::path::PathBuf> =
                 group.iter().map(|f| f.path.clone()).collect();
-            let sub = delete_paths_legacy(&fallback_paths, shred, allow_dangerous, None, impact);
+            let sub = delete_paths_legacy(
+                &fallback_paths,
+                shred,
+                shred_passes,
+                allow_dangerous,
+                None,
+                impact,
+            );
             deleted.fetch_add(sub.deleted, Ordering::Relaxed);
             if let Ok(mut guard) = errors.lock() {
                 guard.extend(sub.errors);
@@ -284,7 +325,7 @@ fn delete_partitioned_files_windows(
             if let Some(callback) = progress {
                 callback(p);
             }
-            continue;
+            return;
         };
 
         let skip_child_check =
@@ -315,15 +356,25 @@ fn delete_partitioned_files_windows(
         };
 
         if group.len() < 64 {
+            let mut local_deleted = 0u64;
+            let mut local_processed = 0u64;
             for (i, item) in group.iter().enumerate() {
                 crate::stop::wait_if_paused();
                 if crate::stop::is_stop_requested() {
+                    if local_deleted > 0 {
+                        deleted.fetch_add(local_deleted, Ordering::Relaxed);
+                        local_deleted = 0;
+                    }
+                    if local_processed > 0 {
+                        processed.fetch_add(local_processed, Ordering::Relaxed);
+                        local_processed = 0;
+                    }
                     mark_cancelled(&group[i..]);
                     break;
                 }
                 match delete_one(item) {
                     Ok(()) => {
-                        deleted.fetch_add(1, Ordering::Relaxed);
+                        local_deleted += 1;
                     }
                     Err(err) => {
                         if let Ok(mut guard) = errors.lock() {
@@ -331,20 +382,41 @@ fn delete_partitioned_files_windows(
                         }
                     }
                 }
-                let p = processed.fetch_add(1, Ordering::Relaxed) + 1;
+                local_processed += 1;
+                if !parallel_groups || shred || local_processed.is_multiple_of(16) {
+                    if local_deleted > 0 {
+                        deleted.fetch_add(local_deleted, Ordering::Relaxed);
+                        local_deleted = 0;
+                    }
+                    let p =
+                        processed.fetch_add(local_processed, Ordering::Relaxed) + local_processed;
+                    local_processed = 0;
+                    if let Some(callback) = progress {
+                        callback(p);
+                    }
+                    if let Some(b) = bar {
+                        if shred || p.is_multiple_of(16) {
+                            b.set_position(p);
+                        }
+                    }
+                }
+            }
+            if local_deleted > 0 {
+                deleted.fetch_add(local_deleted, Ordering::Relaxed);
+            }
+            if local_processed > 0 {
+                let p = processed.fetch_add(local_processed, Ordering::Relaxed) + local_processed;
                 if let Some(callback) = progress {
                     callback(p);
-                }
-                if let Some(b) = bar {
-                    if p.is_multiple_of(16) {
-                        b.set_position(p);
-                    }
                 }
             }
             if let Some(b) = bar {
                 b.set_position(processed.load(Ordering::Relaxed));
             }
-            continue;
+            if parallel_groups {
+                crate::parallelism::yield_between_batches(impact);
+            }
+            return;
         }
 
         let threads = rayon::current_num_threads().max(1);
@@ -354,15 +426,25 @@ fn delete_partitioned_files_windows(
                 mark_cancelled(chunk);
                 return;
             }
+            let mut local_deleted = 0u64;
+            let mut local_processed = 0u64;
             for (i, item) in chunk.iter().enumerate() {
                 crate::stop::wait_if_paused();
                 if crate::stop::is_stop_requested() {
+                    if local_deleted > 0 {
+                        deleted.fetch_add(local_deleted, Ordering::Relaxed);
+                        local_deleted = 0;
+                    }
+                    if local_processed > 0 {
+                        processed.fetch_add(local_processed, Ordering::Relaxed);
+                        local_processed = 0;
+                    }
                     mark_cancelled(&chunk[i..]);
                     break;
                 }
                 match delete_one(item) {
                     Ok(()) => {
-                        deleted.fetch_add(1, Ordering::Relaxed);
+                        local_deleted += 1;
                     }
                     Err(err) => {
                         if let Ok(mut guard) = errors.lock() {
@@ -370,12 +452,25 @@ fn delete_partitioned_files_windows(
                         }
                     }
                 }
-                let p = processed.fetch_add(1, Ordering::Relaxed) + 1;
-                if p.is_multiple_of(64) {
+                local_processed += 1;
+                if local_processed.is_multiple_of(64) {
+                    if local_deleted > 0 {
+                        deleted.fetch_add(local_deleted, Ordering::Relaxed);
+                        local_deleted = 0;
+                    }
+                    let p =
+                        processed.fetch_add(local_processed, Ordering::Relaxed) + local_processed;
+                    local_processed = 0;
                     if let Some(callback) = progress {
                         callback(p);
                     }
                 }
+            }
+            if local_deleted > 0 {
+                deleted.fetch_add(local_deleted, Ordering::Relaxed);
+            }
+            if local_processed > 0 {
+                processed.fetch_add(local_processed, Ordering::Relaxed);
             }
             let p = processed.load(Ordering::Relaxed);
             if let Some(b) = bar {
@@ -386,6 +481,12 @@ fn delete_partitioned_files_windows(
             }
             crate::parallelism::yield_between_batches(impact);
         });
+    };
+
+    if parallel_groups {
+        groups.into_par_iter().for_each(process_group);
+    } else {
+        groups.into_iter().for_each(process_group);
     }
 
     BulkDeleteSummary {
@@ -412,9 +513,35 @@ pub fn delete_partitioned_dirs_bulk_with_progress(
     impact: crate::parallelism::Impact,
     progress: Option<&(dyn Fn(u64) + Sync)>,
 ) -> Vec<(std::path::PathBuf, io::Error)> {
+    delete_partitioned_dirs_bulk_with_shred_passes(
+        dirs,
+        shred,
+        crate::shred::DEFAULT_SHRED_PASSES,
+        allow_dangerous,
+        impact,
+        progress,
+    )
+}
+
+pub fn delete_partitioned_dirs_bulk_with_shred_passes(
+    dirs: &[std::path::PathBuf],
+    shred: bool,
+    shred_passes: usize,
+    allow_dangerous: bool,
+    impact: crate::parallelism::Impact,
+    progress: Option<&(dyn Fn(u64) + Sync)>,
+) -> Vec<(std::path::PathBuf, io::Error)> {
+    let shred_passes = crate::shred::clamp_shred_passes(shred_passes);
     #[cfg(windows)]
     {
-        delete_partitioned_dirs_windows(dirs, shred, allow_dangerous, impact, progress)
+        delete_partitioned_dirs_windows(
+            dirs,
+            shred,
+            shred_passes,
+            allow_dangerous,
+            impact,
+            progress,
+        )
     }
     #[cfg(not(windows))]
     {
@@ -422,7 +549,7 @@ pub fn delete_partitioned_dirs_bulk_with_progress(
         let opts_template = |allow: bool| {
             let mut o = DeleteOptions::default().with_impact(impact).silent();
             if shred {
-                o = o.shred();
+                o = o.shred().with_shred_passes(shred_passes);
             }
             if allow {
                 o = o.allow_dangerous();
@@ -449,17 +576,20 @@ pub fn delete_partitioned_dirs_bulk_with_progress(
 /// mixed selection. Sharing the sink by parent would associate failures with
 /// the wrong sibling under Rayon. Only the progress counter is shared.
 #[cfg(windows)]
+#[allow(clippy::too_many_arguments)]
 fn delete_dir_root(
     parent: &crate::winapi::DirHandle,
     path: &Path,
     name: &[u16],
     shred: bool,
+    shred_passes: usize,
     impact: crate::parallelism::Impact,
     removed: &AtomicU64,
     progress: Option<&(dyn Fn(u64) + Sync)>,
 ) -> io::Result<()> {
     let failures = Mutex::new(super::report::FailureReport::default());
-    let deleter = crate::tree_delete::TreeDeleter::new(shred, impact, &failures, removed, progress);
+    let deleter = crate::tree_delete::TreeDeleter::new(shred, impact, &failures, removed, progress)
+        .with_shred_passes(shred_passes);
     let result = deleter.delete_child_dir(parent, path, name);
     let report = super::report::lock_failures(&failures);
     report.root_result(result)
@@ -469,6 +599,7 @@ fn delete_dir_root(
 fn delete_partitioned_dirs_windows(
     dirs: &[std::path::PathBuf],
     shred: bool,
+    shred_passes: usize,
     allow_dangerous: bool,
     impact: crate::parallelism::Impact,
     progress: Option<&(dyn Fn(u64) + Sync)>,
@@ -476,16 +607,20 @@ fn delete_partitioned_dirs_windows(
     use std::collections::HashMap;
 
     let errors = Mutex::new(Vec::<(std::path::PathBuf, io::Error)>::new());
-    let base_removed = AtomicU64::new(0);
-    let mut groups: HashMap<Option<&Path>, Vec<&std::path::PathBuf>> = HashMap::new();
+    let removed = AtomicU64::new(0);
+    let mut group_map: HashMap<Option<&Path>, Vec<&std::path::PathBuf>> = HashMap::new();
     for dir in dirs {
-        groups.entry(normalize_parent(dir)).or_default().push(dir);
+        group_map
+            .entry(normalize_parent(dir))
+            .or_default()
+            .push(dir);
     }
+    let groups: Vec<(Option<&Path>, Vec<&std::path::PathBuf>)> = group_map.into_iter().collect();
 
     let fallback_one = |dir: &Path| -> Option<(std::path::PathBuf, io::Error)> {
         let mut opts = DeleteOptions::default().with_impact(impact).silent();
         if shred {
-            opts = opts.shred();
+            opts = opts.shred().with_shred_passes(shred_passes);
         }
         if allow_dangerous {
             opts = opts.allow_dangerous();
@@ -495,7 +630,7 @@ fn delete_partitioned_dirs_windows(
             .map(|err| (dir.to_path_buf(), err))
     };
 
-    for (parent_opt, group) in groups {
+    let process_group = |(parent_opt, group): (Option<&Path>, Vec<&std::path::PathBuf>)| {
         if crate::stop::is_stop_requested() {
             if let Ok(mut guard) = errors.lock() {
                 for dir in group {
@@ -505,7 +640,7 @@ fn delete_partitioned_dirs_windows(
                     ));
                 }
             }
-            continue;
+            return;
         }
         let opened = parent_opt.and_then(|parent| {
             let canonical_parent =
@@ -525,19 +660,11 @@ fn delete_partitioned_dirs_windows(
             if let Ok(mut guard) = errors.lock() {
                 guard.extend(sub_errors);
             }
-            continue;
+            return;
         };
 
         let skip_child_check =
             allow_dangerous || crate::protect::children_cannot_be_protected(&canonical_parent);
-        let removed = AtomicU64::new(0);
-        let group_base = base_removed.load(Ordering::Relaxed);
-        let wrapped_progress = |done: u64| {
-            if let Some(cb) = progress {
-                cb(group_base.saturating_add(done));
-            }
-        };
-        let progress_cb = progress.map(|_| &wrapped_progress as &(dyn Fn(u64) + Sync));
 
         let delete_one_dir = |dir: &std::path::PathBuf| {
             let Some(name) = dir.file_name() else {
@@ -568,9 +695,10 @@ fn delete_partitioned_dirs_windows(
                     dir,
                     name_w,
                     shred,
+                    shred_passes,
                     impact,
                     &removed,
-                    progress_cb,
+                    progress,
                 )
             });
             if let Err(err) = res {
@@ -587,13 +715,16 @@ fn delete_partitioned_dirs_windows(
                 delete_one_dir(dir);
             }
         }
-        let group_total = removed.load(Ordering::Relaxed);
-        let total_now = base_removed
-            .fetch_add(group_total, Ordering::Relaxed)
-            .saturating_add(group_total);
-        if let Some(cb) = progress {
-            cb(total_now);
-        }
+    };
+
+    if groups.len() >= 2 {
+        groups.into_par_iter().for_each(process_group);
+    } else {
+        groups.into_iter().for_each(process_group);
+    }
+
+    if let Some(cb) = progress {
+        cb(removed.load(Ordering::Relaxed));
     }
 
     errors.into_inner().unwrap_or_default()
@@ -662,10 +793,15 @@ fn delete_roots_bulk_windows(
 
     let processed = AtomicU64::new(0);
     let errors = Mutex::new(Vec::<(std::path::PathBuf, io::Error)>::new());
-    let mut groups: HashMap<Option<&Path>, Vec<&std::path::PathBuf>> = HashMap::new();
+    let mut group_map: HashMap<Option<&Path>, Vec<&std::path::PathBuf>> = HashMap::new();
     for path in paths {
-        groups.entry(normalize_parent(path)).or_default().push(path);
+        group_map
+            .entry(normalize_parent(path))
+            .or_default()
+            .push(path);
     }
+    let groups: Vec<(Option<&Path>, Vec<&std::path::PathBuf>)> = group_map.into_iter().collect();
+    let parallel_groups = groups.len() >= 2 && paths.len() >= 32;
 
     let push_cancelled = |skipped: &[&std::path::PathBuf]| {
         if let Ok(mut guard) = errors.lock() {
@@ -678,10 +814,10 @@ fn delete_roots_bulk_windows(
         }
     };
 
-    for (parent_opt, group) in groups {
+    let process_group = |(parent_opt, group): (Option<&Path>, Vec<&std::path::PathBuf>)| {
         if crate::stop::is_stop_requested() {
             push_cancelled(&group);
-            continue;
+            return;
         }
         let opened = parent_opt.and_then(|parent| {
             let canonical_parent =
@@ -709,13 +845,23 @@ fn delete_roots_bulk_windows(
             if let Some(b) = bar {
                 b.set_position(p);
             }
-            continue;
+            return;
         };
 
         let remover = crate::tree_delete::EntryRemover::new(impact, false);
         let removed = AtomicU64::new(0);
 
-        let delete_one = |path: &std::path::PathBuf| -> io::Result<()> {
+        // Non-empty directories are collected here and emptied together below,
+        // so several large roots share the pool instead of running in turn.
+        let trees = Mutex::new(Vec::<&std::path::PathBuf>::new());
+        let defer = |path| {
+            trees
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .push(path)
+        };
+        // `false`: a directory with content, left for the second pass.
+        let delete_one = |path: &std::path::PathBuf| -> io::Result<bool> {
             let Some(name) = path.file_name() else {
                 return Err(io::Error::new(
                     io::ErrorKind::InvalidInput,
@@ -724,10 +870,8 @@ fn delete_roots_bulk_windows(
             };
             crate::winapi::with_wide_stack(name, false, |name_w| {
                 match remover.unlink_any(&dir_handle, name_w) {
-                    Ok(()) => Ok(()),
-                    Err(err) if err.kind() == io::ErrorKind::DirectoryNotEmpty => {
-                        delete_dir_root(&dir_handle, path, name_w, false, impact, &removed, None)
-                    }
+                    Ok(()) => Ok(true),
+                    Err(err) if err.kind() == io::ErrorKind::DirectoryNotEmpty => Ok(false),
                     Err(err) => Err(err),
                 }
             })
@@ -740,9 +884,16 @@ fn delete_roots_bulk_windows(
                     push_cancelled(&group[i..]);
                     break;
                 }
-                if let Err(err) = delete_one(path) {
-                    if let Ok(mut guard) = errors.lock() {
-                        guard.push(((*path).clone(), err));
+                match delete_one(path) {
+                    Ok(true) => {}
+                    Ok(false) => {
+                        defer(*path);
+                        continue;
+                    }
+                    Err(err) => {
+                        if let Ok(mut guard) = errors.lock() {
+                            guard.push(((*path).clone(), err));
+                        }
                     }
                 }
                 let p = processed.fetch_add(1, Ordering::Relaxed) + 1;
@@ -755,34 +906,79 @@ fn delete_roots_bulk_windows(
             if let Some(b) = bar {
                 b.set_position(processed.load(Ordering::Relaxed));
             }
-            continue;
+        } else {
+            let threads = rayon::current_num_threads().max(1);
+            let cs = (group.len() / threads).clamp(16, impact.batch_size());
+            group.par_chunks(cs).for_each(|chunk| {
+                if crate::stop::is_stop_requested() {
+                    push_cancelled(chunk);
+                    return;
+                }
+                for (i, path) in chunk.iter().enumerate() {
+                    crate::stop::wait_if_paused();
+                    if crate::stop::is_stop_requested() {
+                        push_cancelled(&chunk[i..]);
+                        break;
+                    }
+                    match delete_one(path) {
+                        Ok(true) => {}
+                        Ok(false) => {
+                            defer(*path);
+                            continue;
+                        }
+                        Err(err) => {
+                            if let Ok(mut guard) = errors.lock() {
+                                guard.push(((*path).clone(), err));
+                            }
+                        }
+                    }
+                    processed.fetch_add(1, Ordering::Relaxed);
+                }
+                if let Some(b) = bar {
+                    b.set_position(processed.load(Ordering::Relaxed));
+                }
+                crate::parallelism::yield_between_batches(impact);
+            });
         }
 
-        let threads = rayon::current_num_threads().max(1);
-        let cs = (group.len() / threads).clamp(16, impact.batch_size());
-        group.par_chunks(cs).for_each(|chunk| {
+        let trees = trees
+            .into_inner()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        trees.par_iter().with_max_len(1).for_each(|path| {
+            crate::stop::wait_if_paused();
             if crate::stop::is_stop_requested() {
-                push_cancelled(chunk);
+                push_cancelled(std::slice::from_ref(path));
                 return;
             }
-            for (i, path) in chunk.iter().enumerate() {
-                crate::stop::wait_if_paused();
-                if crate::stop::is_stop_requested() {
-                    push_cancelled(&chunk[i..]);
-                    break;
+            let name = path.file_name().unwrap_or_default();
+            let result = crate::winapi::with_wide_stack(name, false, |name_w| {
+                delete_dir_root(
+                    &dir_handle,
+                    path,
+                    name_w,
+                    false,
+                    crate::shred::DEFAULT_SHRED_PASSES,
+                    impact,
+                    &removed,
+                    None,
+                )
+            });
+            if let Err(err) = result {
+                if let Ok(mut guard) = errors.lock() {
+                    guard.push(((*path).clone(), err));
                 }
-                if let Err(err) = delete_one(path) {
-                    if let Ok(mut guard) = errors.lock() {
-                        guard.push(((*path).clone(), err));
-                    }
-                }
-                processed.fetch_add(1, Ordering::Relaxed);
             }
+            let p = processed.fetch_add(1, Ordering::Relaxed) + 1;
             if let Some(b) = bar {
-                b.set_position(processed.load(Ordering::Relaxed));
+                b.set_position(p);
             }
-            crate::parallelism::yield_between_batches(impact);
         });
+    };
+
+    if parallel_groups {
+        groups.into_par_iter().for_each(process_group);
+    } else {
+        groups.into_iter().for_each(process_group);
     }
 
     errors.into_inner().unwrap_or_default()
@@ -791,6 +987,7 @@ fn delete_roots_bulk_windows(
 fn delete_paths_legacy(
     paths: &[std::path::PathBuf],
     shred: bool,
+    shred_passes: usize,
     allow_dangerous: bool,
     bar: Option<&ProgressBar>,
     impact: crate::parallelism::Impact,
@@ -799,6 +996,7 @@ fn delete_paths_legacy(
     let processed = AtomicU64::new(0);
     let errors = Mutex::new(Vec::<(std::path::PathBuf, String)>::new());
     let cs = impact.batch_size();
+    let shred_passes = crate::shred::clamp_shred_passes(shred_passes);
 
     let mark_cancelled = |skipped: &[std::path::PathBuf]| {
         if let Ok(mut guard) = errors.lock() {
@@ -831,7 +1029,7 @@ fn delete_paths_legacy(
                         ),
                     ))
                 } else if shred {
-                    crate::shred::shred_file(path, 3)
+                    crate::shred::shred_file(path, shred_passes)
                 } else {
                     remove_file_with_retry_impact(path, impact)
                 }
@@ -865,5 +1063,79 @@ fn delete_paths_legacy(
     BulkDeleteSummary {
         deleted: deleted.load(Ordering::Relaxed),
         errors: errors.into_inner().unwrap_or_default(),
+    }
+}
+
+#[cfg(test)]
+mod bulk_parallel_tests {
+    use super::*;
+    use std::fs;
+
+    fn temp_fixture(tag: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "zap-bulk-{tag}-{}-{:016x}",
+            std::process::id(),
+            rand::random::<u64>()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn cross_directory_bulk_files_parallel_removes_all_and_reports_errors() {
+        let root = temp_fixture("files-many-dirs");
+        let mut paths = Vec::new();
+        for d in 0..20 {
+            let sub = root.join(format!("dir_{d:02}"));
+            fs::create_dir_all(&sub).unwrap();
+            for f in 0..5 {
+                let file = sub.join(format!("file_{f}.txt"));
+                fs::write(&file, b"data").unwrap();
+                paths.push(file);
+            }
+        }
+        let missing = root.join("dir_00").join("does_not_exist.txt");
+        paths.push(missing.clone());
+
+        let summary = delete_file_roots_bulk_with_impact(
+            &paths,
+            false,
+            false,
+            None,
+            crate::parallelism::Impact::Fast,
+        );
+        assert_eq!(summary.deleted, 100);
+        assert_eq!(summary.errors.len(), 1);
+        assert_eq!(summary.errors[0].0, missing);
+        for d in 0..20 {
+            let sub = root.join(format!("dir_{d:02}"));
+            assert!(sub.exists(), "parent dir must remain");
+            assert!(fs::read_dir(&sub).unwrap().next().is_none());
+        }
+        fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn cross_directory_bulk_roots_parallel_removes_many_small_dirs() {
+        let root = temp_fixture("roots-many-dirs");
+        let mut paths = Vec::new();
+        for d in 0..16 {
+            let sub = root.join(format!("dir_{d:02}"));
+            fs::create_dir_all(&sub).unwrap();
+            for f in 0..4 {
+                let file = sub.join(format!("item_{f}.bin"));
+                fs::write(&file, b"payload").unwrap();
+                paths.push(file);
+            }
+        }
+
+        let errors =
+            delete_roots_bulk(&paths, false, false, None, crate::parallelism::Impact::Fast);
+        assert!(errors.is_empty(), "unexpected errors: {errors:?}");
+        for p in &paths {
+            assert!(!p.exists(), "{} should be deleted", p.display());
+        }
+        fs::remove_dir_all(&root).unwrap();
     }
 }

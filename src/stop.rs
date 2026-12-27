@@ -3,10 +3,11 @@
 //! Pause button. Both are checked by deletion loops: stop bails out early
 //! without panicking rayon scopes, pause blocks workers until resumed.
 
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Condvar, LazyLock, Mutex};
 
 static STOP_REQUESTED: AtomicBool = AtomicBool::new(false);
+static STOP_PRESS_COUNT: AtomicUsize = AtomicUsize::new(0);
 static PAUSE_REQUESTED: AtomicBool = AtomicBool::new(false);
 static PAUSE_SIGNAL: LazyLock<(Mutex<()>, Condvar)> =
     LazyLock::new(|| (Mutex::new(()), Condvar::new()));
@@ -20,10 +21,16 @@ pub fn is_stop_requested() -> bool {
     STOP_REQUESTED.load(Ordering::Relaxed)
 }
 
+#[inline]
+pub fn stop_request_count() -> usize {
+    STOP_PRESS_COUNT.load(Ordering::SeqCst)
+}
+
 /// Request a graceful stop programmatically (used by the GUI Stop button).
 pub fn request_stop() {
     let (lock, signal) = &*PAUSE_SIGNAL;
     let _guard = lock.lock().unwrap_or_else(|p| p.into_inner());
+    STOP_PRESS_COUNT.fetch_add(1, Ordering::SeqCst);
     STOP_REQUESTED.store(true, Ordering::SeqCst);
     signal.notify_all();
 }
@@ -86,6 +93,7 @@ pub fn reset() {
     let (lock, signal) = &*PAUSE_SIGNAL;
     let _guard = lock.lock().unwrap_or_else(|p| p.into_inner());
     STOP_REQUESTED.store(false, Ordering::SeqCst);
+    STOP_PRESS_COUNT.store(0, Ordering::SeqCst);
     PAUSE_REQUESTED.store(false, Ordering::SeqCst);
     signal.notify_all();
 }
@@ -96,3 +104,39 @@ pub fn reset() {
 /// changes cancel another test's deletions mid-run.
 #[allow(dead_code)]
 pub static TEST_FLAG_SERIAL: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    struct ResetGuard;
+    impl Drop for ResetGuard {
+        fn drop(&mut self) {
+            reset();
+        }
+    }
+
+    #[test]
+    fn stop_request_count_increments_and_resets() {
+        let _serial = TEST_FLAG_SERIAL
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        reset();
+        let _guard = ResetGuard;
+
+        assert_eq!(stop_request_count(), 0);
+        assert!(!is_stop_requested());
+
+        request_stop();
+        assert_eq!(stop_request_count(), 1);
+        assert!(is_stop_requested());
+
+        request_stop();
+        assert_eq!(stop_request_count(), 2);
+        assert!(is_stop_requested());
+
+        reset();
+        assert_eq!(stop_request_count(), 0);
+        assert!(!is_stop_requested());
+    }
+}

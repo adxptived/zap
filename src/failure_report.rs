@@ -18,6 +18,9 @@ const MAX_ENTRIES: usize = crate::batch::MAX_INPUT_PATHS;
 const MAX_FIELD: usize = 65_536;
 // Avoid a second unbounded metadata pass on very large Explorer selections.
 const MAX_IDENTITIES: usize = MAX_ENTRIES;
+const MAX_LOCK_INSPECTIONS: usize = 32;
+const MAX_LOCKED_BY: usize = 16;
+const MAX_LOCK_NAME: usize = 512;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Method {
@@ -145,6 +148,347 @@ impl Reason {
             (Self::Other, false) => "Open details and check the path before retrying.",
         }
     }
+
+    /// Stable, machine-readable error code for CLI JSON output and automation.
+    pub fn stable_code(self) -> &'static str {
+        match self {
+            Self::Locked => "SHARING_VIOLATION",
+            Self::Denied => "ACCESS_DENIED",
+            Self::Partial => "PARTIAL_FAILURE",
+            Self::Missing => "NOT_FOUND",
+            Self::Protected => "PROTECTED_PATH",
+            Self::Other => "IO_ERROR",
+        }
+    }
+
+    /// Derive a stable error code from a raw diagnostic message, preserving
+    /// finer-grained codes (such as `RECYCLE_UNSUPPORTED`, `TOO_DEEP`, and
+    /// `INVALID_PATH`) when present.
+    pub fn stable_code_for_message(message: &str) -> &'static str {
+        let first = message.lines().next().unwrap_or_default().trim();
+        let lower = first.to_ascii_lowercase();
+        if lower.contains("recycle bin is available only on windows")
+            || lower.contains("cannot safely recycle")
+        {
+            return "RECYCLE_UNSUPPORTED";
+        }
+        if lower.contains("directory depth limit reached") {
+            return "TOO_DEEP";
+        }
+        if lower.contains("ambiguous windows")
+            || lower.contains("trailing space")
+            || lower.contains("trailing dot")
+            || lower.contains("unsupported filesystem entry")
+            || lower.contains("invalid path")
+        {
+            return "INVALID_PATH";
+        }
+        Self::classify(message).stable_code()
+    }
+
+    /// Whether retrying the operation (after closing locking processes or
+    /// adjusting permissions) can reasonably succeed.
+    pub fn is_retryable(self) -> bool {
+        matches!(
+            self,
+            Self::Locked | Self::Denied | Self::Partial | Self::Other
+        )
+    }
+
+    /// Short actionable English hint for CLI output and automation agents.
+    pub fn english_hint(self) -> &'static str {
+        match self {
+            Self::Locked => "Close processes holding the file open and retry.",
+            Self::Denied => {
+                "Check file/folder permissions, clear read-only attributes, or retry as administrator."
+            }
+            Self::Partial => "Inspect remaining failed entries inside the directory and retry.",
+            Self::Missing => "Path no longer exists; no retry needed.",
+            Self::Protected => {
+                "Path is protected by safety guards and cannot be deleted without explicit override."
+            }
+            Self::Other => "Inspect the underlying OS error message before retrying.",
+        }
+    }
+}
+
+/// Classification of an access-denied failure to help UI/CLI explain whether
+/// retrying as administrator is likely to help.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
+pub enum AccessDeniedKind {
+    ReadOnlyAttribute,
+    NeedsElevation,
+    ForeignOwner,
+    Unknown,
+}
+
+impl AccessDeniedKind {
+    /// Whether retrying the operation as an administrator is likely to help.
+    pub fn elevation_likely_helps(self) -> bool {
+        matches!(self, Self::NeedsElevation | Self::ForeignOwner)
+    }
+
+    /// Localized guidance explaining the likely cause of access denial.
+    pub fn hint(self, lang: Language) -> &'static str {
+        match (self, lang == Language::Russian) {
+            (Self::ReadOnlyAttribute, true) => {
+                "У файла установлен атрибут «Только для чтения». Снимите его и повторите."
+            }
+            (Self::NeedsElevation, true) => {
+                "Требуются права администратора. Попробуйте повторить от имени администратора."
+            }
+            (Self::ForeignOwner, true) => {
+                "Объект принадлежит другому владельцу (например, системе или TrustedInstaller). Потребуется смена владельца или прав доступа."
+            }
+            (Self::Unknown, true) => "Проверьте права на файл и его родительскую папку.",
+            (Self::ReadOnlyAttribute, false) => {
+                "The file has the read-only attribute set. Clear it and retry."
+            }
+            (Self::NeedsElevation, false) => {
+                "Administrator privileges are likely required. Retry as administrator."
+            }
+            (Self::ForeignOwner, false) => {
+                "The item is owned by another principal (such as SYSTEM or TrustedInstaller). Take ownership or adjust its ACL."
+            }
+            (Self::Unknown, false) => "Check permissions on this file and its parent folder.",
+        }
+    }
+}
+
+/// Inspect `path` (read-only) to classify why access was denied.
+pub fn classify_access_denied_hint(path: &Path) -> AccessDeniedKind {
+    #[cfg(windows)]
+    {
+        classify_access_denied_hint_windows(path)
+    }
+    #[cfg(not(windows))]
+    {
+        if std::fs::symlink_metadata(path).is_ok_and(|meta| meta.permissions().readonly()) {
+            AccessDeniedKind::ReadOnlyAttribute
+        } else {
+            AccessDeniedKind::Unknown
+        }
+    }
+}
+
+#[cfg(windows)]
+fn classify_access_denied_hint_windows(path: &Path) -> AccessDeniedKind {
+    use std::ffi::c_void;
+    use std::os::windows::ffi::OsStrExt;
+
+    const FILE_ATTRIBUTE_READONLY: u32 = 0x0000_0001;
+    const TOKEN_QUERY: u32 = 0x0008;
+    const TOKEN_USER_CLASS: u32 = 1;
+    const TOKEN_ELEVATION_CLASS: u32 = 20;
+    const SE_FILE_OBJECT: u32 = 1;
+    const OWNER_SECURITY_INFORMATION: u32 = 1;
+    const ERROR_SUCCESS: u32 = 0;
+    const ERROR_ACCESS_DENIED: u32 = 5;
+
+    if crate::winapi::file_attributes(path)
+        .is_ok_and(|attrs| (attrs & FILE_ATTRIBUTE_READONLY) != 0)
+    {
+        return AccessDeniedKind::ReadOnlyAttribute;
+    }
+
+    type OpenProcessTokenFn = unsafe extern "system" fn(
+        process_handle: *mut c_void,
+        desired_access: u32,
+        token_handle: *mut *mut c_void,
+    ) -> i32;
+    type GetTokenInformationFn = unsafe extern "system" fn(
+        token_handle: *mut c_void,
+        token_info_class: u32,
+        token_info: *mut c_void,
+        token_info_len: u32,
+        return_len: *mut u32,
+    ) -> i32;
+    type EqualSidFn = unsafe extern "system" fn(sid1: *const c_void, sid2: *const c_void) -> i32;
+    type GetNamedSecurityInfoWFn = unsafe extern "system" fn(
+        object_name: *const u16,
+        object_type: u32,
+        security_info: u32,
+        sid_owner: *mut *mut c_void,
+        sid_group: *mut *mut c_void,
+        dacl: *mut *mut c_void,
+        sacl: *mut *mut c_void,
+        security_descriptor: *mut *mut c_void,
+    ) -> u32;
+
+    extern "system" {
+        fn GetCurrentProcess() -> *mut c_void;
+        fn CloseHandle(hObject: *mut c_void) -> i32;
+        fn LocalFree(hMem: *mut c_void) -> *mut c_void;
+    }
+
+    struct HandleGuard(*mut c_void);
+    impl Drop for HandleGuard {
+        fn drop(&mut self) {
+            if !self.0.is_null() {
+                // SAFETY: `self.0` was opened by `OpenProcessToken` and is closed once.
+                unsafe {
+                    CloseHandle(self.0);
+                }
+            }
+        }
+    }
+
+    struct LocalMemGuard(*mut c_void);
+    impl Drop for LocalMemGuard {
+        fn drop(&mut self) {
+            if !self.0.is_null() {
+                // SAFETY: `self.0` was allocated by `GetNamedSecurityInfoW`.
+                unsafe {
+                    LocalFree(self.0);
+                }
+            }
+        }
+    }
+
+    const ADVAPI32: &[u16] = &[
+        b'a' as u16,
+        b'd' as u16,
+        b'v' as u16,
+        b'a' as u16,
+        b'p' as u16,
+        b'i' as u16,
+        b'3' as u16,
+        b'2' as u16,
+        b'.' as u16,
+        b'd' as u16,
+        b'l' as u16,
+        b'l' as u16,
+        0,
+    ];
+
+    let Some(dll) = crate::winapi::load_dll(ADVAPI32) else {
+        return AccessDeniedKind::Unknown;
+    };
+    let (Some(open_tok_sym), Some(get_tok_sym), Some(equal_sid_sym), Some(get_sec_sym)) = (
+        dll.proc(b"OpenProcessToken\0"),
+        dll.proc(b"GetTokenInformation\0"),
+        dll.proc(b"EqualSid\0"),
+        dll.proc(b"GetNamedSecurityInfoW\0"),
+    ) else {
+        return AccessDeniedKind::Unknown;
+    };
+
+    // SAFETY: symbols resolved by exact export name from `advapi32.dll`.
+    let open_process_token: OpenProcessTokenFn = unsafe { std::mem::transmute(open_tok_sym) };
+    let get_token_info: GetTokenInformationFn = unsafe { std::mem::transmute(get_tok_sym) };
+    let equal_sid: EqualSidFn = unsafe { std::mem::transmute(equal_sid_sym) };
+    let get_named_security_info: GetNamedSecurityInfoWFn =
+        unsafe { std::mem::transmute(get_sec_sym) };
+
+    let mut token: *mut c_void = std::ptr::null_mut();
+    // SAFETY: `GetCurrentProcess` returns a pseudo-handle valid for `OpenProcessToken`.
+    let tok_ok = unsafe { open_process_token(GetCurrentProcess(), TOKEN_QUERY, &mut token) };
+    if tok_ok == 0 || token.is_null() {
+        return AccessDeniedKind::Unknown;
+    }
+    let _token_guard = HandleGuard(token);
+
+    let mut elevation: u32 = 0;
+    let mut ret_len: u32 = 0;
+    // SAFETY: `elevation` is a 4-byte `TOKEN_ELEVATION` buffer.
+    let is_elevated = unsafe {
+        get_token_info(
+            token,
+            TOKEN_ELEVATION_CLASS,
+            &mut elevation as *mut u32 as *mut c_void,
+            std::mem::size_of::<u32>() as u32,
+            &mut ret_len,
+        ) != 0
+            && elevation != 0
+    };
+
+    let mut user_len: u32 = 0;
+    // SAFETY: querying required buffer size for `TOKEN_USER`.
+    unsafe {
+        get_token_info(
+            token,
+            TOKEN_USER_CLASS,
+            std::ptr::null_mut(),
+            0,
+            &mut user_len,
+        );
+    }
+    let mut user_buf = if user_len > 0 && user_len <= 4096 {
+        vec![0u64; (user_len as usize).div_ceil(8)]
+    } else {
+        Vec::new()
+    };
+    let current_user_sid = if !user_buf.is_empty() {
+        let mut actual: u32 = 0;
+        // SAFETY: `user_buf` is 8-byte aligned and holds at least `user_len` bytes.
+        let ok = unsafe {
+            get_token_info(
+                token,
+                TOKEN_USER_CLASS,
+                user_buf.as_mut_ptr().cast(),
+                (user_buf.len() * 8) as u32,
+                &mut actual,
+            )
+        };
+        if ok != 0 {
+            // First field of TOKEN_USER is `SID_AND_ATTRIBUTES { PSID Sid; DWORD Attributes; }`.
+            // SAFETY: `user_buf` holds a valid `TOKEN_USER`.
+            let sid = unsafe { *(user_buf.as_ptr().cast::<*const c_void>()) };
+            (!sid.is_null()).then_some(sid)
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+
+    let mut wide: Vec<u16> = path.as_os_str().encode_wide().collect();
+    wide.push(0);
+    let mut owner_sid: *mut c_void = std::ptr::null_mut();
+    let mut sd: *mut c_void = std::ptr::null_mut();
+    // SAFETY: `wide` is NUL-terminated UTF-16 and out-pointers are valid.
+    let status = unsafe {
+        get_named_security_info(
+            wide.as_ptr(),
+            SE_FILE_OBJECT,
+            OWNER_SECURITY_INFORMATION,
+            &mut owner_sid,
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            &mut sd,
+        )
+    };
+    let _sd_guard = LocalMemGuard(sd);
+
+    if status == ERROR_SUCCESS && !owner_sid.is_null() {
+        if let Some(user_sid) = current_user_sid {
+            // SAFETY: both SIDs are valid pointers alive for this call.
+            let same_owner = unsafe { equal_sid(owner_sid, user_sid) != 0 };
+            if !same_owner {
+                return if is_elevated {
+                    AccessDeniedKind::ForeignOwner
+                } else {
+                    AccessDeniedKind::NeedsElevation
+                };
+            }
+        }
+    } else if status == ERROR_ACCESS_DENIED && !is_elevated {
+        return AccessDeniedKind::NeedsElevation;
+    }
+
+    if !is_elevated {
+        let lower = path.to_string_lossy().to_ascii_lowercase();
+        if lower.contains("\\windows\\")
+            || lower.contains("\\program files\\")
+            || lower.contains("\\program files (x86)\\")
+            || lower.contains("\\programdata\\")
+        {
+            return AccessDeniedKind::NeedsElevation;
+        }
+    }
+
+    AccessDeniedKind::Unknown
 }
 
 // File identifiers are a stale-selection check, not a capability. Neither
@@ -209,20 +553,30 @@ impl RetryIdentities {
         if paths.len() > MAX_IDENTITIES.saturating_sub(self.0.len()) {
             return;
         }
-        for path in paths {
-            if suitable(path) {
-                if let Some(id) = file_identity(path) {
-                    self.0.insert(path.clone(), id);
-                }
-            }
+        let identify = |path: &PathBuf| {
+            suitable(path)
+                .then(|| file_identity(path))
+                .flatten()
+                .map(|id| (path.clone(), id))
+        };
+        // Only inside a caller's pool: never start the global one here.
+        if paths.len() >= 32 && rayon::current_thread_index().is_some() {
+            use rayon::prelude::*;
+            let found: Vec<_> = paths.par_iter().filter_map(identify).collect();
+            self.0.extend(found);
+        } else {
+            self.0.extend(paths.iter().filter_map(identify));
         }
     }
 }
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct Failure {
     pub path: PathBuf,
     pub error: String,
+    #[serde(skip)]
     identity: Option<Identity>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub locked_by: Vec<crate::lock_inspector::LockingProcess>,
 }
 impl Failure {
     pub fn name(&self) -> String {
@@ -230,6 +584,15 @@ impl Failure {
     }
     pub fn reason(&self) -> Reason {
         Reason::classify(&self.error)
+    }
+    pub fn stable_code(&self) -> &'static str {
+        Reason::stable_code_for_message(&self.error)
+    }
+    pub fn is_retryable(&self) -> bool {
+        self.reason().is_retryable()
+    }
+    pub fn english_hint(&self) -> &'static str {
+        self.reason().english_hint()
     }
     pub fn path_text(&self) -> String {
         display_line(&self.path.to_string_lossy())
@@ -297,27 +660,45 @@ impl FailureReport {
         };
         let mut payload = 5 + 8 * (4 + 6); // flags + summary and six omitted cause counters
         let mut path_bytes = 0;
+        let mut lock_inspections = 0usize;
         for (mut path, mut error) in failures {
             report.total = report.total.saturating_add(1);
-            // Reserve the worst case (lengths, tag and an optional file ID).
+            let reason = Reason::classify(&error);
+            let locked_by = if reason == Reason::Locked
+                && lock_inspections < MAX_LOCK_INSPECTIONS
+                && path.is_absolute()
+                && std::fs::symlink_metadata(&path).is_ok()
+            {
+                lock_inspections += 1;
+                sanitize_locked_by(crate::lock_inspector::find_locking_processes(&path))
+            } else {
+                Vec::new()
+            };
+            let locked_wire_bytes: usize = locked_by
+                .iter()
+                .map(|p| 8 + p.name.len() + p.app_name.len())
+                .sum();
+            // Reserve the worst case (lengths, tag, optional file ID, and lock info).
             let path_len = crate::batch::native_bytes(path.as_os_str());
+            let entry_wire = 50 + path_len + error.len() + locked_wire_bytes;
             let fits = report.entries.len() < MAX_ENTRIES
                 && path_len <= crate::batch::MAX_PATH_BYTES
                 && path_len <= crate::batch::MAX_INPUT_BYTES - path_bytes
                 && error.len() <= MAX_FIELD
-                && payload + 49 + path_len + error.len() <= MAX_PAYLOAD;
+                && payload + entry_wire <= MAX_PAYLOAD;
             if fits {
                 path_bytes += path_len;
-                payload += 49 + path_len + error.len();
+                payload += entry_wire;
                 path.shrink_to_fit();
                 error.shrink_to_fit();
                 report.entries.push(Failure {
                     path,
                     error,
                     identity: None,
+                    locked_by,
                 });
             } else {
-                let count = &mut report.omitted[Reason::classify(&error) as usize];
+                let count = &mut report.omitted[reason as usize];
                 *count = count.saturating_add(1);
             }
         }
@@ -351,6 +732,17 @@ impl FailureReport {
             .into_iter()
             .filter_map(|r| (counts[r as usize] > 0).then_some((r, counts[r as usize])))
             .collect()
+    }
+    /// Only the entries that can be retried; the rest count as skipped.
+    pub fn retry_only(&self) -> Self {
+        let mut report = self.clone();
+        report.entries.retain(Failure::retry_candidate);
+        report.omitted = [0; 6];
+        report.skipped = self
+            .total
+            .saturating_sub(self.succeeded)
+            .saturating_sub(report.entries.len() as u64);
+        report
     }
     pub fn retry_candidates(&self) -> usize {
         if self.omitted_count() != 0 {
@@ -431,6 +823,19 @@ impl FailureReport {
                 entry.path_text(),
                 entry.description(lang)
             );
+            if !entry.locked_by.is_empty() {
+                let procs = entry
+                    .locked_by
+                    .iter()
+                    .map(|p| format!("{} (PID {})", display_line(&p.name), p.pid))
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                if lang == Language::Russian {
+                    let _ = write!(text, "\nЗанято процессом: {procs}");
+                } else {
+                    let _ = write!(text, "\nLocked by: {procs}");
+                }
+            }
         }
         text
     }
@@ -479,6 +884,23 @@ impl FailureReport {
                 for n in id {
                     bytes.extend_from_slice(&n.to_le_bytes());
                 }
+            }
+            if e.locked_by.len() > MAX_LOCKED_BY {
+                return Err(invalid());
+            }
+            bytes.push(e.locked_by.len() as u8);
+            for proc in &e.locked_by {
+                if proc.name.len() > MAX_LOCK_NAME
+                    || proc.app_name.len() > MAX_LOCK_NAME
+                    || bytes.len() + 8 + proc.name.len() + proc.app_name.len() > MAX_PAYLOAD
+                {
+                    return Err(invalid());
+                }
+                bytes.extend_from_slice(&proc.pid.to_le_bytes());
+                bytes.extend_from_slice(&(proc.name.len() as u16).to_le_bytes());
+                bytes.extend_from_slice(proc.name.as_bytes());
+                bytes.extend_from_slice(&(proc.app_name.len() as u16).to_le_bytes());
+                bytes.extend_from_slice(proc.app_name.as_bytes());
             }
             if bytes.len() > MAX_PAYLOAD {
                 return Err(invalid());
@@ -549,10 +971,30 @@ impl FailureReport {
                 ]),
                 _ => return Err(invalid()),
             };
+            let locked_count = read::<1>(&mut input)?[0] as usize;
+            if locked_count > MAX_LOCKED_BY {
+                return Err(invalid());
+            }
+            let mut locked_by = Vec::with_capacity(locked_count);
+            for _ in 0..locked_count {
+                let pid = u32::from_le_bytes(read(&mut input)?);
+                let name = std::str::from_utf8(short_field(&mut input)?)
+                    .map_err(|_| invalid())?
+                    .to_owned();
+                let app_name = std::str::from_utf8(short_field(&mut input)?)
+                    .map_err(|_| invalid())?
+                    .to_owned();
+                locked_by.push(crate::lock_inspector::LockingProcess {
+                    name,
+                    pid,
+                    app_name,
+                });
+            }
             entries.push(Failure {
                 path,
                 error,
                 identity,
+                locked_by,
             });
         }
         if !input.is_empty() {
@@ -600,6 +1042,13 @@ impl FailureReport {
                     || e.error.contains('\0')
                     || e.path.as_os_str().is_empty()
                     || e.path.as_os_str().as_encoded_bytes().contains(&0)
+                    || e.locked_by.len() > MAX_LOCKED_BY
+                    || e.locked_by.iter().any(|p| {
+                        p.name.len() > MAX_LOCK_NAME
+                            || p.app_name.len() > MAX_LOCK_NAME
+                            || p.name.contains('\0')
+                            || p.app_name.contains('\0')
+                    })
             })
         {
             return Err(invalid());
@@ -638,6 +1087,42 @@ fn field<'a>(input: &mut &'a [u8]) -> io::Result<&'a [u8]> {
     *input = b;
     Ok(a)
 }
+fn short_field<'a>(input: &mut &'a [u8]) -> io::Result<&'a [u8]> {
+    let n = u16::from_le_bytes(read(&mut *input)?) as usize;
+    if n > MAX_LOCK_NAME || n > input.len() {
+        return Err(invalid());
+    }
+    let (a, b) = input.split_at(n);
+    *input = b;
+    Ok(a)
+}
+
+fn truncate_utf8(s: &str, max_bytes: usize) -> String {
+    let cleaned = s.replace('\0', "");
+    if cleaned.len() <= max_bytes {
+        return cleaned;
+    }
+    let mut end = max_bytes;
+    while end > 0 && !cleaned.is_char_boundary(end) {
+        end -= 1;
+    }
+    cleaned[..end].to_owned()
+}
+
+fn sanitize_locked_by(
+    procs: Vec<crate::lock_inspector::LockingProcess>,
+) -> Vec<crate::lock_inspector::LockingProcess> {
+    procs
+        .into_iter()
+        .take(MAX_LOCKED_BY)
+        .map(|p| crate::lock_inspector::LockingProcess {
+            name: truncate_utf8(&p.name, MAX_LOCK_NAME),
+            pid: p.pid,
+            app_name: truncate_utf8(&p.app_name, MAX_LOCK_NAME),
+        })
+        .collect()
+}
+
 fn native_tag() -> u8 {
     if cfg!(windows) {
         1
@@ -938,6 +1423,158 @@ mod pipe_tests {
         assert_eq!(event_code("report_unavailable"), "report_unavailable");
         assert_eq!(event_code(r"C:\Private\report.tmp"), "error");
         assert_eq!(event_code("selection_rejected\nsecret"), "error");
+    }
+
+    #[test]
+    fn reason_stable_codes_retryable_and_english_hints() {
+        assert_eq!(Reason::Locked.stable_code(), "SHARING_VIOLATION");
+        assert_eq!(Reason::Denied.stable_code(), "ACCESS_DENIED");
+        assert_eq!(Reason::Partial.stable_code(), "PARTIAL_FAILURE");
+        assert_eq!(Reason::Missing.stable_code(), "NOT_FOUND");
+        assert_eq!(Reason::Protected.stable_code(), "PROTECTED_PATH");
+        assert_eq!(Reason::Other.stable_code(), "IO_ERROR");
+
+        assert!(Reason::Locked.is_retryable());
+        assert!(Reason::Denied.is_retryable());
+        assert!(Reason::Partial.is_retryable());
+        assert!(Reason::Other.is_retryable());
+        assert!(!Reason::Missing.is_retryable());
+        assert!(!Reason::Protected.is_retryable());
+
+        for reason in Reason::ALL {
+            assert!(!reason.english_hint().is_empty());
+        }
+    }
+
+    #[test]
+    fn stable_code_for_message_covers_specific_conditions() {
+        assert_eq!(
+            Reason::stable_code_for_message(
+                "Recycle Bin is available only on Windows; nothing was removed"
+            ),
+            "RECYCLE_UNSUPPORTED"
+        );
+        assert_eq!(
+            Reason::stable_code_for_message("cannot safely recycle this link"),
+            "RECYCLE_UNSUPPORTED"
+        );
+        assert_eq!(
+            Reason::stable_code_for_message(
+                "directory depth limit reached (256); select a smaller subtree"
+            ),
+            "TOO_DEEP"
+        );
+        assert_eq!(
+            Reason::stable_code_for_message("unsupported filesystem entry: /dev/null"),
+            "INVALID_PATH"
+        );
+        assert_eq!(
+            Reason::stable_code_for_message("File in use (os error 32)"),
+            "SHARING_VIOLATION"
+        );
+        assert_eq!(
+            Reason::stable_code_for_message("refusing to delete filesystem root: C:\\"),
+            "PROTECTED_PATH"
+        );
+    }
+
+    #[test]
+    fn failure_serde_skips_empty_locked_by_and_roundtrips_populated() {
+        let unlocked = Failure {
+            path: PathBuf::from("a.txt"),
+            error: "Access denied (os error 5)".to_owned(),
+            identity: None,
+            locked_by: Vec::new(),
+        };
+        let json = serde_json::to_string(&unlocked).unwrap();
+        assert!(!json.contains("locked_by"));
+        let decoded: Failure = serde_json::from_str(&json).unwrap();
+        assert_eq!(decoded, unlocked);
+
+        let locked = Failure {
+            path: PathBuf::from("b.txt"),
+            error: "File in use (os error 32)".to_owned(),
+            identity: None,
+            locked_by: vec![crate::lock_inspector::LockingProcess {
+                name: "notepad.exe".to_owned(),
+                pid: 1234,
+                app_name: "Notepad".to_owned(),
+            }],
+        };
+        let json = serde_json::to_string(&locked).unwrap();
+        assert!(json.contains("\"locked_by\""));
+        assert!(json.contains("\"notepad.exe\""));
+        let decoded: Failure = serde_json::from_str(&json).unwrap();
+        assert_eq!(decoded, locked);
+    }
+
+    #[test]
+    fn failure_report_wire_roundtrip_preserves_locked_by() {
+        let mut report = FailureReport::new(
+            Method::Delete,
+            1,
+            0,
+            vec![(
+                PathBuf::from("locked.tmp"),
+                "File in use (os error 32)".to_owned(),
+            )],
+        );
+        report.entries[0].locked_by = vec![crate::lock_inspector::LockingProcess {
+            name: "editor.exe".to_owned(),
+            pid: 9876,
+            app_name: "Editor".to_owned(),
+        }];
+        let mut wire = Vec::new();
+        report.write_to(&mut wire).unwrap();
+        let decoded = FailureReport::read_from(wire.as_slice()).unwrap();
+        assert_eq!(decoded, report);
+        assert!(decoded
+            .text(Language::English)
+            .contains("editor.exe (PID 9876)"));
+        assert!(decoded
+            .text(Language::Russian)
+            .contains("editor.exe (PID 9876)"));
+    }
+
+    #[test]
+    fn classify_access_denied_hint_detects_readonly_and_missing() {
+        let dir = std::env::temp_dir().join(format!("zap-access-hint-{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&dir);
+        let ro_file = dir.join("readonly.txt");
+        std::fs::write(&ro_file, b"data").unwrap();
+        let mut perms = std::fs::metadata(&ro_file).unwrap().permissions();
+        perms.set_readonly(true);
+        std::fs::set_permissions(&ro_file, perms).unwrap();
+
+        assert_eq!(
+            classify_access_denied_hint(&ro_file),
+            AccessDeniedKind::ReadOnlyAttribute
+        );
+        assert!(!AccessDeniedKind::ReadOnlyAttribute.elevation_likely_helps());
+        assert!(AccessDeniedKind::NeedsElevation.elevation_likely_helps());
+        assert!(AccessDeniedKind::ForeignOwner.elevation_likely_helps());
+        assert!(!AccessDeniedKind::Unknown.elevation_likely_helps());
+        for kind in [
+            AccessDeniedKind::ReadOnlyAttribute,
+            AccessDeniedKind::NeedsElevation,
+            AccessDeniedKind::ForeignOwner,
+            AccessDeniedKind::Unknown,
+        ] {
+            assert!(!kind.hint(Language::English).is_empty());
+            assert!(!kind.hint(Language::Russian).is_empty());
+        }
+
+        let mut perms = std::fs::metadata(&ro_file).unwrap().permissions();
+        #[allow(clippy::permissions_set_readonly_false)]
+        perms.set_readonly(false);
+        let _ = std::fs::set_permissions(&ro_file, perms);
+        let _ = std::fs::remove_dir_all(&dir);
+
+        let missing = dir.join("does-not-exist.txt");
+        assert_eq!(
+            classify_access_denied_hint(&missing),
+            AccessDeniedKind::Unknown
+        );
     }
     #[cfg(unix)]
     fn fixture(script: &str) -> std::process::Command {

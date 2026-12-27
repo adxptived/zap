@@ -352,3 +352,64 @@ fn terminal_requires_acceptance_not_progress_or_eof() {
         io::ErrorKind::TimedOut
     );
 }
+
+#[test]
+fn hidden_status_window_does_not_suppress_subsequent_error_report() {
+    use crate::failure_report::{FailureReport, Method};
+
+    let store = StatusStore::new(StatusMode::Delete, Some(2));
+    let mut shown = 0;
+    let mut out = Vec::new();
+    let delivery = drive(
+        &store,
+        &Settings::default(),
+        &mut out,
+        Cursor::new([ACK, DISMISS]),
+        || shown += 1,
+    )
+    .unwrap();
+    assert_eq!(shown, 1);
+    assert_eq!(delivery, Delivery::HiddenEarly);
+    assert_ne!(delivery, Delivery::Accepted);
+    assert_ne!(delivery, Delivery::Dismissed);
+
+    // Subsequent failure after the HUD was hidden must remain intact for fallback reporting.
+    let report = Arc::new(FailureReport::new(
+        Method::Delete,
+        1,
+        0,
+        vec![("locked.txt".into(), "File in use (os error 32)".into())],
+    ));
+    store.update(|s| {
+        s.succeeded = 1;
+        s.failed = 1;
+        s.report = Some(report.clone());
+    });
+    store.finish();
+    let snap = store.snapshot();
+    assert!(snap.finished && snap.failed == 1 && snap.report.as_ref() == Some(&report));
+
+    // A dismissed reader must never accept or acknowledge a later terminal error frame.
+    let mut stream = bytes(&fake());
+    let mut terminal = fake();
+    terminal.total = Some(2);
+    terminal.succeeded = 1;
+    terminal.failed = 1;
+    terminal.finished = true;
+    terminal.report = Some(report);
+    stream.extend(bytes(&terminal));
+    terminal
+        .report
+        .as_ref()
+        .unwrap()
+        .write_to(&mut stream)
+        .unwrap();
+
+    let actions = Sink::default();
+    let mut reader = HudReader::from_streams(Cursor::new(stream), actions.clone()).unwrap();
+    reader.acknowledge();
+    reader.dismiss();
+    assert!(!reader.pump());
+    assert!(!reader.accept_terminal());
+    assert_eq!(actions.0.lock().unwrap().as_slice(), &[ACK, DISMISS]);
+}

@@ -10,36 +10,69 @@ fn glob_opts() -> glob::MatchOptions {
     }
 }
 
+/// Compile a pattern for [`FilterConfig`]. The glob crate folds only ASCII case,
+/// so both the pattern and the path are lowercased with Unicode rules.
+/// Empty patterns are rejected because they match nothing and can silently
+/// leave files unprotected (e.g. `--exclude=""`).
+pub fn compile_pattern(pattern: &str) -> Result<Pattern, glob::PatternError> {
+    if pattern.is_empty() {
+        return Err(glob::PatternError {
+            pos: 0,
+            msg: "pattern must not be empty",
+        });
+    }
+    Pattern::new(&pattern.to_lowercase())
+}
+
+fn relative_name(path: &Path, root: &Path) -> String {
+    path.strip_prefix(root)
+        .unwrap_or(path)
+        .to_string_lossy()
+        .to_lowercase()
+}
+
 #[derive(Debug, Clone, Default)]
 pub struct FilterConfig {
     pub includes: Vec<Pattern>,
     pub excludes: Vec<Pattern>,
     pub min_size: Option<u64>,
+    pub max_size: Option<u64>,
     pub newer_than: Option<SystemTime>,
     pub older_than: Option<SystemTime>,
 }
 
 impl FilterConfig {
+    pub fn has_size_filter(&self) -> bool {
+        self.min_size.is_some() || self.max_size.is_some()
+    }
+
     pub fn is_empty(&self) -> bool {
         self.includes.is_empty()
             && self.excludes.is_empty()
-            && self.min_size.is_none()
+            && !self.has_size_filter()
             && self.newer_than.is_none()
             && self.older_than.is_none()
     }
 
     pub fn needs_metadata(&self) -> bool {
-        self.min_size.is_some() || self.newer_than.is_some() || self.older_than.is_some()
+        self.has_size_filter() || self.newer_than.is_some() || self.older_than.is_some()
     }
 
     pub(crate) fn excludes_path(&self, path: &Path, root: &Path) -> bool {
         if self.excludes.is_empty() {
             return false;
         }
-        let relative = path.strip_prefix(root).unwrap_or(path).to_string_lossy();
-        self.excludes
-            .iter()
-            .any(|pattern| pattern.matches_with(&relative, glob_opts()))
+        self.excludes_name(&relative_name(path, root))
+    }
+
+    /// A pattern without a separator protects that name at any depth.
+    fn excludes_name(&self, relative: &str) -> bool {
+        let name = relative.rsplit(['/', '\\']).next().unwrap_or(relative);
+        self.excludes.iter().any(|pattern| {
+            pattern.matches_with(relative, glob_opts())
+                || (!pattern.as_str().contains(['/', '\\'])
+                    && pattern.matches_with(name, glob_opts()))
+        })
     }
 
     pub fn matches_relative(
@@ -54,6 +87,12 @@ impl FilterConfig {
             if let Some(min) = self.min_size {
                 if file_size.unwrap_or(0) < min {
                     return false;
+                }
+            }
+            if let Some(max) = self.max_size {
+                match file_size {
+                    Some(size) if size <= max => {}
+                    _ => return false,
                 }
             }
         }
@@ -79,8 +118,7 @@ impl FilterConfig {
             return true;
         }
 
-        let relative = full_path.strip_prefix(base_dir).unwrap_or(full_path);
-        let rel_str = relative.to_string_lossy();
+        let rel_str = relative_name(full_path, base_dir);
         let opts = glob_opts();
 
         if !self.includes.is_empty()
@@ -89,11 +127,7 @@ impl FilterConfig {
             return false;
         }
 
-        if self.excludes.iter().any(|p| p.matches_with(&rel_str, opts)) {
-            return false;
-        }
-
-        true
+        !self.excludes_name(&rel_str)
     }
 }
 
@@ -125,6 +159,30 @@ mod tests {
     fn file_info(path: &Path) -> (u64, Option<SystemTime>) {
         let meta = fs::metadata(path).unwrap();
         (meta.len(), meta.modified().ok())
+    }
+
+    #[test]
+    fn name_filters_ignore_case_beyond_ascii() {
+        let cfg = FilterConfig {
+            excludes: vec![compile_pattern("*.ЛОГ").unwrap()],
+            ..Default::default()
+        };
+        for name in ["данные.лог", "ДАННЫЕ.Лог"] {
+            assert!(cfg.excludes_path(Path::new(name), Path::new("")));
+            assert!(!cfg.matches_relative(Path::new(name), Path::new(""), true, None, None));
+        }
+        assert!(cfg.matches_relative(Path::new("данные.txt"), Path::new(""), true, None, None));
+    }
+
+    #[test]
+    fn plain_exclude_names_protect_nested_files() {
+        let cfg = FilterConfig {
+            excludes: vec![compile_pattern("keep.txt").unwrap()],
+            ..Default::default()
+        };
+        let nested = Path::new("sub").join("keep.txt");
+        assert!(cfg.excludes_path(&nested, Path::new("")));
+        assert!(!cfg.excludes_path(Path::new("not-keep.txt"), Path::new("")));
     }
 
     #[test]
@@ -334,5 +392,79 @@ mod tests {
         assert!(cfg_sub.matches_relative(&sub, &dir, false, None, None));
         assert!(!cfg_other.matches_relative(&sub, &dir, false, None, None));
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn compile_pattern_rejects_empty_pattern() {
+        let err = compile_pattern("").unwrap_err();
+        assert!(err.msg.contains("empty"));
+        assert!(compile_pattern("*.tmp").is_ok());
+    }
+
+    #[test]
+    fn test_max_size_filters() {
+        let cfg = FilterConfig {
+            max_size: Some(10),
+            ..Default::default()
+        };
+        assert!(!cfg.is_empty());
+        assert!(cfg.has_size_filter());
+        assert!(cfg.needs_metadata());
+
+        assert!(cfg.matches_relative(Path::new("small.txt"), Path::new(""), true, Some(5), None));
+        assert!(cfg.matches_relative(Path::new("exact.txt"), Path::new(""), true, Some(10), None));
+        assert!(!cfg.matches_relative(Path::new("big.txt"), Path::new(""), true, Some(11), None));
+        assert!(!cfg.matches_relative(Path::new("unknown.txt"), Path::new(""), true, None, None));
+        // Directories pass matches_relative; originally empty dirs are kept by traversal.
+        assert!(cfg.matches_relative(Path::new("subdir"), Path::new(""), false, None, None));
+    }
+
+    #[test]
+    fn test_min_and_max_size_combined() {
+        let cfg = FilterConfig {
+            min_size: Some(5),
+            max_size: Some(10),
+            ..Default::default()
+        };
+        assert!(!cfg.matches_relative(Path::new("a"), Path::new(""), true, Some(4), None));
+        assert!(cfg.matches_relative(Path::new("a"), Path::new(""), true, Some(5), None));
+        assert!(cfg.matches_relative(Path::new("a"), Path::new(""), true, Some(7), None));
+        assert!(cfg.matches_relative(Path::new("a"), Path::new(""), true, Some(10), None));
+        assert!(!cfg.matches_relative(Path::new("a"), Path::new(""), true, Some(11), None));
+    }
+
+    #[test]
+    fn matches_relative_uses_prefetched_meta_without_touching_fs() {
+        let cutoff = SystemTime::UNIX_EPOCH + Duration::from_secs(100);
+        let cfg = FilterConfig {
+            includes: vec![compile_pattern("*.log").unwrap()],
+            min_size: Some(4),
+            max_size: Some(16),
+            newer_than: Some(cutoff),
+            ..Default::default()
+        };
+        let virtual_path = Path::new("nonexistent_root").join("app.log");
+        let base = Path::new("nonexistent_root");
+        assert!(cfg.matches_relative(
+            &virtual_path,
+            base,
+            true,
+            Some(8),
+            Some(cutoff + Duration::from_secs(1)),
+        ));
+        assert!(!cfg.matches_relative(
+            &virtual_path,
+            base,
+            true,
+            Some(8),
+            Some(cutoff - Duration::from_secs(1)),
+        ));
+        assert!(!cfg.matches_relative(
+            &virtual_path,
+            base,
+            true,
+            Some(32),
+            Some(cutoff + Duration::from_secs(1)),
+        ));
     }
 }

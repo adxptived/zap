@@ -29,12 +29,78 @@ fn comparison_path(path: &str) -> &str {
         .unwrap_or(path)
 }
 
+/// Local spelling of a canonical path for protection checks. An
+/// administrative share (`\\host\C$\Windows`) is compared as the drive it
+/// exposes, whatever the host, and a stream suffix
+/// (`Windows::$INDEX_ALLOCATION`) as the entry that owns the stream.
+#[cfg(windows)]
+fn protection_path(path: &str) -> String {
+    let unc = path.strip_prefix(r"\\?\UNC\").or_else(|| {
+        path.strip_prefix(r"\\")
+            .filter(|p| !p.starts_with(['?', '.']))
+    });
+    let mut local = comparison_path(path).to_owned();
+    if let Some((_, share_path)) = unc.and_then(|p| p.split_once('\\')) {
+        let bytes = share_path.as_bytes();
+        if bytes.len() >= 2
+            && bytes[0].is_ascii_alphabetic()
+            && bytes[1] == b'$'
+            && matches!(bytes.get(2), None | Some(b'\\'))
+        {
+            local = format!("{}:{}", &share_path[..1], &share_path[2..]);
+        }
+    }
+    local
+        .split('\\')
+        .enumerate()
+        .map(|(i, part)| match part.find(':') {
+            Some(at) if i > 0 => &part[..at],
+            _ => part,
+        })
+        .collect::<Vec<_>>()
+        .join("\\")
+}
+
 /// Metadata and canonical identity captured at the destructive API boundary.
 /// Symlinks are intentionally not canonicalized: deleting a link must never
 /// turn into deleting its target.
 pub struct ValidatedDeleteTarget {
     pub metadata: std::fs::Metadata,
     pub canonical: Option<PathBuf>,
+}
+
+/// Refuse spellings that Win32 silently resolves to something else: `C:` is
+/// the current directory of that drive, and `foo.` or `foo ` opens `foo`.
+#[cfg(windows)]
+fn reject_ambiguous_spelling(path: &Path) -> io::Result<()> {
+    use std::path::{Component, Prefix};
+    let mut components = path.components();
+    let prefix = match components.next() {
+        Some(Component::Prefix(prefix)) => Some(prefix.kind()),
+        _ => None,
+    };
+    if prefix.is_some_and(|p| p.is_verbatim()) {
+        return Ok(());
+    }
+    if matches!(prefix, Some(Prefix::Disk(_))) && components.next().is_none() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("refusing a drive without a folder: {}", path.display()),
+        ));
+    }
+    if path
+        .file_name()
+        .is_some_and(|name| matches!(name.as_encoded_bytes().last(), Some(b'.' | b' ')))
+    {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!(
+                "name ends with a dot or space, which Windows drops; use the \\\\?\\ form: {}",
+                path.display()
+            ),
+        ));
+    }
+    Ok(())
 }
 
 /// Validate a target immediately before a destructive operation.
@@ -46,6 +112,8 @@ pub fn validate_delete_target(
     path: &Path,
     allow_dangerous: bool,
 ) -> io::Result<ValidatedDeleteTarget> {
+    #[cfg(windows)]
+    reject_ambiguous_spelling(path)?;
     let metadata = std::fs::symlink_metadata(path)?;
     if metadata.file_type().is_symlink() {
         return Ok(ValidatedDeleteTarget {
@@ -88,7 +156,14 @@ pub fn check_child(
     name: &std::ffi::OsStr,
     allow_dangerous: bool,
 ) -> io::Result<()> {
-    let full = canonical_parent.join(name);
+    let mut full = canonical_parent.join(name);
+    // The name may be an 8.3 alias (`PROGRA~1`) that the filesystem resolves
+    // to a protected folder, so check the entry's real name.
+    match sanitize_path(&full) {
+        Ok(canonical) => full = canonical,
+        Err(err) if err.kind() == io::ErrorKind::NotFound => {}
+        Err(err) => return Err(err),
+    }
     if full.parent().is_none() {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
@@ -648,6 +723,30 @@ fn components_match(prefix: &str, full: &str, strict_prefix: bool) -> bool {
 }
 
 #[cfg(windows)]
+fn is_same_or_ancestor(candidate: &str, target: &str) -> bool {
+    let mut cand_parts = parts(candidate);
+    let Some(first) = cand_parts.next() else {
+        return false;
+    };
+    let mut target_parts = parts(target);
+    if !target_parts
+        .next()
+        .is_some_and(|other| ordinal_eq(first, other))
+    {
+        return false;
+    }
+    for part in cand_parts {
+        if !target_parts
+            .next()
+            .is_some_and(|other| ordinal_eq(part, other))
+        {
+            return false;
+        }
+    }
+    true
+}
+
+#[cfg(windows)]
 fn children_cannot_be_protected_with(cfg: &ProtectedConfig, canonical_parent: &Path) -> bool {
     if canonical_parent.as_os_str().is_empty() {
         return false;
@@ -655,7 +754,8 @@ fn children_cannot_be_protected_with(cfg: &ProtectedConfig, canonical_parent: &P
     let Some(parent) = canonical_parent.to_str() else {
         return false;
     };
-    let parent = comparison_path(parent).trim_end_matches('\\');
+    let parent = protection_path(parent);
+    let parent = parent.trim_end_matches('\\');
     if parent.is_empty()
         || cfg
             .exact
@@ -731,19 +831,29 @@ pub fn is_protected_path(path: &Path) -> bool {
 
 #[cfg(windows)]
 fn is_protected_with(cfg: &ProtectedConfig, path: &Path) -> bool {
-    let path_str = path.to_string_lossy();
-    let path_bytes = comparison_path(&path_str).as_bytes();
+    let path_str = protection_path(&path.to_string_lossy());
+    let path_bytes = path_str.as_bytes();
 
+    // Protect both each known/profile folder itself and any ancestor directory
+    // that contains it (e.g. the parent of a relocated Documents folder), so
+    // deleting an ancestor cannot silently wipe a protected folder.
     if cfg
         .exact
         .iter()
-        .any(|folder| components_match(&path_str, folder, false))
+        .any(|folder| is_same_or_ancestor(&path_str, folder))
     {
         return true;
     }
 
     for (i, prefix) in cfg.prefixes.iter().enumerate() {
         let pb = prefix.as_bytes();
+        let is_ancestor = !path_bytes.is_empty()
+            && pb.len() > path_bytes.len()
+            && ascii_ci_starts_with(pb, path_bytes)
+            && pb[path_bytes.len()] == b'\\';
+        if is_ancestor {
+            return true;
+        }
         let exact = ascii_ci_eq(path_bytes, pb);
         let with_sep = path_bytes.len() > pb.len()
             && ascii_ci_starts_with(path_bytes, pb)
@@ -881,8 +991,178 @@ fn is_protected_unix(path: &Path, home: Option<&Path>) -> bool {
     }
     home.filter(|home| home.parent().is_some())
         .is_some_and(|home| {
-            path == home || UNIX_HOME_FOLDERS.iter().any(|dir| path == home.join(dir))
+            (path.parent().is_some() && home.starts_with(path))
+                || UNIX_HOME_FOLDERS.iter().any(|dir| {
+                    let full = home.join(dir);
+                    path == full || (path.parent().is_some() && full.starts_with(path))
+                })
         })
+}
+
+/// Enforcement level for a user-defined custom protection rule.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub enum CustomProtectLevel {
+    Block,
+    DoubleConfirm,
+}
+
+/// A single user-configured custom protection rule (directory path or filename/glob pattern).
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct CustomProtectedRule {
+    pub pattern: String,
+    pub level: CustomProtectLevel,
+}
+
+/// Result returned when a target path matches a [`CustomProtectedRule`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CustomProtectMatch {
+    pub pattern: String,
+    pub level: CustomProtectLevel,
+}
+
+fn has_glob_meta(s: &str) -> bool {
+    s.contains(['*', '?', '['])
+}
+
+fn has_path_separator(s: &str) -> bool {
+    s.contains(['\\', '/'])
+}
+
+#[cfg(windows)]
+fn normalize_custom_path(raw: &str) -> String {
+    let backslashed = raw.replace('/', "\\");
+    let normalized = protection_path(&backslashed);
+    normalized.trim_end_matches('\\').to_owned()
+}
+
+#[cfg(not(windows))]
+fn normalize_custom_path(raw: &str) -> String {
+    if raw == "/" {
+        "/".to_owned()
+    } else {
+        raw.trim_end_matches('/').to_owned()
+    }
+}
+
+#[cfg(windows)]
+fn custom_component_eq(a: &str, b: &str) -> bool {
+    ordinal_eq(a, b)
+}
+
+#[cfg(not(windows))]
+fn custom_component_eq(a: &str, b: &str) -> bool {
+    a == b
+}
+
+fn custom_path_parts(norm: &str) -> impl Iterator<Item = &str> {
+    norm.split(['\\', '/'])
+        .filter(|s| !s.is_empty() && *s != ".")
+}
+
+/// Returns `true` when `path_norm` equals `rule_norm`, is inside `rule_norm`,
+/// or is an ancestor directory containing `rule_norm`.
+fn custom_path_matches_rule(path_norm: &str, rule_norm: &str) -> bool {
+    #[cfg(not(windows))]
+    if path_norm.starts_with('/') != rule_norm.starts_with('/') {
+        return false;
+    }
+    let mut path_parts = custom_path_parts(path_norm);
+    let mut rule_parts = custom_path_parts(rule_norm);
+    let (Some(p0), Some(r0)) = (path_parts.next(), rule_parts.next()) else {
+        return false;
+    };
+    if !custom_component_eq(p0, r0) {
+        return false;
+    }
+    loop {
+        match (path_parts.next(), rule_parts.next()) {
+            (Some(p), Some(r)) => {
+                if !custom_component_eq(p, r) {
+                    return false;
+                }
+            }
+            // Either `rule` was exhausted (exact match or descendant of protected folder)
+            // or `path` was exhausted (ancestor containing the protected folder).
+            (None, _) | (_, None) => return true,
+        }
+    }
+}
+
+fn custom_rule_matches(path: &Path, path_norm: &str, pattern: &str) -> bool {
+    let trimmed = pattern.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    let is_windows_drive = cfg!(windows)
+        && trimmed.len() >= 2
+        && trimmed.as_bytes()[0].is_ascii_alphabetic()
+        && trimmed.as_bytes()[1] == b':';
+    let is_path_rule = has_path_separator(trimmed) || is_windows_drive;
+
+    if has_glob_meta(trimmed) {
+        let options = glob::MatchOptions {
+            case_sensitive: !cfg!(windows),
+            require_literal_separator: false,
+            require_literal_leading_dot: false,
+        };
+        if is_path_rule {
+            let norm_rule = normalize_custom_path(trimmed).replace('\\', "/");
+            let norm_target = path_norm.replace('\\', "/");
+            return glob::Pattern::new(&norm_rule)
+                .is_ok_and(|compiled| compiled.matches_with(&norm_target, options));
+        }
+        let Some(file_name) = path.file_name().map(|n| n.to_string_lossy()) else {
+            return false;
+        };
+        return glob::Pattern::new(trimmed)
+            .is_ok_and(|compiled| compiled.matches_with(&file_name, options));
+    }
+
+    if is_path_rule {
+        let rule_norm = normalize_custom_path(trimmed);
+        return custom_path_matches_rule(path_norm, &rule_norm);
+    }
+
+    let Some(file_name) = path.file_name().map(|n| n.to_string_lossy()) else {
+        return false;
+    };
+    custom_component_eq(&file_name, trimmed)
+}
+
+/// Check whether `path` matches any user-configured custom protection rule.
+///
+/// Supports both normalized directory prefixes (matching the folder itself,
+/// descendants inside it, and ancestor directories that contain it) and
+/// filename/glob patterns (such as `*.kdbx`, `.env`, `*.wallet`). When
+/// multiple rules match, [`CustomProtectLevel::Block`] takes precedence over
+/// [`CustomProtectLevel::DoubleConfirm`].
+pub fn check_custom_protected(
+    path: &Path,
+    rules: &[CustomProtectedRule],
+) -> Option<CustomProtectMatch> {
+    if rules.is_empty() || path.as_os_str().is_empty() {
+        return None;
+    }
+    let path_norm = normalize_custom_path(&path.to_string_lossy());
+    let mut double_confirm: Option<CustomProtectMatch> = None;
+    for rule in rules {
+        if !custom_rule_matches(path, &path_norm, &rule.pattern) {
+            continue;
+        }
+        let matched = CustomProtectMatch {
+            pattern: rule.pattern.clone(),
+            level: rule.level,
+        };
+        match rule.level {
+            CustomProtectLevel::Block => return Some(matched),
+            CustomProtectLevel::DoubleConfirm => {
+                if double_confirm.is_none() {
+                    double_confirm = Some(matched);
+                }
+            }
+        }
+    }
+    double_confirm
 }
 
 #[cfg(test)]
@@ -969,6 +1249,63 @@ mod tests {
                 folder.parent().unwrap()
             ));
             assert!(!is_protected_with(&cfg, &folder.join("content")));
+        }
+    }
+
+    #[test]
+    #[cfg(windows)]
+    fn child_aliases_of_protected_folders_are_refused() {
+        let drive = std::fs::canonicalize(r"C:\").unwrap();
+        // Checks only; nothing here opens a folder for deletion.
+        for name in ["Windows", "Windows::$INDEX_ALLOCATION", "PROGRA~1"] {
+            if name == "PROGRA~1" && !Path::new(r"C:\PROGRA~1").exists() {
+                continue; // 8.3 names are disabled on this volume.
+            }
+            assert!(
+                check_child(&drive, std::ffi::OsStr::new(name), false).is_err(),
+                "{name}"
+            );
+        }
+        let temp = create_test_dir();
+        fs::create_dir(temp.join("plain")).unwrap();
+        let parent = validate_parent_dir(&temp, false).unwrap();
+        check_child(&parent, std::ffi::OsStr::new("plain"), false).unwrap();
+        let _ = fs::remove_dir_all(&temp);
+    }
+
+    #[test]
+    #[cfg(windows)]
+    fn administrative_shares_are_protected_like_their_drive() {
+        let cfg = ProtectedConfig {
+            prefixes: vec![r"c:\windows".into(), r"c:\users".into()],
+            users_index: 1,
+            exact: exact_entries(None, [r"E:\Docs".to_string()]),
+        };
+        for path in [
+            r"\\?\UNC\localhost\C$\Windows",
+            r"\\127.0.0.1\c$\Windows\System32",
+            r"\\?\UNC\host\C$\Users\me\Documents",
+            r"\\host\E$\docs",
+        ] {
+            assert!(is_protected_with(&cfg, Path::new(path)), "{path}");
+        }
+        for path in [
+            r"\\host\C$\work\build",
+            r"\\host\C$\Users\me\Documents\project",
+            r"\\host\share\Windows",
+        ] {
+            assert!(!is_protected_with(&cfg, Path::new(path)), "{path}");
+        }
+        for (parent, safe) in [
+            (r"\\?\UNC\host\C$\", false),
+            (r"\\?\UNC\host\C$\Users\me", false),
+            (r"\\?\UNC\host\C$\work", true),
+        ] {
+            assert_eq!(
+                children_cannot_be_protected_with(&cfg, Path::new(parent)),
+                safe,
+                "{parent}"
+            );
         }
     }
 
@@ -1084,7 +1421,44 @@ mod tests {
         assert!(is_protected_with(&cfg, Path::new(r"E:\Docs")));
         assert!(!is_protected_with(&cfg, Path::new(r"E:\Docs\project")));
         assert!(!is_protected_with(&cfg, Path::new(r"D:\Profiles\Bob\code")));
-        assert!(!is_protected_with(&cfg, Path::new(r"D:\Profiles")));
+        // Deleting an ancestor of a protected profile would wipe the profile itself.
+        assert!(is_protected_with(&cfg, Path::new(r"D:\Profiles")));
+        // Sibling folders outside the protected profile remain deletable.
+        assert!(!is_protected_with(&cfg, Path::new(r"D:\Profiles\Other")));
+    }
+
+    #[test]
+    #[cfg(windows)]
+    fn test_relocated_documents_parent_is_protected() {
+        let cfg = ProtectedConfig {
+            prefixes: vec![r"c:\windows".into(), r"c:\users".into()],
+            users_index: 1,
+            exact: exact_entries(
+                Some(r"C:\Users\alice"),
+                [r"D:\MyData\Documents".to_string()],
+            ),
+        };
+        // The relocated KnownFolder itself and every ancestor containing it are protected.
+        assert!(is_protected_with(&cfg, Path::new(r"D:\MyData\Documents")));
+        assert!(is_protected_with(&cfg, Path::new(r"D:\MyData")));
+        assert!(is_protected_with(&cfg, Path::new(r"\\?\D:\mydata")));
+        assert!(is_protected_with(&cfg, Path::new(r"\\host\D$\MyData")));
+        assert!(!children_cannot_be_protected_with(
+            &cfg,
+            Path::new(r"D:\MyData")
+        ));
+        assert!(!children_cannot_be_protected_with(&cfg, Path::new(r"D:\")));
+        // Contents inside relocated Documents and sibling folders remain deletable.
+        assert!(!is_protected_with(
+            &cfg,
+            Path::new(r"D:\MyData\Documents\old-notes")
+        ));
+        assert!(!is_protected_with(&cfg, Path::new(r"D:\MyData\Scratch")));
+        assert!(!is_protected_with(&cfg, Path::new(r"D:\MyData2")));
+        assert!(children_cannot_be_protected_with(
+            &cfg,
+            Path::new(r"D:\MyData\Scratch")
+        ));
     }
 
     #[test]
@@ -1156,6 +1530,67 @@ mod tests {
 
     #[test]
     #[cfg(windows)]
+    fn ambiguous_spellings_are_refused() {
+        let temp = create_test_dir();
+        fs::create_dir(temp.join("foo")).unwrap();
+        for path in [PathBuf::from("C:"), temp.join("foo."), temp.join("foo ")] {
+            let err = validate_delete_target(&path, true).err().expect("refused");
+            assert_eq!(err.kind(), io::ErrorKind::InvalidInput, "{path:?}");
+        }
+        assert!(validate_delete_target(&temp.join("foo"), false).is_ok());
+        let _ = fs::remove_dir_all(&temp);
+    }
+
+    #[test]
+    #[cfg(windows)]
+    fn short_name_aliases_are_checked_by_their_real_name() {
+        // Read-only: nothing here opens an entry for deletion.
+        let drive = Path::new(r"C:\");
+        for alias in ["PROGRA~1", "PROGRA~2", "PROGRA~3"] {
+            let Ok(real) = sanitize_path(&drive.join(alias)) else {
+                continue; // 8.3 names are disabled on this volume.
+            };
+            if !is_protected_path(&real) {
+                continue;
+            }
+            let parent = sanitize_path(drive).unwrap();
+            let err = check_child(&parent, alias.as_ref(), false).unwrap_err();
+            assert_eq!(err.kind(), io::ErrorKind::PermissionDenied, "{alias}");
+        }
+    }
+
+    #[test]
+    #[cfg(windows)]
+    fn admin_shares_and_stream_suffixes_do_not_bypass_protection() {
+        let cfg = ProtectedConfig {
+            prefixes: vec![r"c:\windows".into(), r"c:\users".into()],
+            users_index: 1,
+            exact: exact_entries(Some(r"C:\Users\test"), []),
+        };
+        for path in [
+            r"\\?\UNC\localhost\C$\Windows",
+            r"\\?\UNC\127.0.0.1\c$\Windows\System32",
+            r"\\localhost\C$\Users\test\Documents",
+            r"\\?\C:\Windows::$INDEX_ALLOCATION",
+            r"C:\Windows:$I30:$INDEX_ALLOCATION",
+        ] {
+            assert!(is_protected_with(&cfg, Path::new(path)), "{path}");
+        }
+        assert!(!children_cannot_be_protected_with(
+            &cfg,
+            Path::new(r"\\?\UNC\localhost\C$\")
+        ));
+        for path in [
+            r"\\?\UNC\server\share\Windows",
+            r"\\?\UNC\localhost\C$\work\build",
+            r"\\?\C:\work\build",
+        ] {
+            assert!(!is_protected_with(&cfg, Path::new(path)), "{path}");
+        }
+    }
+
+    #[test]
+    #[cfg(windows)]
     fn test_children_cannot_be_protected() {
         let cfg = ProtectedConfig {
             prefixes: vec![
@@ -1204,5 +1639,173 @@ mod tests {
             &cfg,
             Path::new(r"E:\Docs")
         ));
+    }
+
+    #[test]
+    fn test_unix_relocated_home_parent_is_protected() {
+        let home = Some(Path::new("/mnt/userdata/alice"));
+        assert!(is_protected_unix(Path::new("/mnt/userdata"), home));
+        assert!(is_protected_unix(Path::new("/mnt/userdata/alice"), home));
+        assert!(is_protected_unix(
+            Path::new("/mnt/userdata/alice/Documents"),
+            home
+        ));
+        assert!(!is_protected_unix(Path::new("/mnt/userdata/other"), home));
+        assert!(!is_protected_unix(
+            Path::new("/mnt/userdata/alice/Documents/tmp"),
+            home
+        ));
+    }
+
+    #[test]
+    fn test_check_custom_protected_filename_and_glob_patterns() {
+        let rules = vec![
+            CustomProtectedRule {
+                pattern: "*.kdbx".into(),
+                level: CustomProtectLevel::Block,
+            },
+            CustomProtectedRule {
+                pattern: ".env".into(),
+                level: CustomProtectLevel::DoubleConfirm,
+            },
+            CustomProtectedRule {
+                pattern: "*.wallet".into(),
+                level: CustomProtectLevel::Block,
+            },
+            CustomProtectedRule {
+                pattern: "   ".into(),
+                level: CustomProtectLevel::Block,
+            },
+        ];
+
+        assert_eq!(
+            check_custom_protected(Path::new("vault/passwords.kdbx"), &rules),
+            Some(CustomProtectMatch {
+                pattern: "*.kdbx".into(),
+                level: CustomProtectLevel::Block,
+            })
+        );
+        assert_eq!(
+            check_custom_protected(Path::new("app/.env"), &rules),
+            Some(CustomProtectMatch {
+                pattern: ".env".into(),
+                level: CustomProtectLevel::DoubleConfirm,
+            })
+        );
+        assert_eq!(
+            check_custom_protected(Path::new("crypto/main.wallet"), &rules),
+            Some(CustomProtectMatch {
+                pattern: "*.wallet".into(),
+                level: CustomProtectLevel::Block,
+            })
+        );
+        assert_eq!(
+            check_custom_protected(Path::new("app/.env.local"), &rules),
+            None
+        );
+        assert_eq!(check_custom_protected(Path::new("notes.txt"), &rules), None);
+        assert_eq!(
+            check_custom_protected(Path::new("vault/passwords.kdbx"), &[]),
+            None
+        );
+    }
+
+    #[test]
+    fn test_check_custom_protected_block_takes_precedence() {
+        let rules = vec![
+            CustomProtectedRule {
+                pattern: "*.kdbx".into(),
+                level: CustomProtectLevel::DoubleConfirm,
+            },
+            CustomProtectedRule {
+                pattern: "secret.kdbx".into(),
+                level: CustomProtectLevel::Block,
+            },
+        ];
+        assert_eq!(
+            check_custom_protected(Path::new("dir/secret.kdbx"), &rules),
+            Some(CustomProtectMatch {
+                pattern: "secret.kdbx".into(),
+                level: CustomProtectLevel::Block,
+            })
+        );
+    }
+
+    #[test]
+    #[cfg(windows)]
+    fn test_check_custom_protected_windows_directories_and_ancestors() {
+        let rules = vec![
+            CustomProtectedRule {
+                pattern: r"D:\Photos".into(),
+                level: CustomProtectLevel::Block,
+            },
+            CustomProtectedRule {
+                pattern: r"E:\Archive\Backups\".into(),
+                level: CustomProtectLevel::DoubleConfirm,
+            },
+            CustomProtectedRule {
+                pattern: "*.kdbx".into(),
+                level: CustomProtectLevel::Block,
+            },
+        ];
+
+        // Exact match, case-insensitive, verbatim prefix, and forward slashes.
+        for path in [
+            r"D:\Photos",
+            r"d:\photos",
+            r"\\?\D:\Photos",
+            r"D:/Photos/2025/trip.jpg",
+        ] {
+            assert_eq!(
+                check_custom_protected(Path::new(path), &rules),
+                Some(CustomProtectMatch {
+                    pattern: r"D:\Photos".into(),
+                    level: CustomProtectLevel::Block,
+                }),
+                "{path}"
+            );
+        }
+
+        // Ancestor of a custom protected folder must also be flagged.
+        assert_eq!(
+            check_custom_protected(Path::new(r"E:\Archive"), &rules),
+            Some(CustomProtectMatch {
+                pattern: r"E:\Archive\Backups\".into(),
+                level: CustomProtectLevel::DoubleConfirm,
+            })
+        );
+
+        // Case-insensitive glob on Windows.
+        assert_eq!(
+            check_custom_protected(Path::new(r"C:\Temp\KEYS.KDBX"), &rules),
+            Some(CustomProtectMatch {
+                pattern: "*.kdbx".into(),
+                level: CustomProtectLevel::Block,
+            })
+        );
+
+        // Component-wise check: sibling or similarly named prefix must NOT match.
+        assert_eq!(
+            check_custom_protected(Path::new(r"D:\PhotosBackup"), &rules),
+            None
+        );
+        assert_eq!(
+            check_custom_protected(Path::new(r"E:\Archive\Other"), &rules),
+            None
+        );
+    }
+
+    #[test]
+    #[cfg(not(windows))]
+    fn test_check_custom_protected_unix_directories_and_ancestors() {
+        let rules = vec![CustomProtectedRule {
+            pattern: "/data/vault/photos".into(),
+            level: CustomProtectLevel::Block,
+        }];
+        assert!(check_custom_protected(Path::new("/data/vault/photos"), &rules).is_some());
+        assert!(check_custom_protected(Path::new("/data/vault/photos/2025"), &rules).is_some());
+        assert!(check_custom_protected(Path::new("/data/vault"), &rules).is_some());
+        assert!(check_custom_protected(Path::new("/data/vault/photos2"), &rules).is_none());
+        assert!(check_custom_protected(Path::new("/data/other"), &rules).is_none());
     }
 }

@@ -74,6 +74,9 @@ impl ScanPlan {
             if excluded_ancestor(entry) {
                 return false;
             }
+            if filter.has_size_filter() && matches!(entry.kind, EntryKind::Symlink) {
+                return false;
+            }
             let is_file = matches!(entry.kind, EntryKind::File);
             filter.matches_relative(
                 &entry.path,
@@ -156,6 +159,13 @@ pub(crate) fn stop_checkpoint() -> bool {
     crate::stop::is_stop_requested()
 }
 
+/// One listed entry, or a child that could not be opened or inspected. The
+/// listing itself stays usable after the latter.
+enum Step {
+    Entry(ScannedEntry, Option<Cursor>),
+    Failed(PathBuf, io::Error),
+}
+
 #[cfg(windows)]
 struct Cursor {
     dir: std::sync::Arc<crate::winapi::DirHandle>,
@@ -187,7 +197,7 @@ impl Cursor {
         depth: usize,
         metadata: bool,
         excluded: impl Fn(&Path) -> bool,
-    ) -> io::Result<Option<(ScannedEntry, Option<Self>)>> {
+    ) -> io::Result<Option<Step>> {
         let Some(raw) = self.listing.next(&self.dir)? else {
             return Ok(None);
         };
@@ -197,22 +207,26 @@ impl Cursor {
             (EntryKind::Symlink, None)
         } else if raw.is_dir() {
             if !skip && depth >= DEPTH_LIMIT {
-                return Err(depth_limit());
+                return Ok(Some(Step::Failed(path, depth_limit())));
             }
             (
                 EntryKind::Dir { depth },
                 if skip {
                     None
                 } else {
+                    let opened = if self.deleting {
+                        self.dir
+                            .open_child_for_delete(raw.name)
+                            .or_else(|_| self.dir.open_child(raw.name))
+                    } else {
+                        self.dir.open_child(raw.name)
+                    };
+                    let dir = match opened {
+                        Ok(dir) => dir,
+                        Err(err) => return Ok(Some(Step::Failed(path, err))),
+                    };
                     Some(Self {
-                        dir: if self.deleting {
-                            self.dir
-                                .open_child_for_delete(raw.name)
-                                .or_else(|_| self.dir.open_child(raw.name))?
-                        } else {
-                            self.dir.open_child(raw.name)?
-                        }
-                        .into(),
+                        dir: dir.into(),
                         deleting: self.deleting,
                         leaf_name: Vec::new(),
                         leaf_is_dir: false,
@@ -228,15 +242,14 @@ impl Cursor {
             self.leaf_name.extend_from_slice(raw.name);
             self.leaf_is_dir = raw.is_dir();
         }
-        // Use the directory record for the byte count. Only a condition
-        // that requests additional metadata needs a separate lookup.
+        // Both size and modification time come directly from the directory
+        // listing record without opening each entry.
         let modified_time = if metadata && !skip {
-            let handle = self.dir.open_entry(raw.name, 0, raw.is_dir())?;
-            std::fs::File::from(handle).metadata()?.modified().ok()
+            raw.modified_time()
         } else {
             None
         };
-        Ok(Some((
+        Ok(Some(Step::Entry(
             ScannedEntry {
                 path,
                 kind,
@@ -267,11 +280,14 @@ impl Cursor {
             tail: None,
         })
     }
-    fn descend(
-        entry: ScannedEntry,
-        expected: Option<&std::fs::Metadata>,
-    ) -> io::Result<Option<(ScannedEntry, Option<Self>)>> {
-        let now = std::fs::symlink_metadata(&entry.path)?;
+    fn descend(entry: ScannedEntry, expected: Option<&std::fs::Metadata>) -> Step {
+        match Self::open_verified(&entry.path, expected) {
+            Ok(child) => Step::Entry(entry, Some(child)),
+            Err(err) => Step::Failed(entry.path, err),
+        }
+    }
+    fn open_verified(path: &Path, expected: Option<&std::fs::Metadata>) -> io::Result<Self> {
+        let now = std::fs::symlink_metadata(path)?;
         if !now.is_dir() || now.file_type().is_symlink() {
             return Err(io::Error::other("directory changed during scan"));
         }
@@ -284,8 +300,7 @@ impl Cursor {
         }
         #[cfg(not(unix))]
         let _ = expected;
-        let child = Self::open(&entry.path)?;
-        Ok(Some((entry, Some(child))))
+        Self::open(path)
     }
     fn next(
         &mut self,
@@ -293,29 +308,33 @@ impl Cursor {
         depth: usize,
         metadata: bool,
         excluded: impl Fn(&Path) -> bool,
-    ) -> io::Result<Option<(ScannedEntry, Option<Self>)>> {
+    ) -> io::Result<Option<Step>> {
         loop {
             let Some(raw) = self.stream.as_mut().and_then(Iterator::next).transpose()? else {
                 self.stream = None;
                 let Some((entry, prior)) = self.tail.take() else {
                     return Ok(None);
                 };
-                return Self::descend(entry, Some(&prior));
+                return Ok(Some(Self::descend(entry, Some(&prior))));
             };
             let path = raw.path();
-            let ft = raw.file_type()?;
+            let ft = match raw.file_type() {
+                Ok(ft) => ft,
+                Err(err) => return Ok(Some(Step::Failed(path, err))),
+            };
+            let skip = excluded(&path);
             let kind = if ft.is_symlink() {
                 EntryKind::Symlink
             } else if ft.is_dir() {
-                if !excluded(&path) && depth >= DEPTH_LIMIT {
-                    return Err(depth_limit());
+                if !skip && depth >= DEPTH_LIMIT {
+                    return Ok(Some(Step::Failed(path, depth_limit())));
                 }
                 EntryKind::Dir { depth }
             } else {
                 EntryKind::File
             };
-            if matches!(kind, EntryKind::Dir { .. }) && excluded(&path) {
-                return Ok(Some((
+            if matches!(kind, EntryKind::Dir { .. }) && skip {
+                return Ok(Some(Step::Entry(
                     ScannedEntry {
                         path,
                         kind,
@@ -329,8 +348,11 @@ impl Cursor {
                 && matches!(kind, EntryKind::Dir { .. })
                 && depth >= 16
                 && self.tail.is_none();
-            let meta = if metadata || deferred {
-                Some(raw.metadata()?)
+            let meta = if (metadata && !skip) || deferred {
+                match raw.metadata() {
+                    Ok(meta) => Some(meta),
+                    Err(err) => return Ok(Some(Step::Failed(path, err))),
+                }
             } else {
                 None
             };
@@ -347,9 +369,9 @@ impl Cursor {
                 continue;
             }
             if matches!(entry.kind, EntryKind::Dir { .. }) {
-                return Self::descend(entry, None);
+                return Ok(Some(Self::descend(entry, None)));
             }
-            return Ok(Some((entry, None)));
+            return Ok(Some(Step::Entry(entry, None)));
         }
     }
 }
@@ -364,6 +386,8 @@ struct Frame {
     entry: ScannedEntry,
     cursor: Cursor,
     removable: bool,
+    /// The listing returned at least one entry.
+    populated: bool,
 }
 
 /// Visit each selected leaf and then its directory only if all descendants
@@ -378,11 +402,18 @@ pub(crate) fn visit_selected(
 ) -> io::Result<bool> {
     walk_selected(
         root,
+        None,
         filter,
         need_extra_metadata,
         false,
         cancelled,
         |entry, _| visit(entry),
+        |path, err| {
+            Err(io::Error::new(
+                err.kind(),
+                format!("{}: {err}", path.display()),
+            ))
+        },
     )
     .map(|(remove, _)| remove)
 }
@@ -399,12 +430,15 @@ pub(crate) struct SelectedEntry {
     pub is_dir: bool,
 }
 
-/// Returns whether the caller must still remove the root by path. Windows
+/// `failed` receives entries that could not be opened; the walk goes on and
+/// keeps their parents. Returns whether the caller must still remove the root by path. Windows
 /// queues the root itself, so it never needs a path-based final deletion.
 pub(crate) fn visit_for_delete(
     root: &Path,
+    validated: Option<&Path>,
     filter: &crate::filter::FilterConfig,
     mut visit: impl FnMut(SelectedEntry) -> io::Result<()>,
+    mut failed: impl FnMut(&Path, &io::Error),
 ) -> io::Result<bool> {
     let mut emit = |entry: ScannedEntry, _cursor: &Cursor| {
         #[cfg(windows)]
@@ -423,7 +457,19 @@ pub(crate) fn visit_for_delete(
             is_dir: directory || _cursor.leaf_is_dir,
         })
     };
-    let (remove, _root) = walk_selected(root, filter, false, true, stop_checkpoint, &mut emit)?;
+    let (remove, _root) = walk_selected(
+        root,
+        validated,
+        filter,
+        false,
+        true,
+        stop_checkpoint,
+        &mut emit,
+        |path, err| {
+            failed(path, &err);
+            Ok(())
+        },
+    )?;
     #[cfg(windows)]
     if remove {
         emit(_root.entry, &_root.cursor)?;
@@ -431,13 +477,16 @@ pub(crate) fn visit_for_delete(
     Ok(remove && !cfg!(windows))
 }
 
+#[allow(clippy::too_many_arguments)]
 fn walk_selected(
     root: &Path,
+    _validated: Option<&Path>,
     filter: &crate::filter::FilterConfig,
     need_extra_metadata: bool,
     _deleting: bool,
     cancelled: impl Fn() -> bool,
     mut visit: impl FnMut(ScannedEntry, &Cursor) -> io::Result<()>,
+    mut failed: impl FnMut(&Path, io::Error) -> io::Result<()>,
 ) -> io::Result<(bool, Frame)> {
     if cancelled() {
         return Err(interrupted());
@@ -454,11 +503,14 @@ fn walk_selected(
         #[cfg(not(windows))]
         cursor: Cursor::open(root)?,
         removable: true,
+        populated: false,
     }];
+    #[cfg(windows)]
+    stack[0].cursor.dir.ensure_validated(_validated)?;
     let needs_metadata = need_extra_metadata
         || filter.newer_than.is_some()
         || filter.older_than.is_some()
-        || (cfg!(not(windows)) && filter.min_size.is_some());
+        || (cfg!(not(windows)) && filter.has_size_filter());
     let has_filter = !filter.is_empty();
     loop {
         if cancelled() {
@@ -466,26 +518,41 @@ fn walk_selected(
         }
         let depth = stack.len();
         let current = stack.last_mut().expect("at least the root until return");
-        if let Some((entry, child)) =
+        if let Some(step) =
             current
                 .cursor
                 .next(&current.entry.path, depth, needs_metadata, |path| {
                     filter.excludes_path(path, root)
                 })?
         {
+            let (entry, child) = match step {
+                Step::Entry(entry, child) => (entry, child),
+                // Removed by someone else since it was listed.
+                Step::Failed(_, err) if err.kind() == io::ErrorKind::NotFound => continue,
+                Step::Failed(path, err) => {
+                    current.removable = false;
+                    failed(&path, err)?;
+                    continue;
+                }
+            };
+            current.populated = true;
+            // A size rule is about files: a link has no size to compare.
+            let sizeless = filter.has_size_filter() && matches!(entry.kind, EntryKind::Symlink);
             let selected = !has_filter
-                || filter.matches_relative(
-                    &entry.path,
-                    root,
-                    matches!(entry.kind, EntryKind::File),
-                    entry.file_size,
-                    entry.modified_time,
-                );
+                || !sizeless
+                    && filter.matches_relative(
+                        &entry.path,
+                        root,
+                        matches!(entry.kind, EntryKind::File),
+                        entry.file_size,
+                        entry.modified_time,
+                    );
             if let Some(cursor) = child {
                 stack.push(Frame {
                     entry,
                     cursor,
                     removable: selected,
+                    populated: false,
                 });
             } else if selected {
                 visit(entry, &current.cursor)?;
@@ -493,7 +560,9 @@ fn walk_selected(
                 current.removable = false;
             }
         } else {
-            let finished = stack.pop().expect("current frame exists");
+            let mut finished = stack.pop().expect("current frame exists");
+            // A folder that was empty from the start holds no file of that size.
+            finished.removable &= finished.populated || !filter.has_size_filter();
 
             let Some(parent) = stack.last_mut() else {
                 return Ok((finished.removable, finished));
@@ -647,14 +716,35 @@ mod tests {
             crate::size::TreeStats::file(3)
         );
         let mut paths = Vec::new();
-        assert!(!visit_for_delete(&root, &filter, |selected| {
-            #[cfg(windows)]
-            assert!(selected.entry.modified_time.is_none());
-            paths.push(selected.entry.path);
-            Ok(())
-        })
+        assert!(!visit_for_delete(
+            &root,
+            None,
+            &filter,
+            |selected| {
+                #[cfg(windows)]
+                assert!(selected.entry.modified_time.is_none());
+                paths.push(selected.entry.path);
+                Ok(())
+            },
+            |path, err| panic!("{path:?}: {err}"),
+        )
         .unwrap());
         assert_eq!(paths, [root.join("search").join("match.bin")]);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn min_size_keeps_folders_that_were_already_empty() {
+        let root = create_test_dir();
+        fs::create_dir(root.join("empty")).unwrap();
+        fs::create_dir(root.join("full")).unwrap();
+        fs::write(root.join("full").join("big"), b"abc").unwrap();
+        let filter = crate::filter::FilterConfig {
+            min_size: Some(3),
+            ..Default::default()
+        };
+        let stats = crate::size::selected_stats(&root, &filter, || false).unwrap();
+        assert_eq!((stats.files, stats.dirs), (1, 1));
         fs::remove_dir_all(root).unwrap();
     }
 
@@ -908,12 +998,16 @@ mod tests {
         fs::create_dir(&child).unwrap();
         let old = fs::symlink_metadata(&child).unwrap();
         let mut cursor = Cursor::open(&dir).unwrap();
-        let (entry, child_cursor) = cursor.next(&dir, 17, false, |_| false).unwrap().unwrap();
+        let Some(Step::Entry(entry, child_cursor)) =
+            cursor.next(&dir, 17, false, |_| false).unwrap()
+        else {
+            panic!("expected the branch");
+        };
         assert!(cursor.stream.is_none() && cursor.tail.is_none());
         drop(child_cursor);
         fs::rename(&child, dir.join("earlier")).unwrap();
         fs::create_dir(&child).unwrap();
-        let Err(err) = Cursor::descend(entry, Some(&old)) else {
+        let Step::Failed(_, err) = Cursor::descend(entry, Some(&old)) else {
             panic!("accepted replacement")
         };
         assert_eq!(err.kind(), io::ErrorKind::Other);
@@ -945,5 +1039,108 @@ mod tests {
         assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
         assert!(sub.is_dir());
         fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn max_size_keeps_folders_that_were_already_empty_and_filters_files() {
+        let root = create_test_dir();
+        fs::create_dir(root.join("empty")).unwrap();
+        fs::create_dir(root.join("small_only")).unwrap();
+        fs::write(root.join("small_only").join("tiny"), b"ab").unwrap();
+        fs::create_dir(root.join("mixed")).unwrap();
+        fs::write(root.join("mixed").join("tiny"), b"ab").unwrap();
+        fs::write(root.join("mixed").join("large"), b"0123456789").unwrap();
+
+        let filter = crate::filter::FilterConfig {
+            max_size: Some(4),
+            ..Default::default()
+        };
+        let stats = crate::size::selected_stats(&root, &filter, || false).unwrap();
+        assert_eq!((stats.files, stats.dirs, stats.bytes), (2, 1, 4));
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn max_size_does_not_select_symlinks() {
+        let root = create_test_dir();
+        let target = root.join("small.txt");
+        fs::write(&target, b"ab").unwrap();
+        let link = root.join("link.txt");
+        #[cfg(windows)]
+        std::os::windows::fs::symlink_file(&target, &link).unwrap();
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(&target, &link).unwrap();
+
+        let filter = crate::filter::FilterConfig {
+            max_size: Some(100),
+            ..Default::default()
+        };
+        let mut selected = Vec::new();
+        let remove_root = visit_selected(
+            &root,
+            &filter,
+            false,
+            || false,
+            |entry| {
+                selected.push(entry.path);
+                Ok(())
+            },
+        )
+        .unwrap();
+        assert!(!remove_root);
+        assert_eq!(selected, [target]);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn scan_plan_apply_filter_uses_cached_mtime_and_max_size() {
+        use std::time::{Duration, SystemTime};
+
+        let base = PathBuf::from("virtual_root");
+        let cutoff = SystemTime::UNIX_EPOCH + Duration::from_secs(1_000);
+        let plan = ScanPlan {
+            files_and_links: vec![
+                ScannedEntry {
+                    path: base.join("match.txt"),
+                    kind: EntryKind::File,
+                    file_size: Some(8),
+                    modified_time: Some(cutoff + Duration::from_secs(10)),
+                },
+                ScannedEntry {
+                    path: base.join("too_big.txt"),
+                    kind: EntryKind::File,
+                    file_size: Some(32),
+                    modified_time: Some(cutoff + Duration::from_secs(10)),
+                },
+                ScannedEntry {
+                    path: base.join("too_old.txt"),
+                    kind: EntryKind::File,
+                    file_size: Some(8),
+                    modified_time: Some(cutoff - Duration::from_secs(10)),
+                },
+                ScannedEntry {
+                    path: base.join("link.txt"),
+                    kind: EntryKind::Symlink,
+                    file_size: Some(0),
+                    modified_time: Some(cutoff + Duration::from_secs(10)),
+                },
+            ],
+            dirs_by_depth: Vec::new(),
+            stats: ScanStats {
+                files: 3,
+                dirs: 0,
+                symlinks: 1,
+            },
+        };
+        let filter = crate::filter::FilterConfig {
+            max_size: Some(16),
+            newer_than: Some(cutoff),
+            ..Default::default()
+        };
+        let filtered = plan.apply_filter(&base, &filter);
+        assert_eq!(filtered.stats.files, 1);
+        assert_eq!(filtered.stats.symlinks, 0);
+        assert_eq!(filtered.files_and_links.len(), 1);
+        assert_eq!(filtered.files_and_links[0].path, base.join("match.txt"));
     }
 }

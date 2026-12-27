@@ -33,7 +33,15 @@ pub fn reject_overlapping_roots(paths: &[PathBuf]) -> std::io::Result<()> {
     }
     let mut roots = paths
         .iter()
-        .map(std::path::absolute)
+        .map(|path| {
+            let path = std::path::absolute(path)?;
+            // Comparison only: Windows names differing in case are one entry.
+            Ok(if cfg!(windows) {
+                PathBuf::from(path.to_string_lossy().to_lowercase())
+            } else {
+                path
+            })
+        })
         .collect::<std::io::Result<Vec<_>>>()?;
     // Path ordering compares components, so a prefix precedes its descendants.
     roots.sort_unstable();
@@ -103,6 +111,14 @@ mod tests {
             assert!(reject_overlapping_roots(&names.map(PathBuf::from)).is_err());
         }
         assert!(reject_overlapping_roots(&["a/b", "a/bb", "a/c"].map(PathBuf::from)).is_ok());
+        assert_eq!(
+            reject_overlapping_roots(&["Work", "wORK/sub"].map(PathBuf::from)).is_err(),
+            cfg!(windows)
+        );
+        assert_eq!(
+            reject_overlapping_roots(&["Папка", "папка/b"].map(PathBuf::from)).is_err(),
+            cfg!(windows)
+        );
     }
 
     #[test]

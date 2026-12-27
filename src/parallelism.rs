@@ -4,6 +4,8 @@
 //! `--threads` always wins, while the profile controls automatic defaults,
 //! queue pressure and cooperative yielding.
 
+use crate::process_priority::PowerSource;
+
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum Impact {
     Low,
@@ -30,7 +32,7 @@ impl Impact {
             // reserve capacity for Explorer, input and other applications.
             Self::Low => (logical / 2).clamp(1, 2),
             Self::Balanced => logical.saturating_sub(1).clamp(1, 4),
-            Self::Fast => logical.min(8),
+            Self::Fast => logical.min(16),
         }
     }
 
@@ -146,6 +148,28 @@ pub fn yield_between_batches(impact: Impact) {
     }
 }
 
+#[inline]
+pub fn effective_impact_for_power(
+    configured: Impact,
+    auto_yield_on_battery: bool,
+    power: PowerSource,
+) -> Impact {
+    if auto_yield_on_battery && power == PowerSource::Battery && configured == Impact::Balanced {
+        Impact::Low
+    } else {
+        configured
+    }
+}
+
+#[inline]
+pub fn effective_impact(configured: Impact, auto_yield_on_battery: bool) -> Impact {
+    effective_impact_for_power(
+        configured,
+        auto_yield_on_battery,
+        crate::process_priority::system_power_source(),
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -175,8 +199,57 @@ mod tests {
     fn profiles_are_bounded_and_distinct() {
         assert!(Impact::Low.automatic_workers(32) <= 3);
         assert!(Impact::Balanced.automatic_workers(32) <= 4);
-        assert!(Impact::Fast.automatic_workers(32) <= 8);
+        assert!(Impact::Fast.automatic_workers(32) <= 16);
         assert_eq!(queue_capacity_for(1, Impact::Low), 64);
         assert_eq!(queue_capacity_for(1, Impact::Fast), 256);
+    }
+
+    #[test]
+    fn effective_impact_for_power_covers_all_combinations() {
+        let cases = [
+            // auto_yield_on_battery = false: never changes configured impact
+            (Impact::Low, false, PowerSource::Ac, Impact::Low),
+            (Impact::Low, false, PowerSource::Battery, Impact::Low),
+            (Impact::Low, false, PowerSource::Unknown, Impact::Low),
+            (Impact::Balanced, false, PowerSource::Ac, Impact::Balanced),
+            (
+                Impact::Balanced,
+                false,
+                PowerSource::Battery,
+                Impact::Balanced,
+            ),
+            (
+                Impact::Balanced,
+                false,
+                PowerSource::Unknown,
+                Impact::Balanced,
+            ),
+            (Impact::Fast, false, PowerSource::Ac, Impact::Fast),
+            (Impact::Fast, false, PowerSource::Battery, Impact::Fast),
+            (Impact::Fast, false, PowerSource::Unknown, Impact::Fast),
+            // auto_yield_on_battery = true: only shifts Balanced -> Low on Battery
+            (Impact::Low, true, PowerSource::Ac, Impact::Low),
+            (Impact::Low, true, PowerSource::Battery, Impact::Low),
+            (Impact::Low, true, PowerSource::Unknown, Impact::Low),
+            (Impact::Balanced, true, PowerSource::Ac, Impact::Balanced),
+            (Impact::Balanced, true, PowerSource::Battery, Impact::Low),
+            (
+                Impact::Balanced,
+                true,
+                PowerSource::Unknown,
+                Impact::Balanced,
+            ),
+            (Impact::Fast, true, PowerSource::Ac, Impact::Fast),
+            (Impact::Fast, true, PowerSource::Battery, Impact::Fast),
+            (Impact::Fast, true, PowerSource::Unknown, Impact::Fast),
+        ];
+
+        for (configured, auto_yield, power, expected) in cases {
+            assert_eq!(
+                effective_impact_for_power(configured, auto_yield, power),
+                expected,
+                "configured={configured:?}, auto_yield={auto_yield}, power={power:?}"
+            );
+        }
     }
 }

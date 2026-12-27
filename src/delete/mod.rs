@@ -37,14 +37,18 @@ mod tests;
 
 pub use bulk::{
     delete_file_roots_bulk, delete_file_roots_bulk_with_impact, delete_partitioned_dirs_bulk,
-    delete_partitioned_dirs_bulk_with_progress, delete_partitioned_files_bulk,
-    delete_partitioned_files_bulk_with_progress, delete_roots_bulk, partition_roots,
+    delete_partitioned_dirs_bulk_with_progress, delete_partitioned_dirs_bulk_with_shred_passes,
+    delete_partitioned_files_bulk, delete_partitioned_files_bulk_with_progress,
+    delete_partitioned_files_bulk_with_shred_passes, delete_roots_bulk, partition_roots,
     partition_roots_no_size, BulkDeleteSummary, FileRoot, RootKind, RootPartition,
 };
 #[cfg(test)]
 pub use directory::delete_directory;
 use directory::delete_directory_inner;
-pub use preview::{preview_only_empty, preview_path};
+pub use preview::{
+    check_refusal, preview_only_empty, preview_path, preview_path_detailed, preview_paths,
+    preview_recycle, PreviewError, PreviewMode, PreviewReport, RefusedPath,
+};
 pub use report::FailureCodes;
 pub use retry::{
     delete_symlink, remove_dir_with_retry, remove_file_with_retry, remove_file_with_retry_impact,
@@ -72,7 +76,6 @@ pub(crate) fn is_injected_failure(path: &Path) -> bool {
 // DeleteOptions builder
 // ---------------------------------------------------------------------------
 
-#[derive(Default)]
 pub struct DeleteOptions {
     pub threads: Option<usize>,
     pub impact: crate::parallelism::Impact,
@@ -82,8 +85,33 @@ pub struct DeleteOptions {
     pub allow_dangerous: bool,
     pub filter: FilterConfig,
     pub shred: bool,
+    pub shred_passes: usize,
     pub only_empty: bool,
     pub recycle: bool,
+    pub contents_only: bool,
+    pub prune_empty: bool,
+    pub instant_vacate: bool,
+}
+
+impl Default for DeleteOptions {
+    fn default() -> Self {
+        Self {
+            threads: None,
+            impact: crate::parallelism::Impact::default(),
+            silent: false,
+            bar: None,
+            progress: None,
+            allow_dangerous: false,
+            filter: FilterConfig::default(),
+            shred: false,
+            shred_passes: crate::shred::DEFAULT_SHRED_PASSES,
+            only_empty: false,
+            recycle: false,
+            contents_only: false,
+            prune_empty: false,
+            instant_vacate: false,
+        }
+    }
 }
 
 impl DeleteOptions {
@@ -119,12 +147,28 @@ impl DeleteOptions {
         self.shred = true;
         self
     }
+    pub fn with_shred_passes(mut self, passes: usize) -> Self {
+        self.shred_passes = crate::shred::clamp_shred_passes(passes);
+        self
+    }
     pub fn only_empty(mut self) -> Self {
         self.only_empty = true;
         self
     }
     pub fn recycle(mut self) -> Self {
         self.recycle = true;
+        self
+    }
+    pub fn contents_only(mut self) -> Self {
+        self.contents_only = true;
+        self
+    }
+    pub fn prune_empty(mut self) -> Self {
+        self.prune_empty = true;
+        self
+    }
+    pub fn instant_vacate(mut self) -> Self {
+        self.instant_vacate = true;
         self
     }
 }
@@ -219,10 +263,22 @@ pub fn delete_path_outcome(path: &Path, opts: DeleteOptions) -> io::Result<Delet
             "Recycle Bin mode cannot be combined with filters, --shred or --only-empty",
         ));
     }
+    if opts.recycle && opts.contents_only {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "Recycle Bin mode cannot be combined with --contents-only",
+        ));
+    }
     if opts.only_empty && !opts.filter.is_empty() {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
             "--only-empty cannot be combined with filters",
+        ));
+    }
+    if opts.only_empty && opts.contents_only {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "--only-empty cannot be combined with --contents-only",
         ));
     }
     #[cfg(not(windows))]
@@ -268,6 +324,15 @@ fn delete_path_inner(path: &Path, mut opts: DeleteOptions) -> io::Result<DeleteO
     };
     #[cfg(not(windows))]
     let is_link = metadata.file_type().is_symlink();
+    if opts.contents_only && (is_link || !metadata.is_dir()) {
+        if !opts.silent {
+            eprintln!(
+                "Skipping non-directory (--contents-only): {}",
+                path.display()
+            );
+        }
+        return Ok(DeleteOutcome::Skipped);
+    }
     if is_link {
         if opts.only_empty || !link_matches(path, &metadata, &opts.filter) {
             return Ok(DeleteOutcome::Skipped);
@@ -316,12 +381,16 @@ fn delete_path_inner(path: &Path, mut opts: DeleteOptions) -> io::Result<DeleteO
         };
         delete_directory_inner(
             path,
+            target.canonical.as_deref(),
             opts.threads,
             opts.silent,
             opts.bar,
             opts.progress,
             &opts.filter,
             opts.shred,
+            crate::shred::clamp_shred_passes(opts.shred_passes),
+            opts.contents_only,
+            opts.prune_empty,
             opts.impact,
         )?;
         Ok(
@@ -353,7 +422,7 @@ fn delete_path_inner(path: &Path, mut opts: DeleteOptions) -> io::Result<DeleteO
             }
         }
         if opts.shred {
-            crate::shred::shred_file(path, 3)
+            crate::shred::shred_file(path, crate::shred::clamp_shred_passes(opts.shred_passes))
         } else {
             remove_file_with_retry_impact(path, opts.impact)
         }
@@ -368,11 +437,12 @@ fn delete_path_inner(path: &Path, mut opts: DeleteOptions) -> io::Result<DeleteO
 
 fn link_matches(path: &Path, metadata: &std::fs::Metadata, filter: &FilterConfig) -> bool {
     filter.is_empty()
-        || filter.matches_relative(
-            path,
-            path.parent().unwrap_or_else(|| Path::new("")),
-            false,
-            None,
-            metadata.modified().ok(),
-        )
+        || filter.min_size.is_none()
+            && filter.matches_relative(
+                path,
+                path.parent().unwrap_or_else(|| Path::new("")),
+                false,
+                None,
+                metadata.modified().ok(),
+            )
 }

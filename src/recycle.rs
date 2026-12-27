@@ -256,21 +256,87 @@ struct Outcome {
     error: Option<io::Error>,
 }
 
+/// Case-folded UTF-16 key for Windows path matching. Preserves unpaired
+/// surrogates verbatim so distinct malformed names never collide.
+fn fold_path_key(path: &Path) -> Vec<u16> {
+    let mut key = Vec::new();
+    for item in char::decode_utf16(path.as_os_str().encode_wide()) {
+        match item {
+            Ok('/') => key.push(b'\\' as u16),
+            Ok(ch) => {
+                for lc in ch.to_lowercase() {
+                    let mut buf = [0u16; 2];
+                    key.extend_from_slice(lc.encode_utf16(&mut buf));
+                }
+            }
+            Err(unpaired) => key.push(unpaired.unpaired_surrogate()),
+        }
+    }
+    // Strip verbatim `\\?\` prefix for drive-letter paths (e.g. `\\?\C:\a` vs `C:\a`).
+    const VERBATIM: [u16; 4] = [b'\\' as u16, b'\\' as u16, b'?' as u16, b'\\' as u16];
+    if key.len() >= 6 && key.starts_with(&VERBATIM) && key[5] == b':' as u16 {
+        key.drain(..4);
+    }
+    // Match `Path` equality for non-root trailing separators (e.g. `C:\a\` vs `C:\a`).
+    while key.len() > 1 && key.last() == Some(&(b'\\' as u16)) {
+        let prev = key[key.len() - 2];
+        if prev == b':' as u16 || prev == b'\\' as u16 {
+            break;
+        }
+        key.pop();
+    }
+    key
+}
+
 struct SinkState<'a> {
-    roots: &'a [PathBuf],
+    roots: std::collections::HashMap<&'a Path, usize>,
+    /// Case-insensitive fallback for Windows shell paths that differ only in
+    /// drive or folder casing. `None` marks a case collision between two
+    /// distinct requested roots (e.g. on a case-sensitive volume) so they are
+    /// never folded together.
+    folded_roots: std::collections::HashMap<Vec<u16>, Option<usize>>,
     outcomes: RefCell<Vec<Outcome>>,
     progress: Option<&'a (dyn Fn(u64, u64) + Sync)>,
 }
 
-impl SinkState<'_> {
+impl<'a> SinkState<'a> {
+    fn new(paths: &'a [PathBuf], progress: Option<&'a (dyn Fn(u64, u64) + Sync)>) -> Self {
+        let mut roots = std::collections::HashMap::with_capacity(paths.len());
+        let mut folded_roots: std::collections::HashMap<Vec<u16>, Option<usize>> =
+            std::collections::HashMap::with_capacity(paths.len());
+        for (index, path) in paths.iter().enumerate() {
+            if let std::collections::hash_map::Entry::Vacant(entry) = roots.entry(path.as_path()) {
+                entry.insert(index);
+                folded_roots
+                    .entry(fold_path_key(path))
+                    .and_modify(|slot| *slot = None)
+                    .or_insert(Some(index));
+            }
+        }
+        Self {
+            roots,
+            folded_roots,
+            outcomes: RefCell::new(paths.iter().map(|_| Outcome::default()).collect()),
+            progress,
+        }
+    }
+
     // A descendant can report a failure but cannot confirm its parent.
-    // Never fold distinct native names together on case-sensitive volumes.
+    // Try exact native spelling first so distinct names on case-sensitive
+    // volumes stay separate, then fall back to case-insensitive matching when
+    // the shell returns a different drive/folder casing (e.g. `c:\Temp\Foo`
+    // vs `C:\temp\foo`).
     fn root_of(&self, path: &Path) -> Option<(usize, bool)> {
         path.ancestors().find_map(|ancestor| {
-            self.roots
-                .iter()
-                .position(|root| root == ancestor)
-                .map(|index| (index, ancestor == path))
+            let exact = ancestor == path;
+            if let Some(&index) = self.roots.get(ancestor) {
+                return Some((index, exact));
+            }
+            self.folded_roots
+                .get(&fold_path_key(ancestor))
+                .copied()
+                .flatten()
+                .map(|index| (index, exact))
         })
     }
 
@@ -432,6 +498,8 @@ unsafe extern "system" fn sink_pre_delete(this: Ptr, flags: u32, item: Ptr) -> H
     let root = item_path(item)
         .and_then(|path| state.root_of(&path))
         .map(|(index, _)| index);
+    // Blocks only the dedicated operation thread, between two items.
+    crate::stop::wait_if_paused();
     if crate::stop::is_stop_requested() {
         if let Some(index) = root {
             state.fail(index, cancelled());
@@ -589,11 +657,7 @@ fn run_operation(
     paths: &[PathBuf],
     progress: Option<&(dyn Fn(u64, u64) + Sync)>,
 ) -> io::Result<Vec<(usize, io::Error)>> {
-    let state = SinkState {
-        roots: paths,
-        outcomes: RefCell::new(paths.iter().map(|_| Outcome::default()).collect()),
-        progress,
-    };
+    let state = SinkState::new(paths, progress);
     let mut sink = Sink {
         vtbl: &SINK_VTBL,
         refs: AtomicU32::new(1),
@@ -698,11 +762,7 @@ mod tests {
     #[test]
     fn mock_shell_unit_move_still_requires_a_new_item() {
         let roots = [PathBuf::from("a"), PathBuf::from("b")];
-        let state = SinkState {
-            roots: &roots,
-            outcomes: RefCell::new(roots.iter().map(|_| Outcome::default()).collect()),
-            progress: None,
-        };
+        let state = SinkState::new(&roots, None);
         state.record(&roots[0], COPYENGINE_S_DONT_PROCESS_CHILDREN, true);
         state.record(&roots[1], COPYENGINE_S_DONT_PROCESS_CHILDREN, false);
         let outcomes = state.outcomes.borrow();
@@ -717,11 +777,7 @@ mod tests {
             PathBuf::from(r"C:\a\b"),
             PathBuf::from(OsString::from_wide(&[0xd800])),
         ];
-        let state = SinkState {
-            roots: &roots,
-            outcomes: RefCell::new(roots.iter().map(|_| Outcome::default()).collect()),
-            progress: None,
-        };
+        let state = SinkState::new(&roots, None);
         state.record(&roots[1].join("leaf"), S_OK, true);
         state.record(Path::new(&OsString::from_wide(&[0xd801])), S_OK, true);
         assert!(state.outcomes.borrow().iter().all(|o| !o.recycled));
@@ -731,6 +787,57 @@ mod tests {
         let outcomes = state.outcomes.borrow();
         assert!(outcomes[1].recycled && outcomes[1].error.is_none());
         assert!(outcomes[0].error.is_some() && outcomes[2].error.is_some());
+    }
+
+    #[test]
+    fn mock_shell_matches_case_mismatched_paths() {
+        let roots = [
+            PathBuf::from(r"c:\Temp\Foo.txt"),
+            PathBuf::from(r"C:\Users\Тест\Dir"),
+            PathBuf::from(r"\\?\c:\Long\Sub\Item.bin"),
+        ];
+        let state = SinkState::new(&roots, None);
+
+        // Drive letter and folder/file casing differ from requested spelling.
+        state.record(Path::new(r"C:\temp\foo.txt"), S_OK, true);
+        // Descendant with different Unicode casing must not confirm its parent,
+        // but a descendant failure must still be attributed to its parent.
+        state.record(Path::new(r"c:\users\тест\dir\child.txt"), S_OK, true);
+        assert!(!state.outcomes.borrow()[1].recycled);
+        state.record(Path::new(r"c:\users\тест\dir\child.txt"), E_ABORT, false);
+        // Shell returns non-verbatim path with different casing for a `\\?\` root.
+        state.record(
+            Path::new(r"C:\long\SUB\item.bin"),
+            COPYENGINE_S_DONT_PROCESS_CHILDREN,
+            true,
+        );
+
+        let outcomes = state.outcomes.borrow();
+        assert!(outcomes[0].recycled && outcomes[0].error.is_none());
+        assert!(!outcomes[1].recycled && outcomes[1].error.is_some());
+        assert!(outcomes[2].recycled && outcomes[2].error.is_none());
+    }
+
+    #[test]
+    fn mock_shell_preserves_distinct_case_sensitive_roots() {
+        let roots = [PathBuf::from(r"C:\vol\Foo"), PathBuf::from(r"C:\vol\foo")];
+        let state = SinkState::new(&roots, None);
+
+        // Ambiguous third casing must not match either root when both exist.
+        state.record(Path::new(r"C:\vol\FOO"), S_OK, true);
+        assert!(state.outcomes.borrow().iter().all(|o| !o.recycled));
+
+        // Exact matches still confirm their respective roots independently.
+        state.record(Path::new(r"C:\vol\Foo"), S_OK, true);
+        {
+            let outcomes = state.outcomes.borrow();
+            assert!(outcomes[0].recycled && outcomes[0].error.is_none());
+            assert!(!outcomes[1].recycled && outcomes[1].error.is_none());
+        }
+        state.record(Path::new(r"C:\vol\foo"), S_OK, true);
+        let outcomes = state.outcomes.borrow();
+        assert!(outcomes[0].recycled && outcomes[0].error.is_none());
+        assert!(outcomes[1].recycled && outcomes[1].error.is_none());
     }
 
     fn temp_dir() -> PathBuf {
