@@ -156,6 +156,30 @@ pub fn journal_path() -> PathBuf {
     data_dir().join("journal.log")
 }
 
+/// Remove the active and rotated journal files.
+pub fn clear() -> io::Result<()> {
+    clear_at(&journal_path())
+}
+
+/// Testable core of [`clear`].
+pub fn clear_at(path: &Path) -> io::Result<()> {
+    let _guard = JOURNAL_MUTEX
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let rotated = path.with_file_name("journal.1.log");
+    for candidate in [path, rotated.as_path()] {
+        match fs::symlink_metadata(candidate) {
+            Ok(meta) if meta.is_file() && !meta.file_type().is_symlink() => {
+                fs::remove_file(candidate)?;
+            }
+            Ok(_) => {}
+            Err(err) if err.kind() == io::ErrorKind::NotFound => {}
+            Err(err) => return Err(err),
+        }
+    }
+    Ok(())
+}
+
 /// Journaling can be disabled globally with the `ZAP_NO_JOURNAL` env var
 /// (any non-empty value) in addition to the per-run `--no-journal` flag.
 pub fn is_disabled_by_env() -> bool {

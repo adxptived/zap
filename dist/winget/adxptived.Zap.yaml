@@ -9,7 +9,7 @@ PublisherSupportUrl: https://github.com/adxptived/zap/issues
 PackageName: Zap
 PackageUrl: https://github.com/adxptived/zap
 License: Apache-2.0
-LicenseUrl: https://github.com/adxptived/zap/blob/main/LICENSE.txt
+LicenseUrl: https://github.com/adxptived/zap/blob/master/LICENSE.txt
 ShortDescription: Fast, safe Windows directory deletion CLI, GUI, and Explorer integration.
 Tags:
   - cli

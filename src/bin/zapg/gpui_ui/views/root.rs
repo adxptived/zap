@@ -59,23 +59,20 @@ fn parse_semver(tag: &str) -> Option<(u64, u64, u64)> {
     Some((major, minor, patch))
 }
 
-fn extract_json_string(body: &str, key: &str) -> Option<String> {
-    let needle = format!("\"{key}\"");
-    let after_key = body.split_once(&needle)?.1;
-    let after_colon = after_key.trim_start().strip_prefix(':')?.trim_start();
-    let rest = after_colon.strip_prefix('"')?;
-    let mut out = String::new();
-    let mut escaped = false;
-    for ch in rest.chars() {
-        if escaped {
-            out.push(ch);
-            escaped = false;
-        } else if ch == '\\' {
-            escaped = true;
-        } else if ch == '"' {
-            return Some(out);
-        } else {
-            out.push(ch);
+fn extract_release_tag_from_headers(headers: &str) -> Option<(String, String)> {
+    for line in headers.lines() {
+        let Some((name, value)) = line.split_once(':') else {
+            continue;
+        };
+        if !name.trim().eq_ignore_ascii_case("location") {
+            continue;
+        }
+        let url = value.trim();
+        if let Some((_, tag)) = url.rsplit_once("/tag/") {
+            let tag = tag.trim().trim_end_matches('/');
+            if !tag.is_empty() {
+                return Some((tag.to_owned(), url.to_owned()));
+            }
         }
     }
     None
@@ -85,16 +82,16 @@ fn fetch_latest_github_release() -> UpdateCheckState {
     use std::os::windows::process::CommandExt;
     const CREATE_NO_WINDOW: u32 = 0x0800_0000;
     let current = env!("CARGO_PKG_VERSION").to_owned();
+    // Use GitHub's web redirect (/releases/latest -> /releases/tag/vX.Y.Z)
+    // instead of api.github.com so VPN/shared IPs never hit the 60/hr API rate limit.
     let output = std::process::Command::new("curl.exe")
         .args([
-            "-fsSL",
+            "-sSI",
             "--max-time",
             "6",
             "-H",
-            "Accept: application/vnd.github+json",
-            "-H",
             "User-Agent: Zap-Updater",
-            "https://api.github.com/repos/adxptived/zap/releases/latest",
+            "https://github.com/adxptived/zap/releases/latest",
         ])
         .creation_flags(CREATE_NO_WINDOW)
         .output();
@@ -104,15 +101,20 @@ fn fetch_latest_github_release() -> UpdateCheckState {
     if !out.status.success() {
         return UpdateCheckState::Failed(format!("HTTP error ({})", out.status));
     }
-    let Ok(body) = std::str::from_utf8(&out.stdout) else {
+    let Ok(headers) = std::str::from_utf8(&out.stdout) else {
         return UpdateCheckState::Failed("invalid UTF-8".to_owned());
     };
-    let Some(tag) = extract_json_string(body, "tag_name") else {
-        return UpdateCheckState::Failed("missing tag_name".to_owned());
+    let Some((tag, url)) = extract_release_tag_from_headers(headers) else {
+        // No published release yet or no redirect target: treat as up to date.
+        if headers.contains(" 200 ") || headers.contains(" 404 ") {
+            return UpdateCheckState::UpToDate {
+                latest: current.clone(),
+                current,
+            };
+        }
+        return UpdateCheckState::Failed("missing redirect".to_owned());
     };
     let latest = tag.trim().trim_start_matches(['v', 'V']).to_owned();
-    let url = extract_json_string(body, "html_url")
-        .unwrap_or_else(|| "https://github.com/adxptived/zap/releases/latest".to_owned());
     match (parse_semver(&current), parse_semver(&latest)) {
         (Some(cur), Some(lat)) if lat > cur => UpdateCheckState::Available { latest, url },
         _ => UpdateCheckState::UpToDate { current, latest },
@@ -152,6 +154,7 @@ pub struct ZapRootView {
     pub filters_expanded: bool,
     pub timings_expanded: bool,
     pub journal_scroll: ScrollHandle,
+    pub journal_expanded: std::collections::HashSet<usize>,
     pub sweep_scroll: ScrollHandle,
     pub update_state: UpdateCheckState,
     update_rx: Option<std::sync::mpsc::Receiver<UpdateCheckState>>,
@@ -247,6 +250,7 @@ impl ZapRootView {
             filters_expanded: false,
             timings_expanded: false,
             journal_scroll: ScrollHandle::new(),
+            journal_expanded: std::collections::HashSet::new(),
             sweep_scroll: ScrollHandle::new(),
             update_state: UpdateCheckState::Idle,
             update_rx: None,

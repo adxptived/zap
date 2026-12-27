@@ -1,8 +1,8 @@
 blank_issues_enabled: false
 contact_links:
   - name: Benchmarks & Performance
-    url: https://github.com/adxptived/zap/blob/main/docs/BENCHMARKS.md
+    url: https://github.com/adxptived/zap/blob/master/docs/BENCHMARKS.md
     about: View methodology, Windows benchmark tables, and reproducible scripts
   - name: Security & Safety Model
-    url: https://github.com/adxptived/zap/blob/main/README.md#safety
+    url: https://github.com/adxptived/zap/blob/master/README.md#safety
     about: Review Zap's protected-path, symlink/junction, and confirmation guarantees

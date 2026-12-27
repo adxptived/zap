@@ -1587,7 +1587,7 @@ impl ZapRootView {
                             .compact(true)
                             .on_click(cx.listener(|_, _, _, cx| {
                                 cx.open_url(
-                                    "https://github.com/adxptived/zap/blob/main/docs/BENCHMARKS.md",
+                                    "https://github.com/adxptived/zap/blob/master/docs/BENCHMARKS.md",
                                 );
                             })),
                     )

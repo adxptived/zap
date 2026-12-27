@@ -14,34 +14,34 @@ pub struct Surface {
     pub positive: u32,
 }
 pub const DARK: Surface = Surface {
-    base: 0x0E1015,
-    card: 0x161A22,
-    hover: 0x202632,
-    selected: 0x2A3242,
-    text: 0xF2F5FA,
-    secondary: 0xBDC6D6,
-    muted: 0x9BA6BA,
-    danger: 0xFFACA0,
-    warning: 0x321D1D,
-    success: 0x9EC5E8,
-    positive: 0x1B2938,
+    base: 0x0B0D12,
+    card: 0x131720,
+    hover: 0x1C2230,
+    selected: 0x242D40,
+    text: 0xF4F6FA,
+    secondary: 0xB8C2D4,
+    muted: 0x94A0B8,
+    danger: 0xFF9E92,
+    warning: 0x2F171A,
+    success: 0x7EC4FF,
+    positive: 0x13263D,
 };
 pub const LIGHT: Surface = Surface {
-    base: 0xEEF1F6,
+    base: 0xF1F4F9,
     card: 0xFFFFFF,
-    hover: 0xE5EAF2,
-    selected: 0xDCE3EE,
-    text: 0x111520,
-    secondary: 0x465063,
-    muted: 0x4E586B,
-    danger: 0x9E261B,
-    warning: 0xFDECE9,
-    success: 0x1D4E89,
-    positive: 0xE3ECF7,
+    hover: 0xE6ECF5,
+    selected: 0xDCE5F2,
+    text: 0x0F141F,
+    secondary: 0x424D61,
+    muted: 0x4E5A70,
+    danger: 0xA82319,
+    warning: 0xFDECEB,
+    success: 0x1B52A6,
+    positive: 0xE3EEFD,
 };
-/// Brushed chrome-silver to cool steel-blue gradient matching the Zap lightning icon.
-pub const LAVENDER: [u32; 2] = [0xC8D6E8, 0x9BB4D4];
-pub const LAVENDER_TEXT: u32 = 0x0D1016;
+/// Luminous cobalt-blue gradient with crisp white foreground (WCAG AA >= 4.9).
+pub const LAVENDER: [u32; 2] = [0x2D6AE0, 0x1D54C4];
+pub const LAVENDER_TEXT: u32 = 0xFFFFFF;
 // The supplied reference swatch is a comparison point, not the default
 // button fill. Secondary actions use the current appearance's surface.
 #[cfg(test)]

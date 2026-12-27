@@ -5,7 +5,7 @@ import subprocess
 from pathlib import Path
 
 
-ROOT = Path(__file__).resolve().parent
+ROOT = Path(__file__).resolve().parent.parent
 CARGO_TOML = ROOT / "Cargo.toml"
 INSTALLER = ROOT / "dist" / "output" / "Zap-Setup.exe"
 PORTABLE = INSTALLER.with_name("Zap-Portable.zip")
@@ -98,7 +98,7 @@ def main():
             "-ExecutionPolicy",
             "Bypass",
             "-File",
-            str(ROOT / "rebuild.ps1"),
+            str(ROOT / "scripts" / "rebuild.ps1"),
             "-Full",
         ]
     )
