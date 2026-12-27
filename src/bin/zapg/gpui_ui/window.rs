@@ -7,9 +7,9 @@ use gpui::{
 
 use super::theme::Theme;
 
-pub const INITIAL_WIDTH: f32 = 530.0;
-pub const INITIAL_HEIGHT: f32 = 680.0;
-pub const MIN_WIDTH: f32 = 530.0;
+pub const INITIAL_WIDTH: f32 = 620.0;
+pub const INITIAL_HEIGHT: f32 = 720.0;
+pub const MIN_WIDTH: f32 = 560.0;
 pub const MIN_HEIGHT: f32 = 600.0;
 
 pub fn window_options(cx: &mut App) -> WindowOptions {
@@ -29,7 +29,7 @@ pub fn window_options(cx: &mut App) -> WindowOptions {
 pub fn render_titlebar(theme: &Theme) -> impl IntoElement {
     div()
         .id("titlebar")
-        .h(px(36.))
+        .h(px(38.))
         .w_full()
         .flex()
         .items_center()
@@ -39,7 +39,7 @@ pub fn render_titlebar(theme: &Theme) -> impl IntoElement {
         .child(
             div()
                 .id("titlebar-drag")
-                .pl_3()
+                .pl_4()
                 .window_control_area(WindowControlArea::Drag)
                 .flex_1()
                 .h_full()
@@ -48,17 +48,19 @@ pub fn render_titlebar(theme: &Theme) -> impl IntoElement {
                 .gap_2()
                 .child(
                     div()
-                        .size(px(20.))
+                        .size(px(22.))
                         .rounded(px(6.))
-                        .bg(theme.accent_bg)
+                        .bg(theme.bg_surface)
+                        .border_1()
+                        .border_color(theme.border_strong)
                         .flex()
                         .items_center()
                         .justify_center()
                         .child(
                             svg()
                                 .path("icons/zap.svg")
-                                .size(px(14.))
-                                .text_color(theme.accent_fg),
+                                .size(px(13.))
+                                .text_color(theme.accent_bg),
                         ),
                 )
                 .child(
@@ -67,6 +69,19 @@ pub fn render_titlebar(theme: &Theme) -> impl IntoElement {
                         .font_weight(gpui::FontWeight::SEMIBOLD)
                         .text_color(theme.text_primary)
                         .child("Zap"),
+                )
+                .child(
+                    div()
+                        .px(px(6.))
+                        .py(px(1.))
+                        .rounded(px(5.))
+                        .bg(theme.bg_surface)
+                        .border_1()
+                        .border_color(theme.border_subtle)
+                        .text_size(px(10.5))
+                        .font_family(theme.font_mono.clone())
+                        .text_color(theme.text_muted)
+                        .child(concat!("v", env!("CARGO_PKG_VERSION"))),
                 ),
         )
         .child(

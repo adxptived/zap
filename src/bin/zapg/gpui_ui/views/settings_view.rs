@@ -1,22 +1,25 @@
 use gpui::{div, prelude::*, px, AnyElement, ClipboardItem, Context, SharedString};
 use zap::{
     parallelism::{self, Impact},
-    settings::{DefaultMode, Language, MenuLayout, MenuPreset, ThemePreference},
+    settings::{DefaultMode, Language, MenuLayout, MenuPreset, SettingsPreset, ThemePreference},
 };
 
-use crate::app::Screen;
 use crate::gpui_ui::components::{
     Button, ButtonVariant, KbdBadge, SegmentedControl, Select, SettingRow, Stepper, Switch,
 };
 use crate::gpui_ui::theme::Theme;
-use crate::gpui_ui::views::root::{OpenSelect, ZapRootView};
+use crate::gpui_ui::views::root::{OpenSelect, UpdateCheckState, ZapRootView};
 use crate::i18n::{self, impact_label, language_label, mode_label};
 
 fn section_card(theme: &Theme, title: &'static str, rows: Vec<AnyElement>) -> AnyElement {
     let mut card = div()
         .w_full()
-        .border_t_1()
+        .rounded(px(14.))
+        .bg(theme.bg_surface)
+        .border_1()
         .border_color(theme.border_subtle)
+        .px_4()
+        .py_1()
         .flex()
         .flex_col();
 
@@ -37,10 +40,11 @@ fn section_card(theme: &Theme, title: &'static str, rows: Vec<AnyElement>) -> An
         .gap(px(6.))
         .child(
             div()
-                .text_size(px(14.))
-                .line_height(px(20.))
+                .px_1()
+                .text_size(px(12.))
+                .line_height(px(16.))
                 .font_weight(gpui::FontWeight::SEMIBOLD)
-                .text_color(theme.text_primary)
+                .text_color(theme.text_muted)
                 .child(title),
         )
         .child(card)
@@ -105,6 +109,106 @@ impl ZapRootView {
             7 => 2,
             _ => 1,
         };
+
+        let active_settings_preset = SettingsPreset::detect(draft);
+        let settings_preset_btn =
+            |preset: SettingsPreset, id: &'static str, label: &'static str| {
+                let is_active = active_settings_preset == Some(preset);
+                Button::new(id, label)
+                    .variant(if is_active {
+                        ButtonVariant::Primary
+                    } else {
+                        ButtonVariant::Secondary
+                    })
+                    .compact(true)
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        preset.apply(&mut this.app.settings_draft);
+                        this.save_setting(false);
+                        cx.notify();
+                    }))
+            };
+        let profile_hint = match active_settings_preset {
+            Some(SettingsPreset::Auto) => self.tr(
+                "Adapts to your CPU automatically · Instant Vacate on · yields on battery.",
+                "Подстраивается под ваш процессор · Instant Vacate вкл · экономия от батареи.",
+            ),
+            Some(SettingsPreset::Fast) => self.tr(
+                "Maximum speed: up to 16 threads, normal priority, Instant Vacate on.",
+                "Максимум скорости: до 16 потоков, обычный приоритет, Instant Vacate вкл.",
+            ),
+            Some(SettingsPreset::Safe) => self.tr(
+                "Recycle Bin default, balanced load, confirmation above 1 GB / 10k items.",
+                "Корзина по умолчанию, баланс нагрузки, подтверждение свыше 1 ГБ / 10k файлов.",
+            ),
+            Some(SettingsPreset::Quiet) => self.tr(
+                "Lowest CPU and disk impact for quiet background cleanup.",
+                "Минимальная нагрузка на CPU и диск для тихой фоновой очистки.",
+            ),
+            None => self.tr(
+                "Custom combination of speed, mode, and safety settings.",
+                "Индивидуальная комбинация скорости, режима и защиты.",
+            ),
+        };
+        let settings_presets_card = section_card(
+            theme,
+            self.tr("Quick profiles", "Профили настроек"),
+            vec![div()
+                .w_full()
+                .py_2()
+                .flex()
+                .flex_col()
+                .gap_2()
+                .child(
+                    div()
+                        .w_full()
+                        .flex()
+                        .flex_wrap()
+                        .items_center()
+                        .gap_2()
+                        .child(settings_preset_btn(
+                            SettingsPreset::Auto,
+                            "spreset-auto",
+                            self.tr("Auto", "Авто"),
+                        ))
+                        .child(settings_preset_btn(
+                            SettingsPreset::Fast,
+                            "spreset-fast",
+                            self.tr("Fast", "Быстро"),
+                        ))
+                        .child(settings_preset_btn(
+                            SettingsPreset::Safe,
+                            "spreset-safe",
+                            self.tr("Safe", "Безопасно"),
+                        ))
+                        .child(settings_preset_btn(
+                            SettingsPreset::Quiet,
+                            "spreset-quiet",
+                            self.tr("Quiet", "Тихо"),
+                        ))
+                        .when(active_settings_preset.is_none(), |el| {
+                            el.child(
+                                div()
+                                    .px_2()
+                                    .py(px(4.))
+                                    .rounded(px(6.))
+                                    .bg(theme.bg_base)
+                                    .border_1()
+                                    .border_color(theme.border_strong)
+                                    .text_size(px(12.))
+                                    .text_color(theme.text_secondary)
+                                    .child(self.tr("Custom", "Свой")),
+                            )
+                        }),
+                )
+                .child(
+                    div()
+                        .text_size(px(11.5))
+                        .line_height(px(16.))
+                        .text_color(theme.text_muted)
+                        .child(profile_hint),
+                )
+                .into_any_element()],
+        );
 
         let general_card = section_card(
             theme,
@@ -192,12 +296,32 @@ impl ZapRootView {
             ],
         );
 
+        let impact_hint = match draft.impact {
+            Impact::Low => format!(
+                "{} · {thread_count} {}",
+                self.tr("Lowest CPU/disk usage", "Минимальная нагрузка на ПК"),
+                self.tr("threads", "пот.")
+            ),
+            Impact::Balanced => format!(
+                "{} · {thread_count} {}",
+                self.tr("Background priority", "Фоновый приоритет"),
+                self.tr("threads", "пот.")
+            ),
+            Impact::Fast => format!(
+                "{} · {thread_count} {}",
+                self.tr(
+                    "Maximum speed · normal priority",
+                    "Максимум скорости · обычный приоритет"
+                ),
+                self.tr("threads", "пот.")
+            ),
+        };
         let perf_card = section_card(
             theme,
-            self.tr("Performance", "Производительность"),
+            self.tr("Performance & speed", "Производительность и скорость"),
             vec![
                 SettingRow::new(
-                    self.tr("Computer load", "Нагрузка"),
+                    self.tr("Speed profile", "Профиль скорости"),
                     SegmentedControl::new("seg-impact", impact_options, impact_selected).on_select(
                         cx.listener(|this, idx, _, cx| {
                             this.app.settings_draft.impact = match *idx {
@@ -210,6 +334,7 @@ impl ZapRootView {
                         }),
                     ),
                 )
+                .description(impact_hint)
                 .into_any_element(),
                 SettingRow::new(
                     self.tr("Worker threads", "Потоки"),
@@ -549,28 +674,6 @@ impl ZapRootView {
                 )
                 .into_any_element(),
                 SettingRow::new(
-                    self.tr("Operation log", "Журнал операций"),
-                    Button::new("settings-journal", self.tr("Open", "Открыть"))
-                        .variant(ButtonVariant::Secondary)
-                        .compact(true)
-                        .on_click(cx.listener(|this, _, _, cx| {
-                            let pending = this.app.settings_status.take();
-                            this.app.open_journal(this.app.lang);
-                            if this.settings_retry_menu.is_some() {
-                                if let Some((message, failed)) = this.app.settings_status.take() {
-                                    if failed {
-                                        this.action_error = Some(message);
-                                    } else {
-                                        this.notice = Some(message);
-                                    }
-                                }
-                                this.app.settings_status = pending;
-                            }
-                            cx.notify();
-                        })),
-                )
-                .into_any_element(),
-                SettingRow::new(
                     self.tr("Windows Recycle Bin", "Корзина Windows"),
                     Button::new("settings-recycle-bin", self.tr("Open", "Открыть"))
                         .variant(ButtonVariant::Secondary)
@@ -589,29 +692,6 @@ impl ZapRootView {
                     "Просматривайте, восстанавливайте и очищайте объекты в Проводнике.",
                 ))
                 .into_any_element(),
-                {
-                    let mut row = SettingRow::new(
-                        i18n::check_for_updates(lang),
-                        Button::new("settings-check-updates", i18n::check_for_updates(lang))
-                            .variant(ButtonVariant::Secondary)
-                            .compact(true)
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                cx.open_url("https://github.com/adxptived/zap/releases/latest");
-                                this.update_status = Some(
-                                    this.tr(
-                                        "Opened releases page in your browser.",
-                                        "Страница релизов открыта в браузере.",
-                                    )
-                                    .to_owned(),
-                                );
-                                cx.notify();
-                            })),
-                    );
-                    if let Some(ref msg) = self.update_status {
-                        row = row.description(msg.clone());
-                    }
-                    row.into_any_element()
-                },
             ],
         );
 
@@ -791,61 +871,49 @@ impl ZapRootView {
             )
         });
 
-        // Keep the keyboard map discoverable in the same place as the other
-        // preferences. The main and queue screens only show a short hint;
-        // this full list is useful for keyboard-only users and translated builds.
+        let shortcut_pairs: [(&'static str, &'static str); 10] = [
+            (self.tr("Add path", "Добавить путь"), "Ctrl+L"),
+            (self.tr("Paste path", "Вставить путь"), "Ctrl+V"),
+            (self.tr("Choose files", "Выбрать файлы"), "Ctrl+O"),
+            (self.tr("Choose folders", "Выбрать папки"), "Ctrl+Shift+O"),
+            (self.tr("Change mode", "Сменить режим"), "M"),
+            (self.tr("Preview queue", "Проверить очередь"), "Ctrl+P"),
+            (self.tr("Preview / recycle", "Проверка / корзина"), "Enter"),
+            (
+                self.tr("Start any mode", "Запуск (любой режим)"),
+                "Ctrl+Enter",
+            ),
+            (self.tr("Remove row", "Убрать строку"), "Del"),
+            (self.tr("Open settings", "Настройки"), "Ctrl+,"),
+        ];
+        let mut shortcut_rows: Vec<AnyElement> = Vec::with_capacity(5);
+        for chunk in shortcut_pairs.chunks(2) {
+            let mut row = div().w_full().py(px(7.)).flex().items_center().gap_4();
+            for (label, key) in chunk {
+                row = row.child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .gap_2()
+                        .child(
+                            div()
+                                .text_size(px(12.))
+                                .text_color(theme.text_secondary)
+                                .truncate()
+                                .child(*label),
+                        )
+                        .child(KbdBadge::new(*key)),
+                );
+            }
+            shortcut_rows.push(row.into_any_element());
+        }
         let shortcuts_card = section_card(
             theme,
             self.tr("Keyboard shortcuts", "Горячие клавиши"),
-            vec![
-                SettingRow::new(
-                    self.tr("Add a path", "Добавить путь"),
-                    KbdBadge::new("Ctrl+L"),
-                )
-                .into_any_element(),
-                SettingRow::new(
-                    self.tr("Paste a path", "Вставить путь"),
-                    KbdBadge::new("Ctrl+V"),
-                )
-                .into_any_element(),
-                SettingRow::new(
-                    self.tr("Choose files", "Выбрать файлы"),
-                    KbdBadge::new("Ctrl+O"),
-                )
-                .into_any_element(),
-                SettingRow::new(
-                    self.tr("Choose folders", "Выбрать папки"),
-                    KbdBadge::new("Ctrl+Shift+O"),
-                )
-                .into_any_element(),
-                SettingRow::new(self.tr("Change mode", "Сменить режим"), KbdBadge::new("M"))
-                    .into_any_element(),
-                SettingRow::new(
-                    self.tr("Preview queue", "Проверить очередь"),
-                    KbdBadge::new("Ctrl+P"),
-                )
-                .into_any_element(),
-                SettingRow::new(
-                    self.tr("Preview or recycle", "Проверка или корзина"),
-                    KbdBadge::new("Enter"),
-                )
-                .into_any_element(),
-                SettingRow::new(
-                    self.tr("Start any mode", "Запуск в любом режиме"),
-                    KbdBadge::new("Ctrl+Enter"),
-                )
-                .into_any_element(),
-                SettingRow::new(
-                    self.tr("Remove selected row", "Убрать выбранную строку"),
-                    KbdBadge::new("Del"),
-                )
-                .into_any_element(),
-                SettingRow::new(
-                    self.tr("Open settings", "Открыть настройки"),
-                    KbdBadge::new("Ctrl+,"),
-                )
-                .into_any_element(),
-            ],
+            shortcut_rows,
         );
 
         let mut scroll_body = div()
@@ -862,14 +930,16 @@ impl ZapRootView {
             .gap_4();
         if self.settings_tab == 0 {
             scroll_body = scroll_body
+                .child(settings_presets_card)
                 .child(general_card)
                 .child(perf_card)
+                .child(behavior_card);
+        } else if self.settings_tab == 2 {
+            scroll_body = scroll_body
                 .child(safety_card)
                 .children(reboot_card)
-                .child(behavior_card)
-                .child(shortcuts_card);
-        } else if self.settings_tab == 2 {
-            scroll_body = scroll_body.child(status_card).child(notifications);
+                .child(status_card)
+                .child(notifications);
         }
         if self.settings_tab == 1 {
             let menu = &draft.menu;
@@ -1131,15 +1201,6 @@ impl ZapRootView {
                 ],
             );
 
-            let explorer_card = div()
-                .w_full()
-                .flex()
-                .flex_col()
-                .gap_4()
-                .child(presets_card)
-                .child(appearance_card)
-                .child(items_card)
-                .child(background_card);
             let entries = zap::context_menu::preview(draft);
             let mut appearance = div()
                 .flex_none()
@@ -1172,13 +1233,16 @@ impl ZapRootView {
                 });
             }
             for entry in entries {
-                let icon_color = if entry.separator_before {
-                    theme.danger
+                let (icon_path, icon_color) = if entry.separator_before
+                    || entry.label.contains("permanently")
+                    || entry.label.contains("навсегда")
+                {
+                    ("icons/x.svg", theme.danger)
                 } else if entry.label.contains("Recycle") || entry.label.contains("корзину")
                 {
-                    theme.text_secondary
+                    ("icons/trash.svg", theme.text_secondary)
                 } else {
-                    theme.success
+                    ("icons/zap.svg", theme.accent_bg)
                 };
                 appearance = appearance.child(
                     div()
@@ -1192,7 +1256,7 @@ impl ZapRootView {
                         .when(entry.icon, move |el| {
                             el.child(
                                 gpui::svg()
-                                    .path("icons/zap.svg")
+                                    .path(icon_path)
                                     .size(px(14.))
                                     .text_color(icon_color),
                             )
@@ -1282,11 +1346,94 @@ impl ZapRootView {
                 ],
             );
             scroll_body = scroll_body
-                .child(explorer_card)
+                .child(presets_card)
                 .child(appearance)
+                .child(appearance_card)
+                .child(items_card)
+                .child(background_card)
                 .child(integrations_card);
         } else if self.settings_tab == 3 {
             let version = env!("CARGO_PKG_VERSION");
+            let checking = matches!(self.update_state, UpdateCheckState::Checking);
+            let update_banner = match &self.update_state {
+                UpdateCheckState::Idle => None,
+                UpdateCheckState::Checking => Some(
+                    div()
+                        .text_size(px(12.))
+                        .text_color(theme.text_secondary)
+                        .child(self.tr("Checking GitHub releases…", "Проверяем релизы на GitHub…"))
+                        .into_any_element(),
+                ),
+                UpdateCheckState::UpToDate { current, .. } => Some(
+                    div()
+                        .px_3()
+                        .py_2()
+                        .rounded(px(8.))
+                        .bg(theme.success_soft)
+                        .text_size(px(12.))
+                        .font_weight(gpui::FontWeight::MEDIUM)
+                        .text_color(theme.success)
+                        .child(format!(
+                            "{} (v{current})",
+                            self.tr("You're up to date", "У вас установлена последняя версия")
+                        ))
+                        .into_any_element(),
+                ),
+                UpdateCheckState::Available { latest, url } => {
+                    let dl_url = url.clone();
+                    Some(
+                        div()
+                            .px_3()
+                            .py_2()
+                            .rounded(px(8.))
+                            .bg(theme.success_soft)
+                            .border_1()
+                            .border_color(theme.border_strong)
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .gap_2()
+                            .child(
+                                div()
+                                    .text_size(px(12.))
+                                    .font_weight(gpui::FontWeight::SEMIBOLD)
+                                    .text_color(theme.success)
+                                    .child(format!(
+                                        "{} v{latest}",
+                                        self.tr("Update available:", "Доступно обновление:")
+                                    )),
+                            )
+                            .child(
+                                Button::new(
+                                    "about-download-update",
+                                    format!("{} v{latest}", self.tr("Download", "Скачать")),
+                                )
+                                .variant(ButtonVariant::Primary)
+                                .compact(true)
+                                .on_click(cx.listener(
+                                    move |_, _, _, cx| {
+                                        cx.open_url(&dl_url);
+                                    },
+                                )),
+                            )
+                            .into_any_element(),
+                    )
+                }
+                UpdateCheckState::Failed(_) => Some(
+                    div()
+                        .px_3()
+                        .py_2()
+                        .rounded(px(8.))
+                        .bg(theme.danger_soft)
+                        .text_size(px(12.))
+                        .text_color(theme.danger)
+                        .child(self.tr(
+                            "Could not check for updates (offline or GitHub unreachable).",
+                            "Не удалось проверить обновления (нет сети или GitHub недоступен).",
+                        ))
+                        .into_any_element(),
+                ),
+            };
             let hero_card = div()
                 .w_full()
                 .flex_none()
@@ -1355,9 +1502,9 @@ impl ZapRootView {
                                         .text_size(px(12.))
                                         .text_color(theme.text_secondary)
                                         .child(self.tr(
-                                        "Fast, handle-safe file and folder deletion for Windows.",
-                                        "Быстрое и безопасное удаление файлов и папок для Windows.",
-                                    )),
+                                            "Fast, handle-safe deletion for Windows · Apache-2.0 · x64",
+                                            "Быстрое и безопасное удаление для Windows · Apache-2.0 · x64",
+                                        )),
                                 ),
                         ),
                 )
@@ -1367,28 +1514,20 @@ impl ZapRootView {
                         .flex_wrap()
                         .gap_2()
                         .child(
-                            Button::new("about-check-updates", i18n::check_for_updates(lang))
-                                .variant(ButtonVariant::Primary)
-                                .compact(true)
-                                .on_click(cx.listener(|this, _, _, cx| {
-                                    cx.open_url("https://github.com/adxptived/zap/releases/latest");
-                                    this.update_status = Some(
-                                        this.tr(
-                                            "Opened latest release page in your browser.",
-                                            "Страница последнего релиза открыта в браузере.",
-                                        )
-                                        .to_owned(),
-                                    );
-                                    cx.notify();
-                                })),
-                        )
-                        .child(
-                            Button::new("about-github", "GitHub")
-                                .variant(ButtonVariant::Secondary)
-                                .compact(true)
-                                .on_click(cx.listener(|_, _, _, cx| {
-                                    cx.open_url("https://github.com/adxptived/zap");
-                                })),
+                            Button::new(
+                                "about-check-updates",
+                                if checking {
+                                    self.tr("Checking…", "Проверка…")
+                                } else {
+                                    i18n::check_for_updates(lang)
+                                },
+                            )
+                            .variant(ButtonVariant::Primary)
+                            .compact(true)
+                            .disabled(checking)
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.start_update_check(cx);
+                            })),
                         )
                         .child(
                             Button::new(
@@ -1410,14 +1549,7 @@ impl ZapRootView {
                             )),
                         ),
                 )
-                .when_some(self.update_status.clone(), |el, msg| {
-                    el.child(
-                        div()
-                            .text_size(px(12.))
-                            .text_color(theme.success)
-                            .child(msg),
-                    )
-                });
+                .children(update_banner);
 
             let links_card = section_card(
                 theme,
@@ -1481,34 +1613,10 @@ impl ZapRootView {
                 ],
             );
 
-            let info_card = section_card(
-                theme,
-                self.tr("Application info", "О приложении"),
-                vec![
-                    SettingRow::new(
-                        self.tr("Version", "Версия"),
-                        div()
-                            .font_family(theme.font_mono.clone())
-                            .text_size(px(12.))
-                            .text_color(theme.text_secondary)
-                            .child(format!("v{version} · Windows x64 · GPUI")),
-                    )
-                    .into_any_element(),
-                    SettingRow::new(
-                        self.tr("License", "Лицензия"),
-                        div()
-                            .text_size(px(12.))
-                            .text_color(theme.text_secondary)
-                            .child("Apache-2.0"),
-                    )
-                    .into_any_element(),
-                ],
-            );
-
             scroll_body = scroll_body
                 .child(hero_card)
                 .child(links_card)
-                .child(info_card);
+                .child(shortcuts_card);
         }
 
         let status = self.app.settings_status.as_ref().map(|(status, is_err)| {
@@ -1556,68 +1664,40 @@ impl ZapRootView {
             .min_h_0()
             .flex()
             .flex_col()
-            // Fixed top header
+            .pt_3()
             .child(
                 div()
                     .px_6()
-                    .py(px(4.))
+                    .pb_2()
                     .flex()
                     .items_center()
                     .justify_between()
+                    .gap_3()
                     .child(
-                        Button::new("settings-back", self.tr("Back", "Назад"))
-                            .variant(ButtonVariant::Ghost)
-                            .icon("icons/arrow-left.svg")
-                            .compact(true)
-                            .on_click(cx.listener(|this, _, window, cx| {
-                                this.focus.focus(window);
-                                this.open_select = None;
-                                this.app.screen = Screen::Main;
-                                cx.notify();
-                            })),
-                    )
-                    .child(KbdBadge::new("PgUp   PgDn   Esc")),
-            )
-            .child(
-                div()
-                    .px_6()
-                    .text_size(px(26.))
-                    .line_height(px(32.))
-                    .font_weight(gpui::FontWeight::SEMIBOLD)
-                    .child(self.tr("Settings", "Настройки")),
-            )
-            .child(
-                div()
-                    .px_6()
-                    .text_size(px(13.))
-                    .text_color(theme.text_secondary)
-                    .child(self.tr(
-                        "Changes are saved automatically.",
-                        "Изменения сохраняются автоматически.",
-                    )),
-            )
-            .child(
-                div().px_6().py_2().child(
-                    SegmentedControl::new(
-                        "settings-tabs",
-                        vec![
-                            self.tr("General", "Общие").into(),
-                            self.tr("Explorer", "Проводник").into(),
-                            self.tr("Status", "Статус").into(),
-                            self.tr("About", "О программе").into(),
-                        ],
-                        self.settings_tab,
-                    )
-                    .tabs()
-                    .on_select(cx.listener(|this, idx, _, cx| {
-                        if this.settings_tab != *idx {
-                            this.settings_tab = *idx;
-                            this.open_select = None;
-                            this.settings_scroll = gpui::ScrollHandle::new();
-                            cx.notify();
-                        }
-                    })),
-                ),
+                        div().flex_1().child(
+                            SegmentedControl::new(
+                                "settings-tabs",
+                                vec![
+                                    self.tr("General", "Общие").into(),
+                                    self.tr("Explorer", "Проводник").into(),
+                                    self.tr("Safety & Status", "Защита и статус").into(),
+                                    self.tr("About", "О программе").into(),
+                                ],
+                                self.settings_tab,
+                            )
+                            .tabs()
+                            .on_select(cx.listener(
+                                |this, idx, _, cx| {
+                                    if this.settings_tab != *idx {
+                                        this.settings_tab = *idx;
+                                        this.open_select = None;
+                                        this.settings_scroll = gpui::ScrollHandle::new();
+                                        cx.notify();
+                                    }
+                                },
+                            )),
+                        ),
+                    ),
             )
             .children(status)
             .child(scroll_body)

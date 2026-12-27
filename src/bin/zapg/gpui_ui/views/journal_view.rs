@@ -195,23 +195,8 @@ impl ZapRootView {
             .min_h_0()
             .flex()
             .flex_col()
+            .pt_3()
             .gap_3()
-            .child(
-                div()
-                    .flex_none()
-                    .px_6()
-                    .pt_2()
-                    .flex()
-                    .items_center()
-                    .justify_between()
-                    .child(
-                        Button::new("journal-back", self.tr("Back", "Назад"))
-                            .variant(ButtonVariant::Ghost)
-                            .icon("icons/arrow-left.svg")
-                            .compact(true)
-                            .on_click(cx.listener(|this, _, _, cx| this.close_extra_screen(cx))),
-                    ),
-            )
             .child(
                 div()
                     .flex_none()
@@ -222,8 +207,8 @@ impl ZapRootView {
                     .gap_2()
                     .child(
                         div()
-                            .text_size(px(26.))
-                            .line_height(px(32.))
+                            .text_size(px(18.))
+                            .line_height(px(24.))
                             .font_weight(FontWeight::SEMIBOLD)
                             .child(i18n::nav_journal(lang)),
                     )

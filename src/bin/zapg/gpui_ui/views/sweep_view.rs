@@ -278,31 +278,32 @@ impl ZapRootView {
             .min_h_0()
             .flex()
             .flex_col()
+            .pt_3()
             .gap_3()
             .child(
                 div()
                     .flex_none()
                     .px_6()
-                    .pt_2()
                     .flex()
                     .items_center()
                     .justify_between()
+                    .gap_2()
                     .child(
-                        Button::new("sweep-back", self.tr("Back", "Назад"))
-                            .variant(ButtonVariant::Ghost)
-                            .icon("icons/arrow-left.svg")
-                            .compact(true)
-                            .on_click(cx.listener(|this, _, _, cx| this.close_extra_screen(cx))),
+                        div()
+                            .text_size(px(18.))
+                            .line_height(px(24.))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .child(i18n::nav_sweep(lang)),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(12.))
+                            .text_color(theme.text_muted)
+                            .child(self.tr(
+                                "Read-only scan for build artifacts",
+                                "Безопасный поиск артефактов сборки",
+                            )),
                     ),
-            )
-            .child(
-                div()
-                    .flex_none()
-                    .px_6()
-                    .text_size(px(26.))
-                    .line_height(px(32.))
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .child(i18n::nav_sweep(lang)),
             )
             .child(
                 div()

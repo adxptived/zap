@@ -34,17 +34,25 @@ impl SettingRow {
 impl RenderOnce for SettingRow {
     fn render(self, _window: &mut Window, cx: &mut App) -> impl IntoElement {
         let theme = cx.global::<Theme>();
-        let mut left = div().flex().flex_col().gap(px(2.)).flex_1().child(
-            div()
-                .text_size(px(13.))
-                .font_weight(gpui::FontWeight::MEDIUM)
-                .text_color(theme.text_primary)
-                .child(self.label),
-        );
+        let mut left = div()
+            .flex()
+            .flex_col()
+            .gap(px(2.))
+            .flex_1()
+            .min_w_0()
+            .child(
+                div()
+                    .text_size(px(13.))
+                    .line_height(px(18.))
+                    .font_weight(gpui::FontWeight::MEDIUM)
+                    .text_color(theme.text_primary)
+                    .child(self.label),
+            );
         if let Some(desc) = self.description {
             left = left.child(
                 div()
                     .text_size(px(11.5))
+                    .line_height(px(16.))
                     .text_color(theme.text_muted)
                     .child(desc),
             );
@@ -52,14 +60,14 @@ impl RenderOnce for SettingRow {
 
         let row = div()
             .w_full()
-            .min_h(px(41.))
+            .min_h(px(44.))
             .flex_none()
             .px(px(2.))
-            .py(px(6.))
+            .py(px(8.))
             .flex()
             .items_center()
             .justify_between()
-            .gap(px(12.))
+            .gap(px(14.))
             .child(left)
             .child(self.control);
 

@@ -54,14 +54,17 @@ impl RenderOnce for SegmentedControl {
             .items_center()
             .when(self.tabs, |el| {
                 el.w_full()
-                    .gap_3()
-                    .border_b_1()
+                    .p(px(3.))
+                    .rounded(px(10.))
+                    .bg(theme.bg_surface)
+                    .border_1()
                     .border_color(theme.border_subtle)
+                    .gap(px(3.))
             })
             .when(!self.tabs, |el| {
                 el.p(px(2.))
-                    .rounded(theme.radius_md)
-                    .bg(theme.bg_surface)
+                    .rounded(px(8.))
+                    .bg(theme.bg_base)
                     .border_1()
                     .border_color(theme.border_subtle)
                     .gap(px(2.))
@@ -72,41 +75,39 @@ impl RenderOnce for SegmentedControl {
             let on_select = self.on_select.clone();
             let item = div()
                 .id(("seg", idx))
-                .border_color(gpui::transparent_black())
+                .border_1()
+                .border_color(if active {
+                    theme.border_strong
+                } else {
+                    gpui::transparent_black()
+                })
                 .when(self.tabs, |el| {
                     el.flex_1()
                         .flex()
                         .items_center()
                         .justify_center()
-                        .h(px(36.))
-                        .text_size(px(13.))
-                        .border_b_2()
-                        .border_color(if active {
-                            theme.success
-                        } else {
-                            gpui::transparent_black()
-                        })
+                        .h(px(30.))
+                        .rounded(px(7.))
+                        .text_size(px(12.5))
                 })
                 .when(!self.tabs, |el| {
-                    el.border_1()
-                        .px(px(10.))
-                        .py(px(4.))
-                        .rounded(px(5.))
-                        .text_size(px(12.))
+                    el.px(px(10.)).py(px(4.)).rounded(px(6.)).text_size(px(12.))
                 })
                 .font_weight(if active {
                     gpui::FontWeight::SEMIBOLD
                 } else {
                     gpui::FontWeight::MEDIUM
                 })
-                .bg(if active && !self.tabs {
-                    theme.bg_active
+                .bg(if active {
+                    if self.tabs {
+                        theme.bg_active
+                    } else {
+                        theme.bg_surface
+                    }
                 } else {
                     gpui::transparent_black()
                 })
-                .text_color(if self.tabs && active {
-                    theme.success
-                } else if active {
+                .text_color(if active {
                     theme.text_primary
                 } else {
                     theme.text_secondary

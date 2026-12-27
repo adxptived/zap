@@ -59,8 +59,8 @@ impl ZapRootView {
                             .gap_1()
                             .child(
                                 div()
-                                    .text_size(px(26.))
-                                    .line_height(px(32.))
+                                    .text_size(px(20.))
+                                    .line_height(px(26.))
                                     .font_weight(gpui::FontWeight::SEMIBOLD)
                                     .child(if locked {
                                         self.tr("Review retry", "Проверка повтора")
@@ -88,18 +88,7 @@ impl ZapRootView {
                                         items_word(self.app.lang, len as u64)
                                     )),
                             ),
-                    )
-                    .when(!locked, |el| {
-                        el.child(
-                            Button::new("queue-settings", self.tr("Settings", "Настройки"))
-                                .icon("icons/settings.svg")
-                                .compact(true)
-                                .variant(ButtonVariant::Ghost)
-                                .on_click(cx.listener(|this, _, window, cx| {
-                                    this.show_settings(window, cx)
-                                })),
-                        )
-                    }),
+                    ),
             )
             .child(
                 div()

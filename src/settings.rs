@@ -213,6 +213,81 @@ impl MenuPreset {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SettingsPreset {
+    /// Adapts automatically to CPU count, with instant vacate and battery yield.
+    Auto,
+    /// Maximum deletion speed (Fast impact, instant vacate, no battery throttle).
+    Fast,
+    /// Guarded defaults: Recycle Bin mode, balanced load, 1 GB / 10k confirmation guard.
+    Safe,
+    /// Minimal CPU/disk impact for quiet background cleanup.
+    Quiet,
+}
+
+impl SettingsPreset {
+    pub const ALL: [Self; 4] = [Self::Auto, Self::Fast, Self::Safe, Self::Quiet];
+
+    fn auto_impact() -> crate::parallelism::Impact {
+        if crate::parallelism::logical_cpus() >= 6 {
+            crate::parallelism::Impact::Fast
+        } else {
+            crate::parallelism::Impact::Balanced
+        }
+    }
+
+    pub fn apply(self, s: &mut Settings) {
+        s.threads = None;
+        s.journal = true;
+        match self {
+            Self::Auto => {
+                s.impact = Self::auto_impact();
+                s.instant_vacate = true;
+                s.auto_yield_on_battery = true;
+                s.default_mode = DefaultMode::Delete;
+                s.silent_confirm_max_bytes = 0;
+                s.silent_confirm_max_items = 0;
+                s.auto_close = true;
+            }
+            Self::Fast => {
+                s.impact = crate::parallelism::Impact::Fast;
+                s.instant_vacate = true;
+                s.auto_yield_on_battery = false;
+                s.default_mode = DefaultMode::Delete;
+                s.silent_confirm_max_bytes = 0;
+                s.silent_confirm_max_items = 0;
+                s.auto_close = true;
+            }
+            Self::Safe => {
+                s.impact = crate::parallelism::Impact::Balanced;
+                s.instant_vacate = false;
+                s.auto_yield_on_battery = true;
+                s.default_mode = DefaultMode::Recycle;
+                s.silent_confirm_max_bytes = 1_073_741_824;
+                s.silent_confirm_max_items = 10_000;
+                s.auto_close = false;
+            }
+            Self::Quiet => {
+                s.impact = crate::parallelism::Impact::Low;
+                s.instant_vacate = true;
+                s.auto_yield_on_battery = true;
+                s.default_mode = DefaultMode::Delete;
+                s.silent_confirm_max_bytes = 0;
+                s.silent_confirm_max_items = 0;
+                s.auto_close = true;
+            }
+        }
+    }
+
+    pub fn detect(s: &Settings) -> Option<Self> {
+        Self::ALL.into_iter().find(|preset| {
+            let mut probe = s.clone();
+            preset.apply(&mut probe);
+            probe == *s
+        })
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct MenuSettings {
     pub enabled: bool,
@@ -364,10 +439,10 @@ impl Default for Settings {
             notify_failures: true,
             ignore_errors: false,
             threads: None,
-            impact: crate::parallelism::Impact::Balanced,
+            impact: crate::parallelism::Impact::Fast,
             status: StatusSettings::default(),
-            auto_yield_on_battery: false,
-            instant_vacate: false,
+            auto_yield_on_battery: true,
+            instant_vacate: true,
             shred_passes: 3,
             silent_confirm_max_bytes: 0,
             silent_confirm_max_items: 0,
@@ -1118,6 +1193,26 @@ mod tests {
             Settings::parse("status.placement = ?").status,
             StatusSettings::default()
         );
+    }
+
+    #[test]
+    fn settings_presets_apply_and_detect_cleanly() {
+        for preset in SettingsPreset::ALL {
+            let mut s = Settings {
+                language: Language::Russian,
+                theme: ThemePreference::Dark,
+                ..Settings::default()
+            };
+            preset.apply(&mut s);
+            assert_eq!(SettingsPreset::detect(&s), Some(preset));
+            assert_eq!(s.language, Language::Russian);
+            assert_eq!(s.theme, ThemePreference::Dark);
+        }
+        let custom = Settings {
+            threads: Some(7),
+            ..Settings::default()
+        };
+        assert_eq!(SettingsPreset::detect(&custom), None);
     }
 
     #[test]

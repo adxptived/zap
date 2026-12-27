@@ -40,6 +40,85 @@ pub enum OpenSelect {
     Placement,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum UpdateCheckState {
+    Idle,
+    Checking,
+    UpToDate { current: String, latest: String },
+    Available { latest: String, url: String },
+    Failed(String),
+}
+
+fn parse_semver(tag: &str) -> Option<(u64, u64, u64)> {
+    let trimmed = tag.trim().trim_start_matches(['v', 'V']);
+    let core = trimmed.split(['-', '+']).next()?;
+    let mut parts = core.split('.');
+    let major = parts.next()?.parse().ok()?;
+    let minor = parts.next()?.parse().ok()?;
+    let patch = parts.next().unwrap_or("0").parse().ok()?;
+    Some((major, minor, patch))
+}
+
+fn extract_json_string(body: &str, key: &str) -> Option<String> {
+    let needle = format!("\"{key}\"");
+    let after_key = body.split_once(&needle)?.1;
+    let after_colon = after_key.trim_start().strip_prefix(':')?.trim_start();
+    let rest = after_colon.strip_prefix('"')?;
+    let mut out = String::new();
+    let mut escaped = false;
+    for ch in rest.chars() {
+        if escaped {
+            out.push(ch);
+            escaped = false;
+        } else if ch == '\\' {
+            escaped = true;
+        } else if ch == '"' {
+            return Some(out);
+        } else {
+            out.push(ch);
+        }
+    }
+    None
+}
+
+fn fetch_latest_github_release() -> UpdateCheckState {
+    use std::os::windows::process::CommandExt;
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+    let current = env!("CARGO_PKG_VERSION").to_owned();
+    let output = std::process::Command::new("curl.exe")
+        .args([
+            "-fsSL",
+            "--max-time",
+            "6",
+            "-H",
+            "Accept: application/vnd.github+json",
+            "-H",
+            "User-Agent: Zap-Updater",
+            "https://api.github.com/repos/adxptived/zap/releases/latest",
+        ])
+        .creation_flags(CREATE_NO_WINDOW)
+        .output();
+    let Ok(out) = output else {
+        return UpdateCheckState::Failed("curl unavailable".to_owned());
+    };
+    if !out.status.success() {
+        return UpdateCheckState::Failed(format!("HTTP error ({})", out.status));
+    }
+    let Ok(body) = std::str::from_utf8(&out.stdout) else {
+        return UpdateCheckState::Failed("invalid UTF-8".to_owned());
+    };
+    let Some(tag) = extract_json_string(body, "tag_name") else {
+        return UpdateCheckState::Failed("missing tag_name".to_owned());
+    };
+    let latest = tag.trim().trim_start_matches(['v', 'V']).to_owned();
+    let url = extract_json_string(body, "html_url")
+        .unwrap_or_else(|| "https://github.com/adxptived/zap/releases/latest".to_owned());
+    match (parse_semver(&current), parse_semver(&latest)) {
+        (Some(cur), Some(lat)) if lat > cur => UpdateCheckState::Available { latest, url },
+        _ => UpdateCheckState::UpToDate { current, latest },
+    }
+}
+
 pub struct ZapRootView {
     pub app: ZapApp,
     pub(super) manual: super::manual::Manual,
@@ -74,7 +153,8 @@ pub struct ZapRootView {
     pub timings_expanded: bool,
     pub journal_scroll: ScrollHandle,
     pub sweep_scroll: ScrollHandle,
-    pub update_status: Option<String>,
+    pub update_state: UpdateCheckState,
+    update_rx: Option<std::sync::mpsc::Receiver<UpdateCheckState>>,
 }
 
 impl ZapRootView {
@@ -111,6 +191,7 @@ impl ZapRootView {
                         || this.app.filter_preview_busy
                         || this.app.lock_watch_active
                         || this.app.sweep_busy
+                        || matches!(this.update_state, UpdateCheckState::Checking)
                 })
                 .unwrap_or(false);
             let delay = if active {
@@ -167,7 +248,8 @@ impl ZapRootView {
             timings_expanded: false,
             journal_scroll: ScrollHandle::new(),
             sweep_scroll: ScrollHandle::new(),
-            update_status: None,
+            update_state: UpdateCheckState::Idle,
+            update_rx: None,
         }
     }
 
@@ -343,6 +425,13 @@ impl ZapRootView {
         cx.notify();
     }
     pub fn poll(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        if let Some(rx) = &self.update_rx {
+            if let Ok(state) = rx.try_recv() {
+                self.update_state = state;
+                self.update_rx = None;
+                cx.notify();
+            }
+        }
         let was_active = self.app.is_running()
             || self.app.total_size_calculating
             || self.app.batch_collecting.is_some()
@@ -554,6 +643,21 @@ impl ZapRootView {
         cx.notify();
     }
 
+    pub fn start_update_check(&mut self, cx: &mut Context<Self>) {
+        if matches!(self.update_state, UpdateCheckState::Checking) {
+            return;
+        }
+        self.update_state = UpdateCheckState::Checking;
+        let (tx, rx) = std::sync::mpsc::channel();
+        self.update_rx = Some(rx);
+        let _ = std::thread::Builder::new()
+            .name("zap-update-check".into())
+            .spawn(move || {
+                let _ = tx.send(fetch_latest_github_release());
+            });
+        cx.notify();
+    }
+
     pub fn open_sweep(&mut self, cx: &mut Context<Self>) {
         if self.app.is_running() || self.app.batch_collecting.is_some() {
             return;
@@ -662,22 +766,190 @@ impl ZapRootView {
             && !self.app.is_running()
             && !self.app.report_locked()
             && self.app.failure_report.is_none()
-            && self.extra_screen.is_none()
             && !self.manual.open
             && !self.choose_mode
             && self.path_detail.is_none()
-            && self.app.screen != Screen::Settings
             && !self.close_prompt
             && !self.close_after_stop
         {
-            self.focus.focus(window);
-            self.open_select = None;
-            self.settings_tab = 0;
-            self.settings_scroll = ScrollHandle::new();
-            self.settings_retry_menu = None;
-            self.app.open_settings();
+            self.extra_screen = None;
+            if self.app.screen != Screen::Settings {
+                self.focus.focus(window);
+                self.open_select = None;
+                self.settings_tab = 0;
+                self.settings_scroll = ScrollHandle::new();
+                self.settings_retry_menu = None;
+                self.app.open_settings();
+            }
             cx.notify();
         }
+    }
+
+    pub fn nav_to_home(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.focus.focus(window);
+        self.open_select = None;
+        self.extra_screen = None;
+        self.app.screen = Screen::Main;
+        cx.notify();
+    }
+
+    pub fn nav_to_sweep(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.focus.focus(window);
+        self.open_select = None;
+        self.app.screen = Screen::Main;
+        self.open_sweep(cx);
+    }
+
+    pub fn nav_to_journal(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.focus.focus(window);
+        self.open_select = None;
+        self.app.screen = Screen::Main;
+        self.open_journal(cx);
+    }
+
+    fn render_top_nav(&self, theme: &Theme, cx: &mut Context<Self>) -> gpui::AnyElement {
+        let lang = self.app.lang;
+        let collecting = self.app.batch_collecting.is_some();
+        let active_idx = if self.extra_screen == Some(ExtraScreen::Sweep) {
+            1
+        } else if self.extra_screen == Some(ExtraScreen::Journal) {
+            2
+        } else if self.app.screen == Screen::Settings {
+            3
+        } else {
+            0
+        };
+        let queue_count = self.app.items.len();
+        let home_label: gpui::SharedString = if queue_count > 0 {
+            format!("{} ({queue_count})", self.tr("Queue", "Очередь")).into()
+        } else {
+            self.tr("Delete", "Удаление").into()
+        };
+
+        let nav_item = |id: &'static str,
+                        icon: &'static str,
+                        label: gpui::SharedString,
+                        active: bool,
+                        disabled: bool| {
+            let hover_bg = theme.bg_hover;
+            div()
+                .id(id)
+                .flex_1()
+                .h(px(32.))
+                .px_2()
+                .rounded(px(8.))
+                .border_1()
+                .border_color(if active {
+                    theme.border_strong
+                } else {
+                    gpui::transparent_black()
+                })
+                .bg(if active {
+                    theme.bg_active
+                } else {
+                    gpui::transparent_black()
+                })
+                .flex()
+                .items_center()
+                .justify_center()
+                .gap(px(6.))
+                .text_size(px(12.5))
+                .font_weight(if active {
+                    gpui::FontWeight::SEMIBOLD
+                } else {
+                    gpui::FontWeight::MEDIUM
+                })
+                .text_color(if active {
+                    theme.text_primary
+                } else {
+                    theme.text_secondary
+                })
+                .when(!disabled, |el| {
+                    el.cursor_pointer()
+                        .hover(move |s| if active { s } else { s.bg(hover_bg) })
+                })
+                .when(disabled, |el| el.opacity(0.45))
+                .child(gpui::svg().path(icon).size(px(14.)).text_color(if active {
+                    theme.accent_bg
+                } else {
+                    theme.text_secondary
+                }))
+                .child(label)
+        };
+
+        div()
+            .flex_none()
+            .w_full()
+            .px_6()
+            .pt_1()
+            .pb_2()
+            .border_b_1()
+            .border_color(theme.border_subtle)
+            .child(
+                div()
+                    .w_full()
+                    .p(px(3.))
+                    .rounded(px(11.))
+                    .bg(theme.bg_surface)
+                    .border_1()
+                    .border_color(theme.border_subtle)
+                    .flex()
+                    .items_center()
+                    .gap(px(3.))
+                    .child(
+                        nav_item(
+                            "nav-home",
+                            "icons/zap.svg",
+                            home_label,
+                            active_idx == 0,
+                            false,
+                        )
+                        .on_click(cx.listener(|this, _, window, cx| {
+                            this.nav_to_home(window, cx);
+                        })),
+                    )
+                    .child(
+                        nav_item(
+                            "nav-sweep",
+                            "icons/folder.svg",
+                            crate::i18n::nav_sweep(lang).into(),
+                            active_idx == 1,
+                            collecting,
+                        )
+                        .when(!collecting, |el| {
+                            el.on_click(cx.listener(|this, _, window, cx| {
+                                this.nav_to_sweep(window, cx);
+                            }))
+                        }),
+                    )
+                    .child(
+                        nav_item(
+                            "nav-journal",
+                            "icons/report.svg",
+                            crate::i18n::nav_journal(lang).into(),
+                            active_idx == 2,
+                            collecting,
+                        )
+                        .when(!collecting, |el| {
+                            el.on_click(cx.listener(|this, _, window, cx| {
+                                this.nav_to_journal(window, cx);
+                            }))
+                        }),
+                    )
+                    .child(
+                        nav_item(
+                            "nav-settings",
+                            "icons/settings.svg",
+                            self.tr("Settings", "Настройки").into(),
+                            active_idx == 3,
+                            false,
+                        )
+                        .on_click(cx.listener(|this, _, window, cx| {
+                            this.show_settings(window, cx);
+                        })),
+                    ),
+            )
+            .into_any_element()
     }
 
     fn on_details(&mut self, _: &Details, window: &mut Window, cx: &mut Context<Self>) {
@@ -1464,6 +1736,16 @@ impl Render for ZapRootView {
                 }
             }))
             .child(render_titlebar(&theme))
+            .when(
+                !overlay
+                    && !self.app.is_running()
+                    && !self.app.report_locked()
+                    && !matches!(
+                        screen,
+                        AppScreen::Processing | AppScreen::Done | AppScreen::WorkerReport
+                    ),
+                |el| el.child(self.render_top_nav(&theme, cx)),
+            )
             .when(!overlay && self.notice.is_some(), |el| {
                 el.child(
                     div()

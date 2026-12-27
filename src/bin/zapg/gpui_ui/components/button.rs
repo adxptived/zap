@@ -111,20 +111,20 @@ impl RenderOnce for Button {
             .items_center()
             .justify_center()
             .gap(px(7.))
-            .rounded_full()
+            .rounded(px(if self.compact { 7. } else { 9. }))
             .border_1()
             .border_color(match self.variant {
                 ButtonVariant::Primary => gpui::rgba(0xFFFFFF40).into(),
                 ButtonVariant::Secondary => theme.border_subtle,
-                ButtonVariant::Danger => theme.border_subtle,
+                ButtonVariant::Danger => theme.danger.opacity(0.35),
                 ButtonVariant::Ghost => gpui::transparent_black(),
             })
             .bg(fill)
             .text_color(fg)
             .text_size(px(if self.compact { 12. } else { 13. }))
             .font_weight(gpui::FontWeight::SEMIBOLD)
-            .h(px(if self.compact { 32. } else { 38. }))
-            .px(px(if self.compact { 10. } else { 15. }));
+            .h(px(if self.compact { 30. } else { 36. }))
+            .px(px(if self.compact { 11. } else { 16. }));
         if self.equal {
             el = el.flex_1().min_w_0();
         }
