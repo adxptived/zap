@@ -9,9 +9,21 @@
 </p>
 
 <p align="center">
-  <a href="https://github.com/adxptived/zap/releases/latest"><img src="https://img.shields.io/github/v/release/adxptived/zap" alt="Latest release" /></a>
-  <a href="https://github.com/adxptived/zap/actions/workflows/ci.yml"><img src="https://img.shields.io/github/actions/workflows/ci.yml/badge.svg" alt="CI" /></a>
-  <a href="LICENSE.txt"><img src="https://img.shields.io/badge/license-Apache--2.0-blue" alt="License" /></a>
+  <a href="https://github.com/adxptived/zap/releases/latest"><img src="https://img.shields.io/github/v/release/adxptived/zap?style=flat-square&color=2563eb" alt="Latest release" /></a>
+  <a href="https://github.com/adxptived/zap/releases"><img src="https://img.shields.io/github/downloads/adxptived/zap/total?style=flat-square&color=16a34a" alt="Total downloads" /></a>
+  <a href="https://github.com/adxptived/zap/stargazers"><img src="https://img.shields.io/github/stars/adxptived/zap?style=flat-square&color=eab308" alt="GitHub stars" /></a>
+  <a href="https://github.com/adxptived/zap/actions/workflows/ci.yml"><img src="https://img.shields.io/github/actions/workflow/status/adxptived/zap/ci.yml?style=flat-square&label=CI" alt="CI" /></a>
+  <img src="https://img.shields.io/badge/platform-Windows%2010%2F11%20%7C%20Linux%20CLI-0078D6?style=flat-square" alt="Platform" />
+  <a href="LICENSE.txt"><img src="https://img.shields.io/badge/license-Apache--2.0-64748b?style=flat-square" alt="License" /></a>
+</p>
+
+<p align="center">
+  <a href="#benchmarks">Benchmarks</a> •
+  <a href="#install">Install</a> •
+  <a href="#command-line">CLI</a> •
+  <a href="#windows-explorer--gpui-app">Explorer &amp; GUI</a> •
+  <a href="#safety">Safety</a> •
+  <a href="#building--packaging">Building</a>
 </p>
 
 Zap is a Rust-powered Windows-first deleter built on direct NT kernel APIs (`NtOpenFile`, `NtQueryDirectoryFile`, `NtSetInformationFile` with POSIX delete) and NTFS-aware parallel traversal. It deletes massive `node_modules`, `target`, and Read-Only `.git/objects` trees **4×–56× faster** than Windows built-ins while using only **~11 MiB RAM** and preserving strict anti-TOCTOU and protected-path safety.
@@ -50,6 +62,20 @@ Median wall-clock time on Windows 11 (AMD Ryzen 7 6800H, NVMe SSD, NTFS, synthet
 
 > **Peak RAM:** Zap stays at **~11–12 MiB** (vs 23 MiB for `FastCopy`, 37 MiB for Node `fs.rmSync`, 53 MiB for `Bun`, and 72 MiB for PowerShell `Remove-Item`).  
 > See [docs/BENCHMARKS.md](docs/BENCHMARKS.md) for full tables (including `robocopy /MIR`, Node.js `fs.rmSync`, Python `shutil.rmtree`, peak RAM, stability stress suite, and the reproducible scripts [benchmarks/compare_tools.ps1](benchmarks/compare_tools.ps1) and [benchmarks/stability_check.ps1](benchmarks/stability_check.ps1)).
+
+---
+
+## Install
+
+| Method | Best for | How to install |
+| --- | --- | --- |
+| **Windows Installer** | Explorer menu + GPUI app + CLI on `PATH` | Download `Zap-Setup.exe` from [GitHub Releases](https://github.com/adxptived/zap/releases/latest) |
+| **Portable ZIP** | USB / no installer required | Download `Zap-Portable.zip` from [GitHub Releases](https://github.com/adxptived/zap/releases/latest) and extract |
+| **Winget** | Windows package manager | `winget install adxptived.Zap` (manifest in [dist/winget](dist/winget/adxptived.Zap.yaml)) |
+| **Scoop** | Developer CLI workflow | `scoop install dist/scoop/zap.json` (manifest in [dist/scoop](dist/scoop/zap.json)) |
+| **From source** | Latest commit / Linux CLI | `cargo build --locked --profile release-optimized` |
+
+> Verify release downloads against the published `SHA256SUMS` file on each release page.
 
 ---
 
@@ -129,11 +155,11 @@ Right-clicking empty space inside a folder offers **Zap: Delete open folder…**
 
 Open **Zap Settings** from the Start menu, the dialog, or `zapg --settings`:
 
-- language (system, English, Russian) and light/dark theme;
-- Explorer menu layout (submenu or flat, icons, actions, Shift-only);
-- default action, impact profile, worker threads, auto-yield on battery, auto-close, failure messages;
-- status HUD placement (monitor, corner/custom offsets, auto-dismiss delay);
-- operation journal (`%LOCALAPPDATA%\zap\journal.log`) and rotating diagnostics (`%LOCALAPPDATA%\zap\diagnostics.log`, 5 MB cap).
+- **Menu presets:** one-click profiles (**Standard**, **Minimal**, **Safe**, **Full**, **Shift only**, plus automatic **Custom** indicator) with live preview and distinct native Windows icons per action;
+- **Explorer menu customization:** submenu (`Zap ›`) or flat list, action toggles, optional folder-background commands (*Delete open folder…*, *Empty this folder…*, *Clean dev artifacts…*), and Shift-only mode;
+- **Appearance & language:** system/English/Russian UI and System/Light/Dark theme;
+- **Engine & safety:** default action, impact profile (`low`/`balanced`/`fast`), worker threads, auto-yield on battery, instant vacate, silent-delete confirmation thresholds, and custom protected paths;
+- **Status HUD & logs:** monitor/corner/custom HUD placement, auto-dismiss delay, operation journal (`%LOCALAPPDATA%\zap\journal.log`), and rotating diagnostics (`%LOCALAPPDATA%\zap\diagnostics.log`, 5 MB cap).
 
 ---
 

@@ -1,0 +1,24 @@
+name: Feature request
+description: Suggest an improvement or new capability for Zap
+title: "[feat]: "
+labels: ["enhancement"]
+body:
+  - type: textarea
+    id: problem
+    attributes:
+      label: Problem or use case
+      description: What workflow or pain point would this improve?
+    validations:
+      required: true
+  - type: textarea
+    id: proposal
+    attributes:
+      label: Proposed solution
+      description: Describe the CLI flag, GUI behavior, or Explorer menu change you have in mind.
+    validations:
+      required: true
+  - type: textarea
+    id: safety
+    attributes:
+      label: Safety considerations
+      description: Optional notes on confirmation gates, protected paths, or destructive edge cases.

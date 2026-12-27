@@ -1,0 +1,45 @@
+name: Bug report
+description: Report a crash, incorrect behavior, or safety issue in Zap
+title: "[bug]: "
+labels: ["bug"]
+body:
+  - type: textarea
+    id: summary
+    attributes:
+      label: What happened?
+      description: Clear description of the bug and what you expected instead.
+    validations:
+      required: true
+  - type: dropdown
+    id: component
+    attributes:
+      label: Component
+      options:
+        - CLI (zap.exe)
+        - GUI (zapg.exe)
+        - Explorer context menu / zapw.exe / zap_shell.dll
+        - Installer / Portable package
+    validations:
+      required: true
+  - type: input
+    id: version
+    attributes:
+      label: Zap version & Windows build
+      placeholder: "e.g. Zap 1.4.0, Windows 11 24H2 (26100)"
+    validations:
+      required: true
+  - type: textarea
+    id: repro
+    attributes:
+      label: Steps to reproduce
+      description: Please use disposable test folders (never share private paths or credentials).
+      placeholder: |
+        1. Run `zap --dry-run ...`
+        2. Observe ...
+    validations:
+      required: true
+  - type: textarea
+    id: logs
+    attributes:
+      label: Output or sanitized diagnostics
+      description: Optional output from `--json` or relevant sanitized lines from `%LOCALAPPDATA%\zap\diagnostics.log`.
