@@ -389,6 +389,14 @@ fn cli09_journal_default_explicit_count_and_disable() {
             && !text.contains("not-recorded"),
         "{all:?}"
     );
+    let json = t.cli(&["--json", "--journal"]);
+    ok(&json);
+    let json: serde_json::Value = serde_json::from_slice(&json.stdout).unwrap();
+    let entries = json["entries"].as_array().unwrap();
+    assert_eq!(entries.len(), 2);
+    assert_eq!(entries[0]["status"], "succeeded");
+    let recorded = Path::new(entries[0]["path"].as_str().unwrap());
+    assert!(recorded.is_absolute() && recorded.ends_with("first-recorded"));
     let latest = t.cli(&["--journal", "1"]);
     ok(&latest);
     let text = out(&latest);
@@ -658,4 +666,107 @@ fn batch_preserves_origin_working_directory() {
     assert_eq!(fs::read(guard_a).unwrap(), b"guard A");
     assert_eq!(fs::read(guard_b).unwrap(), b"guard B");
     assert_batch_drained(&t);
+}
+
+#[test]
+fn cli21_schema_help_json_print_skill_and_completions() {
+    let t = Area::new();
+
+    let schema_out = t.cli(&["--schema"]);
+    ok(&schema_out);
+    assert!(schema_out.stderr.is_empty());
+    let schema: serde_json::Value = serde_json::from_slice(&schema_out.stdout).unwrap();
+    assert_eq!(schema["schema_version"], 1);
+    assert_eq!(schema["tool"], "zap");
+    assert!(schema["flags"].as_array().is_some_and(|a| !a.is_empty()));
+
+    let help_json_out = t.cli(&["--help", "--json"]);
+    ok(&help_json_out);
+    assert!(help_json_out.stderr.is_empty());
+    let help_schema: serde_json::Value = serde_json::from_slice(&help_json_out.stdout).unwrap();
+    assert_eq!(help_schema, schema);
+
+    let skill_out = t.cli(&["--print-skill"]);
+    ok(&skill_out);
+    assert!(skill_out.stderr.is_empty());
+    let skill_text = out(&skill_out);
+    assert!(skill_text.contains("--dry-run") && skill_text.contains("--expect-plan"));
+
+    let ps_out = t.cli(&["--completions", "powershell"]);
+    ok(&ps_out);
+    assert!(ps_out.stderr.is_empty());
+    let ps_text = out(&ps_out);
+    assert!(ps_text.contains("Register-ArgumentCompleter") && ps_text.contains("--schema"));
+
+    assert!(!t.journal().exists());
+}
+
+#[test]
+fn cli22_contents_only_and_prune_empty() {
+    let t = Area::new();
+    let inner_a = t.file("box/a.txt", b"aaa");
+    let inner_b = t.file("box/nested/b.txt", b"bbb");
+    quiet(&t.cli(&[
+        "--yes",
+        "--silent",
+        "--no-journal",
+        "--contents-only",
+        "box",
+    ]));
+    assert!(t.path("box").is_dir(), "root directory must be preserved");
+    assert!(!inner_a.exists() && !inner_b.exists());
+    assert_eq!(fs::read_dir(t.path("box")).unwrap().count(), 0);
+
+    let prune_target = t.file("tree/drop/old.tmp", b"tmp");
+    let keep_file = t.file("tree/keep/stay.txt", b"keep");
+    quiet(&t.cli(&[
+        "--yes",
+        "--silent",
+        "--no-journal",
+        "--include",
+        "*.tmp",
+        "--prune-empty",
+        "tree",
+    ]));
+    assert!(!prune_target.exists());
+    assert!(
+        !t.path("tree/drop").exists(),
+        "empty subdir should be pruned"
+    );
+    assert_eq!(fs::read(&keep_file).unwrap(), b"keep");
+}
+
+#[test]
+fn cli23_sweep_json_discovers_and_optionally_deletes_artifacts() {
+    let t = Area::new();
+    t.file("proj/Cargo.toml", b"[package]\nname = \"demo\"\n");
+    let artifact = t.file("proj/target/debug/app.bin", &[7u8; 256]);
+    let decoy = t.file("decoy/target/keep.bin", &[9u8; 64]);
+
+    let scan_out = t.cli(&["sweep", "--json", "."]);
+    ok(&scan_out);
+    let scan_json: serde_json::Value = serde_json::from_slice(&scan_out.stdout).unwrap();
+    assert_eq!(scan_json["kind"], "sweep");
+    assert_eq!(scan_json["total_bytes"], 256);
+    assert_eq!(scan_json["total_files"], 1);
+    assert!(scan_json.get("deleted").is_none());
+    let candidates = scan_json["candidates"].as_array().unwrap();
+    assert_eq!(candidates.len(), 1);
+    assert_eq!(candidates[0]["kind"], "rust-target");
+    assert_eq!(candidates[0]["marker"], "Cargo.toml");
+    assert!(artifact.is_file(), "sweep without --yes must not delete");
+    assert!(decoy.is_file());
+
+    let del_out = t.cli(&["sweep", "--json", "--yes", "--no-journal", "."]);
+    ok(&del_out);
+    let del_json: serde_json::Value = serde_json::from_slice(&del_out.stdout).unwrap();
+    assert_eq!(del_json["kind"], "sweep");
+    let deleted = del_json["deleted"].as_array().unwrap();
+    assert_eq!(deleted.len(), 1);
+    assert_eq!(deleted[0]["status"], "succeeded");
+    assert!(!t.path("proj/target").exists());
+    assert!(
+        decoy.is_file(),
+        "unverified decoy target must remain intact"
+    );
 }

@@ -57,8 +57,8 @@ fn menu_matrix_all_512_configs_and_eight_query_conditions() {
                 let with_group = layout == "submenu" && has_selection_verbs;
                 assert_eq!(
                     keys.len(),
-                    usize::from(has_selection_verbs) * actions.len() * 5
-                        + usize::from(with_group) * 2
+                    usize::from(has_selection_verbs) * actions.len() * 3
+                        + usize::from(with_group)
                         + usize::from(has_bg) * 2
                 );
                 assert!(key(&keys, r"*\shellex\ContextMenuHandlers\Zap").is_none());
@@ -90,30 +90,28 @@ fn menu_matrix_all_512_configs_and_eight_query_conditions() {
                                 format!(r#""C:\Запуск Zap\{exe}.exe" --com-server {arg}"#).as_str()
                             )
                         );
-                        for surface in ["*", "Directory"] {
-                            let base = format!(r"{surface}\shell");
-                            let name = if with_group {
-                                let parent = key(&keys, &format!(r"{base}\zap")).unwrap();
-                                assert_eq!(value(parent, "SubCommands"), Some(""));
-                                assert_eq!(value(parent, "Extended"), has(2).then_some(""));
-                                format!(r"{base}\zap\shell\zap-{suffix}")
-                            } else {
-                                format!(r"{base}\zap-{suffix}")
-                            };
-                            let verb = key(&keys, &name).unwrap();
-                            assert_eq!(
-                                value(verb, "MUIVerb"),
-                                Some(action.label(cfg.language, cfg.layout))
-                            );
-                            assert_eq!(value(verb, "MultiSelectModel"), Some("Player"));
-                            assert_eq!(value(verb, "Icon").is_some(), has(1));
-                            assert_eq!(
-                                value(verb, "Extended"),
-                                (has(2) && !with_group).then_some("")
-                            );
-                            let target = key(&keys, &format!(r"{name}\DropTarget")).unwrap();
-                            assert_eq!(value(target, "CLSID"), Some(id));
-                        }
+                        let base = r"AllFilesystemObjects\shell";
+                        let name = if with_group {
+                            let parent = key(&keys, &format!(r"{base}\zap")).unwrap();
+                            assert_eq!(value(parent, "SubCommands"), Some(""));
+                            assert_eq!(value(parent, "Extended"), has(2).then_some(""));
+                            format!(r"{base}\zap\shell\zap-{suffix}")
+                        } else {
+                            format!(r"{base}\zap-{suffix}")
+                        };
+                        let verb = key(&keys, &name).unwrap();
+                        assert_eq!(
+                            value(verb, "MUIVerb"),
+                            Some(action.label(cfg.language, cfg.layout))
+                        );
+                        assert_eq!(value(verb, "MultiSelectModel"), Some("Player"));
+                        assert_eq!(value(verb, "Icon").is_some(), has(1));
+                        assert_eq!(
+                            value(verb, "Extended"),
+                            (has(2) && !with_group).then_some("")
+                        );
+                        let target = key(&keys, &format!(r"{name}\DropTarget")).unwrap();
+                        assert_eq!(value(target, "CLSID"), Some(id));
                     }
                 }
                 let bg = key(&keys, r"Directory\Background\shell\zap");
@@ -138,7 +136,7 @@ fn menu_matrix_all_512_configs_and_eight_query_conditions() {
                             key(&keys, r"Directory\Background\shell\zap\command").unwrap(),
                             ""
                         ),
-                        Some(r#""C:\Запуск Zap\zapg.exe" "%V""#)
+                        Some(r#""C:\Запуск Zap\zapg.exe" "%V\.""#)
                     );
                 }
                 let visible_actions = if has_selection_verbs {
@@ -336,4 +334,136 @@ fn malformed_hdrop_rejected_before_dispatch() {
     header.extend_from_slice(&[b'x', 0, 0, 0]); // single NUL is not a complete DROPFILES list
     assert!(shell_paths::parse_hdrop_wide(&header).is_none());
     assert!(shell_paths::parse_hdrop_ansi_bytes(&header).is_none());
+}
+
+#[cfg(windows)]
+fn parse_windows_command_line(cmd: &str) -> Vec<String> {
+    use std::ffi::c_void;
+    #[link(name = "shell32")]
+    extern "system" {
+        fn CommandLineToArgvW(lp_cmd_line: *const u16, p_num_args: *mut i32) -> *mut *mut u16;
+    }
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn LocalFree(h_mem: *mut c_void) -> *mut c_void;
+    }
+    let wide: Vec<u16> = cmd.encode_utf16().chain(std::iter::once(0)).collect();
+    let mut argc: i32 = 0;
+    // SAFETY: `wide` is NUL-terminated and `argc` is a valid out-pointer.
+    let argv = unsafe { CommandLineToArgvW(wide.as_ptr(), &mut argc) };
+    assert!(!argv.is_null(), "CommandLineToArgvW failed for: {cmd}");
+    let count = usize::try_from(argc).expect("negative argc");
+    let mut args = Vec::with_capacity(count);
+    // SAFETY: `argv` points to `count` NUL-terminated UTF-16 strings allocated by Windows.
+    unsafe {
+        for i in 0..count {
+            let ptr = *argv.add(i);
+            let mut len = 0;
+            while *ptr.add(len) != 0 {
+                len += 1;
+            }
+            args.push(String::from_utf16(std::slice::from_raw_parts(ptr, len)).unwrap());
+        }
+        LocalFree(argv.cast::<c_void>());
+    }
+    args
+}
+
+#[test]
+fn background_command_parses_drive_root_and_subdir_cleanly() {
+    let targets = MenuTargets {
+        zapg: PathBuf::from(r"C:\Запуск Zap\zapg.exe"),
+        zapw: PathBuf::from(r"C:\Запуск Zap\zapw.exe"),
+        zap_shell: PathBuf::from(r"C:\Запуск Zap\zap_shell.dll"),
+    };
+    let keys = plan(&Settings::default(), &targets);
+    let template = value(
+        key(&keys, r"Directory\Background\shell\zap\command").unwrap(),
+        "",
+    )
+    .unwrap();
+    assert_eq!(template, r#""C:\Запуск Zap\zapg.exe" "%V\.""#);
+
+    #[cfg(windows)]
+    for (expanded_v, expected) in [
+        (r"C:\", r"C:\"),
+        (r"C:\dir", r"C:\dir"),
+        (r"C:\папка с пробелом", r"C:\папка с пробелом"),
+    ] {
+        let cmd = template.replace("%V", expanded_v);
+        let args = parse_windows_command_line(&cmd);
+        assert_eq!(args.len(), 2, "{cmd}");
+        assert_eq!(args[0], r"C:\Запуск Zap\zapg.exe");
+        assert!(!args[1].contains('"'), "corrupted argument: {}", args[1]);
+        let resolved = std::path::absolute(Path::new(&args[1])).unwrap();
+        assert_eq!(resolved, PathBuf::from(expected));
+    }
+}
+
+#[test]
+fn background_contents_entry_generates_dialog_only_command_and_cleans_up() {
+    let targets = MenuTargets {
+        zapg: PathBuf::from(r"C:\Запуск Zap\zapg.exe"),
+        zapw: PathBuf::from(r"C:\Запуск Zap\zapw.exe"),
+        zap_shell: PathBuf::from(r"C:\Запуск Zap\zap_shell.dll"),
+    };
+
+    // Default settings keep show_background_contents = false.
+    let default_keys = plan(&Settings::default(), &targets);
+    assert!(key(&default_keys, r"Directory\Background\shell\zap_contents").is_none());
+
+    for (language, expected_label) in [
+        ("en", "Zap: Empty this folder…"),
+        ("ru", "Zap: очистить содержимое этой папки…"),
+    ] {
+        for (icons, shift_only) in [(true, false), (false, true)] {
+            let ini = format!(
+                "language={language}\nmenu.enabled=true\nmenu.icons={icons}\nmenu.shift_only={shift_only}\nmenu.background=true\nmenu.background_contents=true\n"
+            );
+            let settings = Settings::parse(&ini);
+            assert!(settings.menu.show_background_contents);
+            let keys = plan(&settings, &targets);
+
+            let entry = key(&keys, r"Directory\Background\shell\zap_contents").unwrap();
+            assert_eq!(value(entry, "MUIVerb"), Some(expected_label));
+            assert_eq!(value(entry, "Position"), Some("Bottom"));
+            assert_eq!(
+                value(entry, "Icon"),
+                icons.then_some(r#""C:\Запуск Zap\zapg.exe",0"#)
+            );
+            assert_eq!(value(entry, "Extended"), shift_only.then_some(""));
+
+            let template = value(
+                key(&keys, r"Directory\Background\shell\zap_contents\command").unwrap(),
+                "",
+            )
+            .unwrap();
+            assert_eq!(
+                template,
+                r#""C:\Запуск Zap\zapg.exe" --contents-only "%V\.""#
+            );
+            assert!(!template.contains("zapw"));
+            assert!(!template.contains("--yes"));
+
+            #[cfg(windows)]
+            for (expanded_v, expected) in [
+                (r"C:\", r"C:\"),
+                (r"C:\dir", r"C:\dir"),
+                (r"C:\папка с пробелом", r"C:\папка с пробелом"),
+            ] {
+                let cmd = template.replace("%V", expanded_v);
+                let args = parse_windows_command_line(&cmd);
+                assert_eq!(args.len(), 3, "{cmd}");
+                assert_eq!(args[0], r"C:\Запуск Zap\zapg.exe");
+                assert_eq!(args[1], "--contents-only");
+                assert!(!args[2].contains('"'), "corrupted argument: {}", args[2]);
+                let resolved = std::path::absolute(Path::new(&args[2])).unwrap();
+                assert_eq!(resolved, PathBuf::from(expected));
+            }
+        }
+    }
+
+    // Disabling menu suppresses background_contents too.
+    let disabled = Settings::parse("menu.enabled=false\nmenu.background_contents=true\n");
+    assert!(plan(&disabled, &targets).is_empty());
 }
