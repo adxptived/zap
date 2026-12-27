@@ -2,7 +2,7 @@
 
 ## Before changing code
 
-- Read `AGENTS.md` before editing.
+- Read `SECURITY.md` and `.github/commit-convention.md` before editing.
 - Keep changes focused; Zap deletes user data and safety regressions are release blockers.
 - Never use `--yes` on personal or production data. Use disposable test directories.
 - Do not add secrets, credentials, local settings, generated installers, or machine-specific files.
@@ -39,7 +39,7 @@ UI changes should include screenshots or a short recording when practical. Chang
 
 ## Releases
 
-- Update `CHANGELOG.md` with user-facing English notes.
+- Follow [.github/changelog-convention.md](.github/changelog-convention.md) when updating `CHANGELOG.md`.
 - Build and verify the installer and portable archive.
 - Publish SHA-256 checksums for release artifacts.
 - Do not claim Authenticode signing unless signing verification passed.

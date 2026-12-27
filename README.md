@@ -198,7 +198,7 @@ cargo clippy --locked --workspace --all-targets -- -D warnings
 cargo test --locked --workspace -- --test-threads=1
 ```
 
-Contributor guidelines and module layout: [AGENTS.md](AGENTS.md) · Changelog: [CHANGELOG.md](CHANGELOG.md).
+Contributing guide: [CONTRIBUTING.md](CONTRIBUTING.md) · Security policy: [SECURITY.md](SECURITY.md) · Changelog: [CHANGELOG.md](CHANGELOG.md).
 
 ## License
 

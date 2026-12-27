@@ -1,0 +1,84 @@
+name: Nightly
+
+on:
+  schedule:
+    # Run daily at 03:00 UTC
+    - cron: "0 3 * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: nightly-release
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  nightly-windows:
+    name: Build & Publish Nightly (Windows x64)
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Check for new commits since last nightly
+        id: check
+        shell: powershell
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $shortSha = (git rev-parse --short HEAD).Trim()
+          $dateTag = (Get-Date).ToUniversalTime().ToString('yyyy-MM-dd')
+          "short_sha=$shortSha" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+          "date_tag=$dateTag" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+          if ($env:GITHUB_EVENT_NAME -eq 'workflow_dispatch') {
+            "should_build=true" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+            exit 0
+          }
+          $nightlySha = (git rev-parse --verify "refs/tags/nightly" 2>$null)
+          $headSha = (git rev-parse HEAD).Trim()
+          if ($nightlySha -and $nightlySha.Trim() -eq $headSha) {
+            Write-Host "No new commits since last nightly ($shortSha); skipping build."
+            "should_build=false" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+          } else {
+            "should_build=true" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+          }
+      - name: Run workspace tests
+        if: steps.check.outputs.should_build == 'true'
+        run: cargo test --locked --workspace -- --test-threads=1
+      - name: Build optimized installer & portable archive
+        if: steps.check.outputs.should_build == 'true'
+        shell: powershell
+        run: .\rebuild.ps1 -Full
+      - name: Run stability & safety stress suite
+        if: steps.check.outputs.should_build == 'true'
+        shell: powershell
+        run: .\benchmarks\stability_check.ps1 -ZapExe .\bin\zap.exe
+      - name: Move nightly tag to HEAD
+        if: steps.check.outputs.should_build == 'true'
+        shell: powershell
+        run: |
+          $ErrorActionPreference = 'Stop'
+          git tag -f nightly HEAD
+          git push -f origin refs/tags/nightly
+      - name: Publish Nightly Pre-release
+        if: steps.check.outputs.should_build == 'true'
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: nightly
+          name: Zap Nightly (${{ steps.check.outputs.date_tag }} · ${{ steps.check.outputs.short_sha }})
+          prerelease: true
+          make_latest: false
+          files: |
+            dist/output/Zap-Setup.exe
+            dist/output/Zap-Portable.zip
+            dist/output/SHA256SUMS
+          body: |
+            Automated nightly build from `main` commit `${{ github.sha }}` (${{ steps.check.outputs.date_tag }}).
+
+            > **Warning:** Nightly builds are pre-release snapshots for testing. For daily use, prefer the [latest stable release](https://github.com/adxptived/zap/releases/latest).
+            > Verify downloads against `SHA256SUMS`.

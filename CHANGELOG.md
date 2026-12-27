@@ -4,7 +4,9 @@ All notable changes to this project will be documented in this file.
 
 ## [Unreleased]
 
-### Security & Safety Fixes
+## [2.0.0] - 2026-12-27
+
+### Security
 
 - **Shortcuts (`.lnk`) in the Explorer context menu no longer delete their target** — shell registration moved from `*` / `Directory` to `AllFilesystemObjects` so deleting a shortcut removes only the `.lnk` file itself.
 - **GUI file picker no longer dereferences `.lnk` shortcuts** — native `IFileOpenDialog` now sets `FOS_NODEREFERENCELINKS`.
@@ -15,19 +17,18 @@ All notable changes to this project will be documented in this file.
 
 ### Added
 
+- **Explorer context menu presets & native icons** — 5 one-click menu profiles (**Standard**, **Minimal**, **Safe**, **Full**, **Shift only** + automatic **Custom** indicator), distinct Windows shell icons per action, and optional folder-background **Empty this folder…** and **Clean dev artifacts…** (`--sweep`) commands.
 - **Lock Inspector, Watch & Retry, and Schedule on Reboot** — read-only Windows Restart Manager lookup shows which process holds a locked file (`locked_by` in CLI/GUI), with background Watch & Retry and `MOVEFILE_DELAY_UNTIL_REBOOT` scheduling (plus pending-entry management in Settings).
-- **New deletion modes & guardrails** — `--contents-only` (including optional background menu entry), `--prune-empty`, `--instant-vacate` (atomic same-volume rename-then-delete), `--quarantine` (local `.zap-quarantine` with restore/purge), `--max-size`, `--shred-passes N`, silent-delete escalation thresholds, and battery Auto-Yield.
+- **New deletion modes & guardrails** — `--contents-only`, `--prune-empty`, `--instant-vacate` (frees directory path in < 1 ms via `MoveFileExW`), `--quarantine`, `--max-size`, `--shred-passes N`, silent-delete escalation thresholds, and battery Auto-Yield.
 - **Developer & hygiene tools** — `zap sweep` (marker-verified build artifact scanner in CLI and GUI), `--git-ignored` with `--keep-secrets`, and named Cleanup Recipes (`recipes.ini`).
-- **AI-Agent Ready CLI & MCP** — `--schema` / `--help --json`, `--print-skill` (`SKILL.md`), `--mcp` (stdio MCP server with `zap_preview`, `zap_delete`, `zap_sweep_scan`, `zap_journal`), `--max-files`, `--max-bytes`, `--expect-plan`, `--max-errors`, `--summary-only`, `--json-stream` (NDJSON), `--paths-json`, `--completions powershell|bash|zsh|fish`, `-i` interactive picker, and stable `error_code` / `retryable` / `hint` fields.
-- **GPUI upgrades** — built-in Journal viewer (with 30-day summary and error filter), Dev Artifacts (`sweep`) view, collapsible Queue filters with preview, Smart Risk Badges (Cloud, Git, Network, Hard-link, ADS, Verbatim), Theme selector (`System / Light / Dark`), operation timings breakdown, and async off-UI-thread path inspection.
-- **Windows 11 & ecosystem** — `IExplorerCommand` COM handler in `zap_shell.dll`, WinGet & Scoop manifests, silent-upgrade safety (`CloseApplications=no`), and `docs/INTEGRATIONS.md` for Total Commander / Everything / PowerShell.
+- **AI-Agent Ready CLI & MCP** — `--schema` / `--help --json`, `--print-skill` (`SKILL.md`), `--mcp`, `--max-files`, `--max-bytes`, `--expect-plan`, `--max-errors`, `--summary-only`, `--json-stream` (NDJSON), `--paths-json`, `--completions powershell|bash|zsh|fish`, and `-i` interactive picker.
+- **Refreshed GPUI app** — chrome-silver & steel-blue theme matching the Zap icon, built-in **About** tab (version, GitHub links, update check), Journal viewer, Dev Artifacts (`sweep`) view, collapsible Queue filters, Smart Risk Badges, and async off-UI-thread path inspection.
+- **Windows 11 & packaging** — `IExplorerCommand` COM handler in `zap_shell.dll`, WinGet & Scoop manifests, single `Zap` Start Menu shortcut, automatic cleanup of legacy `turbo-delete` / Roaming `zap` PATH entries, and GitHub Release / Nightly workflows.
 
 ### Performance
 
-- **Multi-directory bulk deletion (<64 files/dir)** parallelized across workers (**2.30× faster**: 823.5 ms → 358.6 ms for 4,000 files across 200 folders).
-- **20 folders × 1,000 files** improved by **46.8%–64.7%** vs 1.4.0 (**4.37×–5.03× faster than `rd /s /q`**).
-- **Single large flat folder (20,000 files)** improved in `fast` mode from 3,279 ms to **2,681 ms** (**+18.2%**, **2.12× faster than `rd /s /q`**).
-- **Directory-listing mtime** — `LastWriteTime` is read directly from `FILE_FULL_DIR_INFO` / `WIN32_FIND_DATAW` without per-file opens (**+5.2%** on `--older-than`).
+- **Direct NT API engine** — switched directory enumeration to `ntdll::NtQueryDirectoryFile(FileDirectoryInformation)` and verification to `NtQueryInformationFile(FileAttributeTagInformation)`, skipped `FILE_OPEN_FOR_BACKUP_INTENT` on regular files (with automatic `STATUS_ACCESS_DENIED` fallback), added zero-allocation `LazyPath` traversal, async 64-file `rayon::scope` streaming for large flat folders, and `depth >= 2` `rayon::join` pipelining for deep trees.
+- **Head-to-head Windows 11 NVMe results** (`zap --impact fast`, `release-optimized`, ~11–12 MiB peak RAM): **4×–56× faster** than Windows built-ins, **1.3×–5.5× faster** than `FastCopy 5.12.1`, **1.6×–7.3× faster** than `Bun`, **+16.5% faster than `rmz 3.3.0`** on Read-Only `.git/objects` (285 ms vs 341 ms), and **+6.3% faster than `rmz 3.3.0`** on 10k flat folders (1,483 ms vs 1,583 ms). See `docs/BENCHMARKS.md`.
 
 ## [1.4.0] - 2026-10-24
 

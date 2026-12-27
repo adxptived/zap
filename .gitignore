@@ -1,40 +1,83 @@
-# Keep repository guidance and agent rules tracked.
+# Keep repository guidance tracked.
 !/.gitignore
-!/AGENTS.md
 !/CONTRIBUTING.md
+!/SECURITY.md
 !/.github/
 !/.github/commit-convention.md
-!/.claude/
-!/.claude/agents/
+!/.github/changelog-convention.md
 
-# Ignore local generated files.
-/target
-/target-*
-/.codex-target
-__pycache__/
-.pytest_cache/
-/tmp-zap*-delete-check-*/
-/screenshot.png
-/assets/zap.ico
-/assets/zap.png
-/assets/*.manifest
-/node_modules
-package.json
-.pnpm-debug.log
-pnpm-lock.yaml
+# Build & packaging outputs
+/target/
+/target-*/
 /build/
 /bin/
 /dist/*.exe
 /dist/output/
 /*.spec
-.codex-target-*/
+
+# Secrets, certificates, credentials & environment files
+.env
+.env.*
+!.env.example
+*.pfx
+*.p12
+*.pvk
+*.spc
+*.cer
+*.crt
+*.pem
+*.key
+*.jks
+*.keystore
+*secret*
+*credential*
+!src/git_ignored.rs
+
+# Machine-local Zap runtime data, settings & logs
+settings.ini
+settings.ini.lock
+recipes.ini
+journal.log
+diagnostics.log
+diagnostics.log.*
+*.log
+*.dmp
+*.mdmp
+
+# Python / test caches
+__pycache__/
+*.pyc
+.pytest_cache/
 pytest-cache-files-*/
-.omg
-# Codex/AI session artifacts
+
+# Local temp, IDE & OS files
+/tmp-zap*-delete-check-*/
+.DS_Store
+Thumbs.db
+desktop.ini
+.vscode/
+.idea/
+*.user
+*.suo
+*.swp
+*~
+
+# Unstaged root assets & local JS tooling
+/screenshot.png
+/assets/zap.ico
+/assets/zap.png
+/assets/*.manifest
+/node_modules/
+package.json
+.pnpm-debug.log
+pnpm-lock.yaml
+
+# Local AI / agent / editor session state
+/AGENTS.md
+/CLAUDE.md
+/.claude/
+/.codex-target*
 /.antigravitycli/
-/write_delete.py
-/AUDIT*.md
-/docs/superpowers/
-/.codex-targetf5l4Um/
-# Local AI-tool state
 /.commandcode/
+/.omg
+/docs/superpowers/

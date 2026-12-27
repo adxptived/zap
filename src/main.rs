@@ -2660,8 +2660,8 @@ mod tests {
     #[test]
     fn test_batch_paths_are_read_from_separate_files() {
         let dir = test_batch_dir();
-        let first = PathBuf::from(r"C:\Users\ilyam\AppData\Local\Temp\.tmpTsDO5HC");
-        let second = PathBuf::from(r"C:\Users\ilyam\AppData\Local\Temp\.tmptNZVas");
+        let first = PathBuf::from(r"C:\Users\alice\AppData\Local\Temp\.tmpTsDO5HC");
+        let second = PathBuf::from(r"C:\Users\alice\AppData\Local\Temp\.tmptNZVas");
 
         batch::write_batch_paths(&dir, std::slice::from_ref(&first)).unwrap();
         batch::write_batch_paths(&dir, std::slice::from_ref(&second)).unwrap();
@@ -2671,7 +2671,7 @@ mod tests {
         assert_eq!(paths, vec![first, second]);
         assert!(!paths
             .iter()
-            .any(|path| { path.to_string_lossy().contains(r".tmpTsDO5HC:\Users\ilyam") }));
+            .any(|path| { path.to_string_lossy().contains(r".tmpTsDO5HC:\Users\alice") }));
 
         let _ = fs::remove_dir_all(&dir);
     }

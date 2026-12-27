@@ -1,0 +1,81 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*.*.*"
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Release tag to publish (e.g. v1.5.0)"
+        required: true
+        type: string
+      prerelease:
+        description: "Mark release as prerelease"
+        required: false
+        default: false
+        type: boolean
+
+permissions:
+  contents: write
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  verify:
+    name: Format, Clippy & Tests
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+      - uses: Swatinem/rust-cache@v2
+      - name: Check formatting
+        run: cargo fmt --all -- --check
+      - name: Clippy (deny warnings)
+        run: cargo clippy --locked --workspace --all-targets -- -D warnings
+      - name: Run workspace tests
+        run: cargo test --locked --workspace -- --test-threads=1
+
+  release-windows:
+    name: Build & Publish Windows Release
+    runs-on: windows-latest
+    needs: [verify]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Build optimized installer & portable archive
+        shell: powershell
+        run: .\rebuild.ps1 -Full
+      - name: Run stability & safety stress suite
+        shell: powershell
+        run: .\benchmarks\stability_check.ps1 -ZapExe .\bin\zap.exe
+      - name: Verify release artifacts & checksums
+        shell: powershell
+        run: |
+          $ErrorActionPreference = 'Stop'
+          foreach ($f in @('dist/output/Zap-Setup.exe', 'dist/output/Zap-Portable.zip', 'dist/output/SHA256SUMS')) {
+            if (-not (Test-Path -LiteralPath $f)) { throw "Missing artifact: $f" }
+          }
+          Get-Content dist/output/SHA256SUMS
+      - name: Publish GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ inputs.tag || github.ref_name }}
+          name: Zap ${{ inputs.tag || github.ref_name }}
+          prerelease: ${{ inputs.prerelease || contains(github.ref_name, '-') }}
+          generate_release_notes: true
+          files: |
+            dist/output/Zap-Setup.exe
+            dist/output/Zap-Portable.zip
+            dist/output/SHA256SUMS
+          body: |
+            ### Downloads
+            - **`Zap-Setup.exe`** — Windows installer (CLI, GPUI app, Explorer context menu)
+            - **`Zap-Portable.zip`** — Portable binaries (`zap.exe`, `zapw.exe`, `zapg.exe`, `zap_shell.dll`)
+            - **`SHA256SUMS`** — SHA-256 checksums for all packages
+
+            > Note: Artifacts are unsigned unless Authenticode signing is configured in repository secrets. Verify downloads against `SHA256SUMS`.
