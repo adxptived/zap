@@ -1,0 +1,39 @@
+# yaml-language-server: $schema=https://aka.ms/winget-manifest.singleton.1.6.0.schema.json
+
+PackageIdentifier: adxptived.Zap
+PackageVersion: 1.4.0
+PackageLocale: en-US
+Publisher: adxptived
+PublisherUrl: https://github.com/adxptived
+PublisherSupportUrl: https://github.com/adxptived/zap/issues
+PackageName: Zap
+PackageUrl: https://github.com/adxptived/zap
+License: Apache-2.0
+LicenseUrl: https://github.com/adxptived/zap/blob/main/LICENSE.txt
+ShortDescription: Fast, safe Windows directory deletion CLI, GUI, and Explorer integration.
+Tags:
+  - cli
+  - delete
+  - explorer
+  - fast
+  - filesystem
+  - parallel
+  - rust
+  - windows
+InstallerType: inno
+Scope: user
+UpgradeBehavior: install
+InstallerSwitches:
+  Silent: /SILENT /NORESTART
+  SilentWithProgress: /SILENT /NORESTART
+  Custom: /VERYSILENT /NORESTART
+Commands:
+  - zap
+  - zapg
+  - zapw
+Installers:
+  - Architecture: x64
+    InstallerUrl: https://github.com/adxptived/zap/releases/download/v1.4.0/Zap-Setup.exe
+    InstallerSha256: 03A59F72A5EBAA08B61DF2DA2296FE9A22346DFC2D5F0C7355E5CDF17F02FC68
+ManifestType: singleton
+ManifestVersion: 1.6.0

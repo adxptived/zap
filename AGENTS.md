@@ -13,7 +13,7 @@ Zap is a Rust 2021 Windows-first CLI for fast, safe directory deletion. It uses 
 - `src/protect.rs`, `src/shred.rs`, `src/recycle.rs`: safety guards, secure deletion, Recycle Bin integration.
 - `src/status.rs`, `src/settings.rs`, `src/trace.rs`: status HUD, persisted settings, diagnostics.
 - `src/context_menu.rs`, `src/shell_verb.rs`, `src/shell_ext/`: Explorer registration, COM selection transport, shell extension.
-- `src/bin/zapg/`: GUI app, app state, GPUI and legacy UI, settings and progress screens.
+- `src/bin/zapg/`: GUI app, app state, GPUI UI, settings and progress screens.
 - `src/bin/zapw.rs`: silent/windowless deletion and Explorer feedback.
 - `src/journal.rs`, `src/messages.rs`, `src/parallelism.rs`, `src/stop.rs`, `src/path_utils.rs`: shared infrastructure.
 - `dist/`, `rebuild.ps1`, `rebuild.bat`, `bin/`, `assets/`: installer, packaging, staged binaries, assets.
@@ -63,7 +63,7 @@ Never run destructive commands against user data. Use disposable temporary direc
 
 ## UI and Explorer rules
 
-- Keep GPUI and legacy UI behavior aligned when both are built.
+- GPUI is the single Windows UI (non-Windows builds run controller and unit tests only).
 - Partial success must be explicit: show successful, failed, skipped, and pending counts separately; list failed paths and localized reasons; retain retry, admin retry, copy-report, and journal actions.
 - Alternative file managers must receive clear feedback when selection transport fails; never silently exit.
 - Context-menu `plan()`/`preview()` are pure contracts and must remain localized, deterministic, safe for Unicode/long paths, and tested for multi-selection, layout, icons, Shift-only mode, and stale-key cleanup.

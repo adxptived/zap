@@ -30,7 +30,13 @@ SolidCompression=yes
 PrivilegesRequired=lowest
 ChangesEnvironment=yes
 DisableDirPage=no
-UsePreviousAppDir=no
+; Upgrade in place: a second copy would leave the old one first on PATH.
+UsePreviousAppDir=yes
+; Never forcefully close Explorer or interrupt an in-progress zapw.exe/zapg.exe
+; deletion during interactive or /SILENT / /VERYSILENT upgrades. Locked binaries
+; use restartreplace and zap_shell.dll is safely renamed in PrepareShellExtension.
+CloseApplications=no
+RestartApplications=no
 
 [Messages]
 SetupWindowTitle = Zap Setup
@@ -39,13 +45,17 @@ SetupWindowTitle = Zap Setup
 Name: "english"; MessagesFile: "compiler:Default.isl"
 
 [Files]
-Source: "..\bin\zap.exe"; DestDir: "{app}\bin"; Flags: ignoreversion
-Source: "..\bin\zapw.exe"; DestDir: "{app}\bin"; Flags: ignoreversion
-Source: "..\bin\zapg.exe"; DestDir: "{app}\bin"; Flags: ignoreversion
+Source: "..\bin\zap.exe"; DestDir: "{app}\bin"; Flags: ignoreversion restartreplace uninsrestartdelete
+Source: "..\bin\zapw.exe"; DestDir: "{app}\bin"; Flags: ignoreversion restartreplace uninsrestartdelete
+Source: "..\bin\zapg.exe"; DestDir: "{app}\bin"; Flags: ignoreversion restartreplace uninsrestartdelete
 Source: "..\bin\zap_shell.dll"; DestDir: "{app}\bin"; Flags: ignoreversion uninsrestartdelete; BeforeInstall: PrepareShellExtension
 Source: "..\bin\zapg.exe.manifest"; DestDir: "{app}\bin"; Flags: ignoreversion
 Source: "..\bin\zapw.exe.manifest"; DestDir: "{app}\bin"; Flags: ignoreversion
 Source: "..\bin\zap.ico"; DestDir: "{app}\bin"; Flags: ignoreversion
+; Optional Windows 11 sparse MSIX package for top-level IExplorerCommand
+; ({9B4C2E1A-7F3D-4A8B-B62E-5C1D8E4A9F31}). Uncomment once ZapSparse.msix is
+; built and signed with a trusted code-signing certificate:
+; Source: "..\dist\msix\ZapSparse.msix"; DestDir: "{app}\bin"; Flags: ignoreversion
 ; NOTE: Don't use "Flags: ignoreversion" on any shared system files
 
 [InstallDelete]
@@ -56,6 +66,10 @@ Type: files; Name: "{app}\bin\unregister-context-menu.exe"
 ; They are harmless and can be cleaned after a reboot.
 ; Start Menu group of the pre-rename "Turbo Delete" installs
 Type: filesandordirs; Name: "{userprograms}\Turbo Delete"
+
+[UninstallDelete]
+; DLLs renamed during upgrades while Explorer had them loaded
+Type: files; Name: "{app}\bin\zap_shell.dll.old*"
 
 [Icons]
 Name: "{group}\Zap"; Filename: "{app}\bin\zapg.exe"
@@ -82,7 +96,8 @@ var
 begin
     // Remove old registrations before copying a DLL that Explorer may have
     // loaded. The notification is asynchronous and never re-enters Explorer
-    // during this installer callback.
+    // during this installer callback. This runs the installed version, which
+    // may not know --quiet yet.
     if FileExists(ExpandConstant('{app}\bin\zapg.exe')) then
         if not RunMenuCommand('--unregister-menu') then
             RaiseException('Could not unregister the old Zap menu.');
@@ -100,11 +115,30 @@ begin
     end;
 end;
 
+procedure RegisterWin11SparsePackageIfPresent();
+var
+    MsixPath, Params: String;
+    Code: Integer;
+begin
+    // Windows 11 top-level IExplorerCommand ({9B4C2E1A-7F3D-4A8B-B62E-5C1D8E4A9F31})
+    // requires a signed sparse MSIX package pointing ExternalLocation to {app}\bin.
+    // When ZapSparse.msix is bundled alongside the binaries, register it silently
+    // without blocking installation if the host is Windows 10 or unsigned.
+    MsixPath := ExpandConstant('{app}\bin\ZapSparse.msix');
+    if not FileExists(MsixPath) then
+        exit;
+    Params := '-NoProfile -ExecutionPolicy Bypass -Command "Add-AppxPackage -Path ''' +
+        MsixPath + ''' -ExternalLocation ''' + ExpandConstant('{app}\bin') + '''"';
+    if not Exec('powershell.exe', Params, '', SW_HIDE, ewWaitUntilTerminated, Code) or (Code <> 0) then
+        Log(Format('Optional Win11 sparse MSIX registration skipped/failed (code %d)', [Code]));
+end;
+
 procedure CurStepChanged(CurStep: TSetupStep);
 begin
     if CurStep = ssPostInstall then begin
         EnvAddPath(ExpandConstant('{app}') +'\bin');
-        RegistrationFailed := not RunMenuCommand('--register-menu');
+        RegistrationFailed := not RunMenuCommand('--register-menu --quiet');
+        RegisterWin11SparsePackageIfPresent();
         if RegistrationFailed then
             SuppressibleMsgBox('Zap files installed, but Explorer menu registration failed.', mbError, MB_OK, IDOK);
     end;
@@ -120,7 +154,7 @@ procedure CurUninstallStepChanged(CurUninstallStep: TUninstallStep);
 begin
     if CurUninstallStep = usUninstall then begin
         if FileExists(ExpandConstant('{app}\bin\zapg.exe')) then
-            if not RunMenuCommand('--unregister-menu') then
+            if not RunMenuCommand('--unregister-menu --quiet') then
                 SuppressibleMsgBox('Could not remove the Zap Explorer menu.', mbError, MB_OK, IDOK);
     end;
     if CurUninstallStep = usPostUninstall

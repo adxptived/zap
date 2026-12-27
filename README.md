@@ -5,144 +5,166 @@
 <h1 align="center">Zap</h1>
 
 <p align="center">
-  Fast folder and file deletion for Windows, right from Explorer.
+  <strong>Fast, handle-safe directory &amp; file deletion for Windows</strong> — CLI, Explorer context menu, and native GPUI app.
 </p>
 
 <p align="center">
   <a href="https://github.com/adxptived/zap/releases/latest"><img src="https://img.shields.io/github/v/release/adxptived/zap" alt="Latest release" /></a>
-  <a href="https://github.com/adxptived/zap/actions/workflows/ci.yml"><img src="https://github.com/adxptived/zap/actions/workflows/ci.yml/badge.svg" alt="CI" /></a>
+  <a href="https://github.com/adxptived/zap/actions/workflows/ci.yml"><img src="https://img.shields.io/github/actions/workflows/ci.yml/badge.svg" alt="CI" /></a>
   <a href="LICENSE.txt"><img src="https://img.shields.io/badge/license-Apache--2.0-blue" alt="License" /></a>
 </p>
 
-> **Zap Next · local GPUI candidate, not an upstream installer.**
-> Build these sources. Old published screenshots and installers do not represent
-> this candidate. Read [Windows verification and fixture instructions](docs/VERIFY_RU.md)
-> before trying it with any files. The GUI runs on Windows. Every Zap-owned window
-> uses GPUI, including worker status, startup errors and structured failure reports.
+Zap is a Rust-powered Windows-first deleter built on direct NT kernel APIs (`NtOpenFile`, `NtQueryDirectoryFile`, `NtSetInformationFile` with POSIX delete) and NTFS-aware parallel traversal. It deletes massive `node_modules`, `target`, and Read-Only `.git/objects` trees **4×–56× faster** than Windows built-ins while using only **~11 MiB RAM** and preserving strict anti-TOCTOU and protected-path safety.
 
-**Large queues.** Folders stream through bounded batches. Explicit input lists have a separate hard limit of 4096 roots and 8 MiB of native path data. An invalid or oversized selection is rejected, not partially executed. For a busy computer start with `--impact low`. Use preview first. Do not substitute the parent folder for a subset of files: this would also select unrelated entries.
+- **Direct NT API engine:** POSIX delete semantics bypass Read-Only flags in a single syscall; `--instant-vacate` frees a directory path in **< 1 ms** (`MoveFileExW`) while physical cleanup finishes in the background.
+- **Safety first:** Handle-relative traversal prevents symlink/junction TOCTOU redirection; drive roots, system directories, and redirected user profile folders are protected; Recycle Bin never silently falls back to permanent deletion.
+- **Native Windows UX:** Explorer context menu (Windows 10 & 11), native GPUI confirmation/settings/HUD (`zapg.exe`), Lock Inspector for locked files, and `zap sweep` for cleaning build artifacts.
+- **Automation & AI-agent ready:** Deterministic `--json` / `--json-stream` (NDJSON), `--expect-plan` digest verification, `--max-files` / `--max-bytes` guardrails, and built-in `--mcp` server.
 
-## Using it
+---
+
+## Benchmarks
+
+Median wall-clock time on Windows 11 (AMD Ryzen 7 6800H, NVMe SSD, NTFS, synthetic disposable trees in `%TEMP%` — lower is better, 🏆 = winner):
+
+### vs Windows Built-ins & Standard Tools
+
+| Scenario | `zap` (default) | `zap --impact fast` | `rd /s /q` | PowerShell `Remove-Item` | GNU `rm -rf` | Winner |
+| --- | ---: | ---: | ---: | ---: | ---: | --- |
+| `node_modules`-like (20,000 files, 2,000 dirs) | 1.85 s | 🏆 **1.72 s** | 7.72 s | 15.36 s | 15.10 s | 🏆 **`zap --impact fast`** (4.5× vs `rd`, 8.8× vs `rm`) |
+| `target`-like build tree (10,000 files, 260 MB) | 0.99 s | 🏆 **0.65 s** | 4.95 s | 6.15 s | 3.82 s | 🏆 **`zap --impact fast`** (7.6× vs `rd`, 5.8× vs `rm`) |
+| Single large flat folder (10,000 files × 2 KB) | 🏆 **3.35 s** | 3.48 s | 5.78 s | 8.75 s | 7.85 s | 🏆 **`zap` (default)** (1.7× vs `rd`, 2.3× vs `rm`) |
+| Deep nested tree (10,000 files, 20 levels) | 1.70 s | 🏆 **0.93 s** | 7.81 s | 17.69 s | 15.47 s | 🏆 **`zap --impact fast`** (8.4× vs `rd`, 16.6× vs `rm`) |
+| Large binaries (200 × 2 MB = 400 MB) | 🏆 **88 ms** | 89 ms | 3.16 s | 312 ms | 192 ms | 🏆 **`zap` (default)** (35.9× vs `rd`, 2.2× vs `rm`) |
+| Read-Only `.git/objects`-like (5,000 files) | 390 ms | 🏆 **306 ms** | 2.54 s | 2.61 s | 17.13 s | 🏆 **`zap --impact fast`** (8.3× vs `rd`, 56.0× vs `rm`) |
+
+### vs Specialized Fast Deleters (`rmz`, `FastCopy`, `Bun`)
+
+| Scenario | `zap --impact fast` (`release-optimized`) | `rmz` 3.3.0 (Rust) | `FastCopy` 5.12.1 (C++) | `Bun` (`fs.rmSync`) | Winner |
+| --- | ---: | ---: | ---: | ---: | --- |
+| `node_modules`-like (20k files, 2k dirs) | 1,345 ms (11.6 MiB) | 🏆 **1,326 ms** (11.2 MiB) | 4,517 ms (23.4 MiB) | 8,433 ms (52.6 MiB) | 🏆 **`rmz`** (+1.5%, near tie) |
+| `target`-like (10k files, 200 dirs) | 522 ms (11.2 MiB) | 🏆 **508 ms** (11.2 MiB) | 1,519 ms (23.1 MiB) | 2,596 ms (54.0 MiB) | 🏆 **`rmz`** (+2.8%, near tie) |
+| Single flat folder (10k files) | 🏆 **1,483 ms** (11.2 MiB) | 1,583 ms (10.3 MiB) | 1,953 ms (23.6 MiB) | 2,412 ms (54.0 MiB) | 🏆 **`zap --impact fast`** (+6.3% vs `rmz`) |
+| Deep nested (10k files, 20 levels) | 638 ms (12.2 MiB) | 🏆 **584 ms** (16.4 MiB) | 2,250 ms (22.9 MiB) | 3,617 ms (52.6 MiB) | 🏆 **`rmz`** (`zap` uses 26% less RAM) |
+| Read-Only `.git/objects` (5k files) | 🏆 **285 ms** (11.1 MiB) | 341 ms (10.8 MiB) | 1,578 ms (22.4 MiB) | 2,090 ms (52.6 MiB) | 🏆 **`zap --impact fast`** (+16.5% vs `rmz`) |
+
+> **Peak RAM:** Zap stays at **~11–12 MiB** (vs 23 MiB for `FastCopy`, 37 MiB for Node `fs.rmSync`, 53 MiB for `Bun`, and 72 MiB for PowerShell `Remove-Item`).  
+> See [docs/BENCHMARKS.md](docs/BENCHMARKS.md) for full tables (including `robocopy /MIR`, Node.js `fs.rmSync`, Python `shutil.rmtree`, peak RAM, stability stress suite, and the reproducible scripts [benchmarks/compare_tools.ps1](benchmarks/compare_tools.ps1) and [benchmarks/stability_check.ps1](benchmarks/stability_check.ps1)).
+
+---
+
+## Command Line
+
+```text
+zap [options] <path>...
+```
+
+Without `--yes`, Zap previews what will be deleted and asks for confirmation first.
+
+```shell
+zap --dry-run D:\projects\app\node_modules
+zap --yes --impact fast D:\projects\app\node_modules D:\projects\app\target
+zap --yes --instant-vacate D:\projects\app\node_modules
+zap --yes --exclude "*.log" --older-than 30d D:\temp\cache
+zap sweep D:\projects                    # scan dev artifacts (node_modules, target, dist...)
+```
+
+| Option | Description |
+| --- | --- |
+| `-y`, `--yes` | Delete without interactive confirmation |
+| `-n`, `--dry-run` | Preview files, folders, and size without deleting anything |
+| `--impact low\|balanced\|fast` | Resource & priority profile (`balanced` = 4 threads below-normal; `fast` = up to 16 threads) |
+| `-j N`, `--threads N` | Explicit worker thread count |
+| `--instant-vacate` | Atomically move directory out of the way in < 1 ms, then delete in background |
+| `--recycle` | Move to the Windows Recycle Bin (never falls back to permanent delete) |
+| `--shred` | Overwrite files before unlinking (`--shred-passes N`) |
+| `--contents-only` | Delete everything inside target folder(s), keeping the folder itself |
+| `--only-empty` / `--prune-empty` | Delete only empty folders / prune emptied subdirectories after filtered runs |
+| `--include GLOB`, `--exclude GLOB` | Filter by glob pattern (repeatable) |
+| `--min-size SIZE`, `--max-size SIZE` | Filter by file size (`512k`, `10mb`, `1.5g`) |
+| `--newer-than WHEN`, `--older-than WHEN` | Filter by modification time (RFC 3339 date or relative age like `12h`, `30d`) |
+| `--quarantine` / `--schedule-reboot` | Move to temporary quarantine / schedule locked files for deletion on reboot |
+| `--journal [N]` / `--no-journal` | Show recent journal entries / skip writing to `%LOCALAPPDATA%\zap\journal.log` |
+| `--json` / `--json-stream` / `--mcp` | Structured JSON, streaming NDJSON, or MCP stdio server for scripts & AI agents |
+| `--stdin0` / `--quiet` | Read NUL-terminated paths from stdin / print errors only |
+
+### Automation & AI Agents
+
+Preview first, inspect `results[].protected` and `results[].stats` (plus `plan_digest`), then execute with `--` before paths:
+
+```shell
+zap --json --dry-run -- D:\projects\app\dist
+zap --json --yes --expect-plan <digest> --max-files 5000 -- D:\projects\app\dist
+zap --json --journal 5
+```
+
+With `--json`, exit codes are deterministic: `0` success, `1` failure, `2` invalid input, `3` refusal/guardrail, `4` cancellation.  
+`zap --help` lists all options. The CLI also builds and is tested on Linux.
+
+---
+
+## Windows Explorer & GPUI App
+
+> **Zap Next · local GPUI candidate, not an upstream installer.**  
+> Build these sources. Old published screenshots and installers do not represent this candidate. Read [Windows verification and fixture instructions](docs/VERIFY_RU.md) before trying it with any files. Every Zap-owned window on Windows uses GPUI, including worker status, startup errors, and structured failure reports.
 
 Right-click files or folders in Explorer and open **Zap**:
 
 | Menu item | What happens |
 | --- | --- |
-| **Delete with confirmation…** | Opens a review dialog: size, item count, and a choice of action |
-| **Move to Recycle Bin** | Moved to the bin when supported. A failed recycle is not converted into deletion. |
-| **Delete permanently (no confirmation)** | Starts a permanent operation immediately. Check your selection first; no undo. |
+| **Delete with confirmation…** | Opens a GPUI review dialog: size, item count, and choice of action |
+| **Move to Recycle Bin** | Moves to the bin when supported; a failed recycle is never converted into permanent deletion |
+| **Delete permanently (no confirmation)** | Starts permanent deletion immediately (no undo) |
 
-Right-clicking the empty space of a folder offers **Zap: Delete open folder…**,
-which always asks first.
+Right-clicking empty space inside a folder offers **Zap: Delete open folder…**, which always asks first.
 
-### Operation results
+### Operation Results, Locks & Large Queues
 
-The read-only report groups failed roots by cause. Open a row for the full path
-and details; copy one path or the report explicitly. Successful and cancelled
-items are excluded from retries. Only unchanged, independently verified regular
-files may go back to a review queue, with the original method. Unverified files,
-links, whole folders and filtered requests need a new selection. A report is
-never an instruction to delete; the operator must still start the reviewed job.
-
-Opening a locked file can fail when another app is using it. Close the owning
-app or wait, then review what remains. Zap does not terminate that application.
-Where a Windows handle is already available, a short cancel-aware wait may
-retry the same operation on that same handle, not reopen the path by name.
-
-Use Ctrl+O for files, Ctrl+Shift+O for folders or Ctrl+L for a path. Preview
-with Ctrl+P. Permanent operations need intentional input: a plain Enter on the
-queue is not a destructive shortcut. Stop does not undo completed operations.
-Overwriting data is not a guarantee of physical erasure on an SSD or backup.
+- **Structured reports:** Failed roots are grouped by cause with full paths, copy-report actions, and Lock Inspector details for locked files. Zap never kills other apps; where a Windows handle is already open, a short cancel-aware wait retries on that same handle.
+- **Honest retries:** Successful and cancelled items are excluded from retries; only unchanged, independently verified regular files can return to a review queue.
+- **Large queues:** Folders stream through bounded batches. Explicit input lists have a hard limit of 4,096 roots and 8 MiB of native path data; oversized selections are rejected rather than partially executed. On a busy PC, start with `--impact low`.
+- **Keyboard shortcuts:** `Ctrl+O` (files), `Ctrl+Shift+O` (folders), `Ctrl+L` (path), `Ctrl+P` (preview). Plain `Enter` on the queue is never a destructive shortcut.
 
 ### Settings
 
 Open **Zap Settings** from the Start menu, the dialog, or `zapg --settings`:
 
-- language (system, English, Russian);
-- the Explorer menu: submenu or flat, icons, which actions, Shift-only;
-- the default action, auto-close after success, failure messages, worker threads;
-- the status HUD: enabled state, monitor, corner/custom position, and dismissal delay;
-- background error dialogs may be suppressed; doing so never turns a failure into a success;
-- the operation journal — enabled destructive runs write to `%LOCALAPPDATA%\zap\journal.log`;
-- Windows Recycle Bin — open Explorer to review, restore, or empty recycled items;
-- diagnostic tracing — `%LOCALAPPDATA%\zap\diagnostics.log`, rotated automatically when it reaches 5 MB.
+- language (system, English, Russian) and light/dark theme;
+- Explorer menu layout (submenu or flat, icons, actions, Shift-only);
+- default action, impact profile, worker threads, auto-yield on battery, auto-close, failure messages;
+- status HUD placement (monitor, corner/custom offsets, auto-dismiss delay);
+- operation journal (`%LOCALAPPDATA%\zap\journal.log`) and rotating diagnostics (`%LOCALAPPDATA%\zap\diagnostics.log`, 5 MB cap).
+
+---
 
 ## Safety
 
 Zap deletes for real, so it refuses what it should not touch:
 
 - **Drive and share roots** (`C:\`, `\\server\share`) — always refused.
-- **System folders** — `C:\Windows`, `Program Files`, `ProgramData` and
-  everything inside them need an explicit extra confirmation.
-- **Profile folders** — `C:\Users`, your profile and its Desktop, Documents,
-  Downloads, AppData, OneDrive and other known folders (also when redirected
-  to another drive) need it too; what is *inside* them stays deletable.
-- **Links are never followed** — symlinks and junctions are removed as links,
-  and the engine opens every folder relative to its parent, so a link swapped
-  in mid-run cannot redirect it elsewhere.
-- **The Recycle Bin never turns into permanent deletion** — anything the bin
-  cannot take (too large, network drive) is skipped with an error.
-- **Secure delete leaves hard links alone** — a file shared with other names
-  is unlinked, not overwritten. On SSDs overwriting is best-effort.
+- **System folders** — `C:\Windows`, `Program Files`, `ProgramData` and everything inside them require explicit extra confirmation.
+- **Profile folders** — `C:\Users`, your profile, and its Desktop, Documents, Downloads, AppData, OneDrive, and other Known Folders (including when redirected to another drive) require extra confirmation; entries *inside* them remain deletable.
+- **Links are never followed** — symlinks and junctions are unlinked as links, and every directory/entry is opened relative to its verified parent handle, preventing mid-run TOCTOU redirection.
+- **The Recycle Bin never turns into permanent deletion** — items the bin cannot accept (too large, network drive) fail explicitly.
+- **Secure delete leaves hard links alone** — a file with multiple hard links is unlinked rather than overwritten. Overwriting on SSDs is best-effort.
 
-## Command line
+---
 
-```text
-zap [options] <path>...
-```
+## Building & Packaging
 
-Without `--yes` Zap shows what it is about to delete and asks first.
+The Cargo workspace contains the CLI (`zap.exe`), detached worker (`zapw.exe`), Windows GPUI viewer (`zapg.exe`), and Explorer extension (`zap_shell.dll`). Keep all components in the same directory.
 
-| Option | |
-| --- | --- |
-| `--yes` | Delete without asking |
-| `--dry-run` | Show what would be deleted (files, folders, size), change nothing |
-| `--recycle` | Move to the Recycle Bin |
-| `--shred` | Overwrite files before deleting |
-| `--only-empty` | Delete folders only if they are empty |
-| `--include GLOB`, `--exclude GLOB` | Delete only matching / skip matching paths (repeatable) |
-| `--min-size SIZE` | Only files of at least SIZE (`512k`, `10mb`, `1.5g`) |
-| `--newer-than WHEN`, `--older-than WHEN` | By modification time: a date (`2026-01-01T00:00:00Z`) or an age (`12h`, `30d`) |
-| `--threads N` | Number of worker threads |
-| `--journal [N]` | Show the last N journal entries |
-| `--no-journal` | Do not log this run |
+Requirements: Rust stable (MSRV 1.89+) x64 MSVC, C++ build tools, Windows SDK (including `fxc.exe`, or `GPUI_FXC_PATH`), and Inno Setup 6 for installer builds.
 
 ```shell
-zap --dry-run D:\projects\app\node_modules
-zap --yes D:\projects\app\node_modules D:\projects\app\dist
-zap --yes --exclude "*.log" D:\temp\build
-zap --yes --older-than 30d D:\downloads\cache
+cargo build --locked --workspace --release            # release binaries in target\release
+cargo build --locked --profile release-optimized      # fat LTO optimized binaries
+rebuild.bat                                           # optimized build + installer & portable ZIP
 ```
 
-`zap --help` lists everything. The command-line tool also builds and is
-tested on Linux, where `/usr`, `/etc`, `/home`, your home folder and the like
-are protected the same way.
+`rebuild.ps1 -Full` produces `dist/output/Zap-Setup.exe`, `dist/output/Zap-Portable.zip`, and `SHA256SUMS`. To repackage already staged binaries in `bin`, run `.\rebuild.ps1 -Installer`. Set `ZAP_SIGN_CERT_THUMBPRINT` to sign binaries and the installer.
 
-## Building
-
-The Cargo workspace contains the CLI and detached `zapw.exe` worker, the Windows GPUI `zapg.exe` confirmation/settings/HUD viewer, and the `zap_shell.dll` Explorer extension. The worker sends status to the viewer over IPC; keep the components together.
-
-Requirements: Rust stable (CLI and GUI minimum 1.89) x64 MSVC, C++ build tools, Windows SDK including fxc.exe (GPUI_FXC_PATH if needed), and Inno Setup 6 for installer builds. Keep the worker and viewer in the same application directory.
-
-```shell
-cargo build --locked --workspace --release  # three executables and zap_shell.dll in target\release
-rebuild.bat                # optimized build + installer and portable ZIP
-```
-
-The release pipeline writes both artifacts to `dist/output`:
-
-- `Zap-Setup.exe` — per-user installer with Explorer integration;
-- `Zap-Portable.zip` — portable binaries, shell DLL, icon and manifests.
-
-`rebuild.ps1 -Full` uses the locked `release-optimized` workspace profile, checks ZIP entries against the staged files, and writes `SHA256SUMS` for both packages. Verify hashes before distribution; they do not establish signing status.
-
-To repackage already staged files in `bin`, use:
-
-```powershell
-.\rebuild.ps1 -Installer
-```
-
-Before sending changes:
+Before submitting changes:
 
 ```shell
 cargo fmt
@@ -150,9 +172,7 @@ cargo clippy --locked --workspace --all-targets -- -D warnings
 cargo test --locked --workspace -- --test-threads=1
 ```
 
-Set `ZAP_SIGN_CERT_THUMBPRINT` to have `rebuild.ps1` sign the binaries and the
-installer. Contributor notes and the module map are in [AGENTS.md](AGENTS.md);
-the history is in [CHANGELOG.md](CHANGELOG.md).
+Contributor guidelines and module layout: [AGENTS.md](AGENTS.md) · Changelog: [CHANGELOG.md](CHANGELOG.md).
 
 ## License
 

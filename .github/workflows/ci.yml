@@ -51,6 +51,58 @@ jobs:
       - name: Build locked optimized workspace and verify packages
         shell: powershell
         run: .\rebuild.ps1 -Full
+      - name: Benchmark smoke (1,000 files)
+        shell: powershell
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $benchRoot = Join-Path $env:RUNNER_TEMP ("zap-bench-smoke-" + [System.Guid]::NewGuid().ToString('N'))
+          try {
+            New-Item -ItemType Directory -Path $benchRoot -Force | Out-Null
+            $payload = [byte[]](0..63)
+            for ($d = 0; $d -lt 10; $d++) {
+              $sub = Join-Path $benchRoot ("dir_{0:D2}" -f $d)
+              [System.IO.Directory]::CreateDirectory($sub) | Out-Null
+              for ($f = 0; $f -lt 100; $f++) {
+                $filePath = Join-Path $sub ("file_{0:D3}.bin" -f $f)
+                [System.IO.File]::WriteAllBytes($filePath, $payload)
+              }
+            }
+
+            $sw = [System.Diagnostics.Stopwatch]::StartNew()
+            & .\bin\zap.exe --yes --no-journal $benchRoot
+            $sw.Stop()
+
+            if ($LASTEXITCODE -ne 0) {
+              throw "zap.exe benchmark smoke failed with exit code $LASTEXITCODE"
+            }
+            if (Test-Path -LiteralPath $benchRoot) {
+              throw "Benchmark target directory still exists after zap.exe completed"
+            }
+
+            $elapsedMs = [math]::Round($sw.Elapsed.TotalMilliseconds, 1)
+            $filesPerSec = if ($sw.Elapsed.TotalSeconds -gt 0) {
+              [math]::Round(1000 / $sw.Elapsed.TotalSeconds, 0)
+            } else {
+              0
+            }
+            Write-Host "Zap benchmark smoke: deleted 1,000 files in $elapsedMs ms ($filesPerSec files/s)"
+
+            if ($env:GITHUB_STEP_SUMMARY) {
+              @(
+                "### Windows Benchmark Smoke (1,000 small files)",
+                "",
+                "| Metric | Value |",
+                "| --- | ---: |",
+                "| Files deleted | 1,000 |",
+                "| Elapsed | ${elapsedMs} ms |",
+                "| Throughput | ${filesPerSec} files/s |"
+              ) | Out-File -FilePath $env:GITHUB_STEP_SUMMARY -Append -Encoding utf8
+            }
+          } finally {
+            if (Test-Path -LiteralPath $benchRoot) {
+              Remove-Item -LiteralPath $benchRoot -Recurse -Force -ErrorAction SilentlyContinue
+            }
+          }
       - name: Upload binaries
         uses: actions/upload-artifact@v4
         with:

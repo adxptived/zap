@@ -5,8 +5,14 @@ procedure EnvAddPath(Path: string);
 var
     Paths: string;
 begin
-    if not RegQueryStringValue(HKEY_CURRENT_USER, EnvironmentKey, 'Path', Paths)
-    then Paths := '';
+    if not RegQueryStringValue(HKEY_CURRENT_USER, EnvironmentKey, 'Path', Paths) then begin
+        { An unreadable PATH is not an empty one: never overwrite it. }
+        if RegValueExists(HKEY_CURRENT_USER, EnvironmentKey, 'Path') then begin
+            Log('PATH exists but could not be read; left unchanged');
+            exit;
+        end;
+        Paths := '';
+    end;
 
     if Pos(';' + Uppercase(Path) + ';', ';' + Uppercase(Paths) + ';') > 0 then exit;
 

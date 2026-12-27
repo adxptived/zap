@@ -2,6 +2,33 @@
 
 All notable changes to this project will be documented in this file.
 
+## [Unreleased]
+
+### Security & Safety Fixes
+
+- **Shortcuts (`.lnk`) in the Explorer context menu no longer delete their target** — shell registration moved from `*` / `Directory` to `AllFilesystemObjects` so deleting a shortcut removes only the `.lnk` file itself.
+- **GUI file picker no longer dereferences `.lnk` shortcuts** — native `IFileOpenDialog` now sets `FOS_NODEREFERENCELINKS`.
+- **Relocated user folders and custom protected paths** — ancestors of relocated Known Folders (such as Documents) are now protected, and users can configure custom protected directories and glob rules (`Block` or `DoubleConfirm`) across CLI, `zapw`, and `zapg`.
+- **NTFS Alternate Data Streams (ADS) & FAT32/exFAT shredding** — secure delete now overwrites named `$DATA` streams on single-link NTFS files (returning an error if an ADS cannot be overwritten) and degrades safely on FAT32/exFAT volumes.
+- **Drive-root background menu quoting** — background context-menu commands now use `"%V\."` so right-clicking a drive root never corrupts the path argument.
+- **Hardened path & filter guards** — short-name bypasses (`PROGRA~1`), `\\localhost\C$`, `::$INDEX_ALLOCATION`, bare drive letters (`C:`), trailing dot/space names (`foo.`), empty `--exclude=""` / `--include=""`, and case-sensitive `--exclude` mismatches are all rejected or handled safely.
+
+### Added
+
+- **Lock Inspector, Watch & Retry, and Schedule on Reboot** — read-only Windows Restart Manager lookup shows which process holds a locked file (`locked_by` in CLI/GUI), with background Watch & Retry and `MOVEFILE_DELAY_UNTIL_REBOOT` scheduling (plus pending-entry management in Settings).
+- **New deletion modes & guardrails** — `--contents-only` (including optional background menu entry), `--prune-empty`, `--instant-vacate` (atomic same-volume rename-then-delete), `--quarantine` (local `.zap-quarantine` with restore/purge), `--max-size`, `--shred-passes N`, silent-delete escalation thresholds, and battery Auto-Yield.
+- **Developer & hygiene tools** — `zap sweep` (marker-verified build artifact scanner in CLI and GUI), `--git-ignored` with `--keep-secrets`, and named Cleanup Recipes (`recipes.ini`).
+- **AI-Agent Ready CLI & MCP** — `--schema` / `--help --json`, `--print-skill` (`SKILL.md`), `--mcp` (stdio MCP server with `zap_preview`, `zap_delete`, `zap_sweep_scan`, `zap_journal`), `--max-files`, `--max-bytes`, `--expect-plan`, `--max-errors`, `--summary-only`, `--json-stream` (NDJSON), `--paths-json`, `--completions powershell|bash|zsh|fish`, `-i` interactive picker, and stable `error_code` / `retryable` / `hint` fields.
+- **GPUI upgrades** — built-in Journal viewer (with 30-day summary and error filter), Dev Artifacts (`sweep`) view, collapsible Queue filters with preview, Smart Risk Badges (Cloud, Git, Network, Hard-link, ADS, Verbatim), Theme selector (`System / Light / Dark`), operation timings breakdown, and async off-UI-thread path inspection.
+- **Windows 11 & ecosystem** — `IExplorerCommand` COM handler in `zap_shell.dll`, WinGet & Scoop manifests, silent-upgrade safety (`CloseApplications=no`), and `docs/INTEGRATIONS.md` for Total Commander / Everything / PowerShell.
+
+### Performance
+
+- **Multi-directory bulk deletion (<64 files/dir)** parallelized across workers (**2.30× faster**: 823.5 ms → 358.6 ms for 4,000 files across 200 folders).
+- **20 folders × 1,000 files** improved by **46.8%–64.7%** vs 1.4.0 (**4.37×–5.03× faster than `rd /s /q`**).
+- **Single large flat folder (20,000 files)** improved in `fast` mode from 3,279 ms to **2,681 ms** (**+18.2%**, **2.12× faster than `rd /s /q`**).
+- **Directory-listing mtime** — `LastWriteTime` is read directly from `FILE_FULL_DIR_INFO` / `WIN32_FIND_DATAW` without per-file opens (**+5.2%** on `--older-than`).
+
 ## [1.4.0] - 2026-10-24
 
 ### Added

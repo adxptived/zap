@@ -1,0 +1,41 @@
+{
+    "version": "1.4.0",
+    "description": "Fast, safe Windows directory deletion CLI, GUI, and Explorer integration.",
+    "homepage": "https://github.com/adxptived/zap",
+    "license": "Apache-2.0",
+    "architecture": {
+        "64bit": {
+            "url": "https://github.com/adxptived/zap/releases/download/v1.4.0/Zap-Portable.zip",
+            "hash": "0000000000000000000000000000000000000000000000000000000000000000"
+        }
+    },
+    "bin": [
+        "zap.exe",
+        "zapg.exe",
+        "zapw.exe"
+    ],
+    "shortcuts": [
+        [
+            "zapg.exe",
+            "Zap"
+        ],
+        [
+            "zapg.exe",
+            "Zap Settings",
+            "--settings"
+        ]
+    ],
+    "checkver": {
+        "github": "https://github.com/adxptived/zap"
+    },
+    "autoupdate": {
+        "architecture": {
+            "64bit": {
+                "url": "https://github.com/adxptived/zap/releases/download/v$version/Zap-Portable.zip"
+            }
+        },
+        "hash": {
+            "url": "$baseurl/SHA256SUMS"
+        }
+    }
+}
