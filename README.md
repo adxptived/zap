@@ -31,22 +31,22 @@ Median wall-clock time on Windows 11 (AMD Ryzen 7 6800H, NVMe SSD, NTFS, synthet
 
 | Scenario | `zap` (default) | `zap --impact fast` | `rd /s /q` | PowerShell `Remove-Item` | GNU `rm -rf` | Winner |
 | --- | ---: | ---: | ---: | ---: | ---: | --- |
-| `node_modules`-like (20,000 files, 2,000 dirs) | 1.85 s | 🏆 **1.72 s** | 7.72 s | 15.36 s | 15.10 s | 🏆 **`zap --impact fast`** (4.5× vs `rd`, 8.8× vs `rm`) |
-| `target`-like build tree (10,000 files, 260 MB) | 0.99 s | 🏆 **0.65 s** | 4.95 s | 6.15 s | 3.82 s | 🏆 **`zap --impact fast`** (7.6× vs `rd`, 5.8× vs `rm`) |
-| Single large flat folder (10,000 files × 2 KB) | 🏆 **3.35 s** | 3.48 s | 5.78 s | 8.75 s | 7.85 s | 🏆 **`zap` (default)** (1.7× vs `rd`, 2.3× vs `rm`) |
-| Deep nested tree (10,000 files, 20 levels) | 1.70 s | 🏆 **0.93 s** | 7.81 s | 17.69 s | 15.47 s | 🏆 **`zap --impact fast`** (8.4× vs `rd`, 16.6× vs `rm`) |
-| Large binaries (200 × 2 MB = 400 MB) | 🏆 **88 ms** | 89 ms | 3.16 s | 312 ms | 192 ms | 🏆 **`zap` (default)** (35.9× vs `rd`, 2.2× vs `rm`) |
-| Read-Only `.git/objects`-like (5,000 files) | 390 ms | 🏆 **306 ms** | 2.54 s | 2.61 s | 17.13 s | 🏆 **`zap --impact fast`** (8.3× vs `rd`, 56.0× vs `rm`) |
+| **Many small files** (`node_modules`-like: 20,000 files, 2,000 folders) | 1.85 s | 🏆 **1.72 s** | 7.72 s | 15.36 s | 15.10 s | 🏆 **`zap --impact fast`** (4.5× vs `rd`, 8.8× vs `rm`) |
+| **Mixed project folder** (`target`-like: 10,000 files, 200 folders, 260 MB) | 0.99 s | 🏆 **0.65 s** | 4.95 s | 6.15 s | 3.82 s | 🏆 **`zap --impact fast`** (7.6× vs `rd`, 5.8× vs `rm`) |
+| **One huge folder** (single flat folder: 10,000 files × 2 KB) | 🏆 **3.35 s** | 3.48 s | 5.78 s | 8.75 s | 7.85 s | 🏆 **`zap` (default)** (1.7× vs `rd`, 2.3× vs `rm`) |
+| **Deeply nested folders** (20 levels deep: 10,000 files) | 1.70 s | 🏆 **0.93 s** | 7.81 s | 17.69 s | 15.47 s | 🏆 **`zap --impact fast`** (8.4× vs `rd`, 16.6× vs `rm`) |
+| **Large files** (binaries / media: 200 × 2 MB = 400 MB) | 🏆 **88 ms** | 89 ms | 3.16 s | 312 ms | 192 ms | 🏆 **`zap` (default)** (35.9× vs `rd`, 2.2× vs `rm`) |
+| **Read-Only files** (`.git/objects`-like: 5,000 read-only files) | 390 ms | 🏆 **306 ms** | 2.54 s | 2.61 s | 17.13 s | 🏆 **`zap --impact fast`** (8.3× vs `rd`, 56.0× vs `rm`) |
 
 ### vs Specialized Fast Deleters (`rmz`, `FastCopy`, `Bun`)
 
 | Scenario | `zap --impact fast` (`release-optimized`) | `rmz` 3.3.0 (Rust) | `FastCopy` 5.12.1 (C++) | `Bun` (`fs.rmSync`) | Winner |
 | --- | ---: | ---: | ---: | ---: | --- |
-| `node_modules`-like (20k files, 2k dirs) | 1,345 ms (11.6 MiB) | 🏆 **1,326 ms** (11.2 MiB) | 4,517 ms (23.4 MiB) | 8,433 ms (52.6 MiB) | 🏆 **`rmz`** (+1.5%, near tie) |
-| `target`-like (10k files, 200 dirs) | 522 ms (11.2 MiB) | 🏆 **508 ms** (11.2 MiB) | 1,519 ms (23.1 MiB) | 2,596 ms (54.0 MiB) | 🏆 **`rmz`** (+2.8%, near tie) |
-| Single flat folder (10k files) | 🏆 **1,483 ms** (11.2 MiB) | 1,583 ms (10.3 MiB) | 1,953 ms (23.6 MiB) | 2,412 ms (54.0 MiB) | 🏆 **`zap --impact fast`** (+6.3% vs `rmz`) |
-| Deep nested (10k files, 20 levels) | 638 ms (12.2 MiB) | 🏆 **584 ms** (16.4 MiB) | 2,250 ms (22.9 MiB) | 3,617 ms (52.6 MiB) | 🏆 **`rmz`** (`zap` uses 26% less RAM) |
-| Read-Only `.git/objects` (5k files) | 🏆 **285 ms** (11.1 MiB) | 341 ms (10.8 MiB) | 1,578 ms (22.4 MiB) | 2,090 ms (52.6 MiB) | 🏆 **`zap --impact fast`** (+16.5% vs `rmz`) |
+| **Many small files** (`node_modules`-like: 20k files, 2k folders) | 1,345 ms (11.6 MiB) | 🏆 **1,326 ms** (11.2 MiB) | 4,517 ms (23.4 MiB) | 8,433 ms (52.6 MiB) | 🏆 **`rmz`** (+1.5%, near tie) |
+| **Mixed project folder** (`target`-like: 10k files, 200 folders) | 522 ms (11.2 MiB) | 🏆 **508 ms** (11.2 MiB) | 1,519 ms (23.1 MiB) | 2,596 ms (54.0 MiB) | 🏆 **`rmz`** (+2.8%, near tie) |
+| **One huge folder** (single flat folder: 10k files) | 🏆 **1,483 ms** (11.2 MiB) | 1,583 ms (10.3 MiB) | 1,953 ms (23.6 MiB) | 2,412 ms (54.0 MiB) | 🏆 **`zap --impact fast`** (+6.3% vs `rmz`) |
+| **Deeply nested folders** (20 levels deep: 10k files) | 638 ms (12.2 MiB) | 🏆 **584 ms** (16.4 MiB) | 2,250 ms (22.9 MiB) | 3,617 ms (52.6 MiB) | 🏆 **`rmz`** (`zap` uses 26% less RAM) |
+| **Read-Only files** (`.git/objects`-like: 5k read-only files) | 🏆 **285 ms** (11.1 MiB) | 341 ms (10.8 MiB) | 1,578 ms (22.4 MiB) | 2,090 ms (52.6 MiB) | 🏆 **`zap --impact fast`** (+16.5% vs `rmz`) |
 
 > **Peak RAM:** Zap stays at **~11–12 MiB** (vs 23 MiB for `FastCopy`, 37 MiB for Node `fs.rmSync`, 53 MiB for `Bun`, and 72 MiB for PowerShell `Remove-Item`).  
 > See [docs/BENCHMARKS.md](docs/BENCHMARKS.md) for full tables (including `robocopy /MIR`, Node.js `fs.rmSync`, Python `shutil.rmtree`, peak RAM, stability stress suite, and the reproducible scripts [benchmarks/compare_tools.ps1](benchmarks/compare_tools.ps1) and [benchmarks/stability_check.ps1](benchmarks/stability_check.ps1)).
