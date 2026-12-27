@@ -113,10 +113,11 @@ impl RenderOnce for Button {
             .gap(px(7.))
             .rounded_full()
             .border_1()
-            .border_color(if self.variant == ButtonVariant::Secondary {
-                theme.border_subtle
-            } else {
-                gpui::transparent_black()
+            .border_color(match self.variant {
+                ButtonVariant::Primary => gpui::rgba(0xFFFFFF40).into(),
+                ButtonVariant::Secondary => theme.border_subtle,
+                ButtonVariant::Danger => theme.border_subtle,
+                ButtonVariant::Ghost => gpui::transparent_black(),
             })
             .bg(fill)
             .text_color(fg)

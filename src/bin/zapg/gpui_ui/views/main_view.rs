@@ -147,10 +147,34 @@ impl ZapRootView {
                     .gap_2()
                     .child(
                         div()
-                            .text_size(px(26.))
-                            .line_height(px(32.))
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .child(operation),
+                            .flex()
+                            .items_center()
+                            .gap_3()
+                            .child(
+                                div()
+                                    .w(px(32.))
+                                    .h(px(32.))
+                                    .rounded(px(9.))
+                                    .bg(theme.bg_surface)
+                                    .border_1()
+                                    .border_color(theme.border_strong)
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .child(
+                                        svg()
+                                            .path("icons/zap.svg")
+                                            .size(px(18.))
+                                            .text_color(theme.accent_bg),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .text_size(px(24.))
+                                    .line_height(px(30.))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .child(operation),
+                            ),
                     )
                     .child(
                         Button::new("open-settings", self.tr("Settings", "Настройки"))

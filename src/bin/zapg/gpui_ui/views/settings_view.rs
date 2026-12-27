@@ -1285,6 +1285,230 @@ impl ZapRootView {
                 .child(explorer_card)
                 .child(appearance)
                 .child(integrations_card);
+        } else if self.settings_tab == 3 {
+            let version = env!("CARGO_PKG_VERSION");
+            let hero_card = div()
+                .w_full()
+                .flex_none()
+                .rounded(px(14.))
+                .bg(theme.bg_surface)
+                .border_1()
+                .border_color(theme.border_subtle)
+                .p_4()
+                .flex()
+                .flex_col()
+                .gap_3()
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap_3()
+                        .child(
+                            div()
+                                .w(px(44.))
+                                .h(px(44.))
+                                .rounded(px(12.))
+                                .bg(theme.bg_base)
+                                .border_1()
+                                .border_color(theme.border_strong)
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .child(
+                                    gpui::svg()
+                                        .path("icons/zap.svg")
+                                        .size(px(24.))
+                                        .text_color(theme.accent_bg),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .flex()
+                                .flex_col()
+                                .gap(px(2.))
+                                .child(
+                                    div()
+                                        .flex()
+                                        .items_center()
+                                        .gap_2()
+                                        .child(
+                                            div()
+                                                .text_size(px(18.))
+                                                .font_weight(gpui::FontWeight::SEMIBOLD)
+                                                .text_color(theme.text_primary)
+                                                .child("Zap"),
+                                        )
+                                        .child(
+                                            div()
+                                                .px_2()
+                                                .py(px(2.))
+                                                .rounded(px(6.))
+                                                .bg(theme.success_soft)
+                                                .text_size(px(11.))
+                                                .font_weight(gpui::FontWeight::SEMIBOLD)
+                                                .text_color(theme.success)
+                                                .child(format!("v{version}")),
+                                        ),
+                                )
+                                .child(
+                                    div()
+                                        .text_size(px(12.))
+                                        .text_color(theme.text_secondary)
+                                        .child(self.tr(
+                                        "Fast, handle-safe file and folder deletion for Windows.",
+                                        "Быстрое и безопасное удаление файлов и папок для Windows.",
+                                    )),
+                                ),
+                        ),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .flex_wrap()
+                        .gap_2()
+                        .child(
+                            Button::new("about-check-updates", i18n::check_for_updates(lang))
+                                .variant(ButtonVariant::Primary)
+                                .compact(true)
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    cx.open_url("https://github.com/adxptived/zap/releases/latest");
+                                    this.update_status = Some(
+                                        this.tr(
+                                            "Opened latest release page in your browser.",
+                                            "Страница последнего релиза открыта в браузере.",
+                                        )
+                                        .to_owned(),
+                                    );
+                                    cx.notify();
+                                })),
+                        )
+                        .child(
+                            Button::new("about-github", "GitHub")
+                                .variant(ButtonVariant::Secondary)
+                                .compact(true)
+                                .on_click(cx.listener(|_, _, _, cx| {
+                                    cx.open_url("https://github.com/adxptived/zap");
+                                })),
+                        )
+                        .child(
+                            Button::new(
+                                "about-copy-ver",
+                                self.tr("Copy version", "Копировать версию"),
+                            )
+                            .icon("icons/copy.svg")
+                            .variant(ButtonVariant::Secondary)
+                            .compact(true)
+                            .on_click(cx.listener(
+                                move |this, _, _, cx| {
+                                    cx.write_to_clipboard(ClipboardItem::new_string(format!(
+                                        "Zap v{version} (Windows x64, GPUI)"
+                                    )));
+                                    this.notice =
+                                        Some(i18n::copied_label(this.app.lang).to_owned());
+                                    cx.notify();
+                                },
+                            )),
+                        ),
+                )
+                .when_some(self.update_status.clone(), |el, msg| {
+                    el.child(
+                        div()
+                            .text_size(px(12.))
+                            .text_color(theme.success)
+                            .child(msg),
+                    )
+                });
+
+            let links_card = section_card(
+                theme,
+                self.tr("Links & support", "Ссылки и поддержка"),
+                vec![
+                    SettingRow::new(
+                        self.tr("GitHub repository", "Репозиторий GitHub"),
+                        Button::new("about-repo", self.tr("Open", "Открыть"))
+                            .variant(ButtonVariant::Secondary)
+                            .compact(true)
+                            .on_click(cx.listener(|_, _, _, cx| {
+                                cx.open_url("https://github.com/adxptived/zap");
+                            })),
+                    )
+                    .description("https://github.com/adxptived/zap")
+                    .into_any_element(),
+                    SettingRow::new(
+                        self.tr("Releases & Nightly builds", "Релизы и Nightly-сборки"),
+                        Button::new("about-releases", self.tr("Open", "Открыть"))
+                            .variant(ButtonVariant::Secondary)
+                            .compact(true)
+                            .on_click(cx.listener(|_, _, _, cx| {
+                                cx.open_url("https://github.com/adxptived/zap/releases");
+                            })),
+                    )
+                    .description(self.tr(
+                        "Download installers, portable archives, and SHA-256 checksums.",
+                        "Инсталлеры, portable-архивы и контрольные суммы SHA-256.",
+                    ))
+                    .into_any_element(),
+                    SettingRow::new(
+                        self.tr("Benchmarks", "Бенчмарки"),
+                        Button::new("about-benchmarks", self.tr("Open", "Открыть"))
+                            .variant(ButtonVariant::Secondary)
+                            .compact(true)
+                            .on_click(cx.listener(|_, _, _, cx| {
+                                cx.open_url(
+                                    "https://github.com/adxptived/zap/blob/main/docs/BENCHMARKS.md",
+                                );
+                            })),
+                    )
+                    .description(self.tr(
+                        "Performance comparison against rd, PowerShell, rm, rmz, FastCopy, and Bun.",
+                        "Сравнение скорости с rd, PowerShell, rm, rmz, FastCopy и Bun.",
+                    ))
+                    .into_any_element(),
+                    SettingRow::new(
+                        self.tr("Report a bug", "Сообщить об ошибке"),
+                        Button::new("about-issues", self.tr("Open", "Открыть"))
+                            .variant(ButtonVariant::Secondary)
+                            .compact(true)
+                            .on_click(cx.listener(|_, _, _, cx| {
+                                cx.open_url("https://github.com/adxptived/zap/issues/new/choose");
+                            })),
+                    )
+                    .description(self.tr(
+                        "Open an issue or suggest a feature on GitHub.",
+                        "Создать обращение или предложить идею на GitHub.",
+                    ))
+                    .into_any_element(),
+                ],
+            );
+
+            let info_card = section_card(
+                theme,
+                self.tr("Application info", "О приложении"),
+                vec![
+                    SettingRow::new(
+                        self.tr("Version", "Версия"),
+                        div()
+                            .font_family(theme.font_mono.clone())
+                            .text_size(px(12.))
+                            .text_color(theme.text_secondary)
+                            .child(format!("v{version} · Windows x64 · GPUI")),
+                    )
+                    .into_any_element(),
+                    SettingRow::new(
+                        self.tr("License", "Лицензия"),
+                        div()
+                            .text_size(px(12.))
+                            .text_color(theme.text_secondary)
+                            .child("Apache-2.0"),
+                    )
+                    .into_any_element(),
+                ],
+            );
+
+            scroll_body = scroll_body
+                .child(hero_card)
+                .child(links_card)
+                .child(info_card);
         }
 
         let status = self.app.settings_status.as_ref().map(|(status, is_err)| {
@@ -1380,6 +1604,7 @@ impl ZapRootView {
                             self.tr("General", "Общие").into(),
                             self.tr("Explorer", "Проводник").into(),
                             self.tr("Status", "Статус").into(),
+                            self.tr("About", "О программе").into(),
                         ],
                         self.settings_tab,
                     )

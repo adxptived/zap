@@ -4,7 +4,7 @@
 
 #define MyAppName "Zap"
 #ifndef MyAppVersion
-  #define MyAppVersion "1.4.0"
+  #define MyAppVersion "2.0.0"
 #endif
 #define MyAppPublisher "adxptived"
 
@@ -66,6 +66,8 @@ Type: files; Name: "{app}\bin\unregister-context-menu.exe"
 ; They are harmless and can be cleaned after a reboot.
 ; Start Menu group of the pre-rename "Turbo Delete" installs
 Type: filesandordirs; Name: "{userprograms}\Turbo Delete"
+; Remove legacy duplicate "Zap Settings" Start Menu shortcut (Settings is inside Zap)
+Type: files; Name: "{group}\Zap Settings.lnk"
 
 [UninstallDelete]
 ; DLLs renamed during upgrades while Explorer had them loaded
@@ -73,7 +75,6 @@ Type: files; Name: "{app}\bin\zap_shell.dll.old*"
 
 [Icons]
 Name: "{group}\Zap"; Filename: "{app}\bin\zapg.exe"
-Name: "{group}\Zap Settings"; Filename: "{app}\bin\zapg.exe"; Parameters: "--settings"
 
 [Code]
 var
@@ -136,6 +137,10 @@ end;
 procedure CurStepChanged(CurStep: TSetupStep);
 begin
     if CurStep = ssPostInstall then begin
+        // Clean legacy PATH entries so old turbo-delete / Roaming zap copies
+        // never shadow the newly installed {app}\bin\zap.exe.
+        EnvRemovePath(ExpandConstant('{userappdata}\turbo-delete\bin'));
+        EnvRemovePath(ExpandConstant('{userappdata}\zap\bin'));
         EnvAddPath(ExpandConstant('{app}') +'\bin');
         RegistrationFailed := not RunMenuCommand('--register-menu --quiet');
         RegisterWin11SparsePackageIfPresent();
