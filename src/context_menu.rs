@@ -17,9 +17,15 @@ const BACKGROUND_SHELL: &str = r"Directory\Background\shell";
 const EXPLORER_KEY: &str = r"Software\Microsoft\Windows\CurrentVersion\Explorer";
 
 pub const CLSID_SHELL_EXT: &str = "{9B4C2E1A-7F3D-4A8B-B62E-5C1D8E4A9F30}";
+pub const CLSID_EXPLORER_COMMAND: &str = "{9B4C2E1A-7F3D-4A8B-B62E-5C1D8E4A9F31}";
 const STAR_HANDLER: &str = r"*\shellex\ContextMenuHandlers\Zap";
 const DIR_HANDLER: &str = r"Directory\shellex\ContextMenuHandlers\Zap";
 const ALL_OBJ_HANDLER: &str = r"AllFilesystemObjects\shellex\ContextMenuHandlers\Zap";
+
+/// Native Windows shell icon resources used for distinct per-action visual cues.
+pub const ICON_RECYCLE: &str = r"%SystemRoot%\System32\imageres.dll,-55";
+pub const ICON_PERMANENT_DELETE: &str = r"%SystemRoot%\System32\imageres.dll,-89";
+pub const ICON_SWEEP: &str = r"%SystemRoot%\System32\imageres.dll,-165";
 
 /// Every key Zap (or its predecessor turbo-delete) may have created,
 /// relative to `HKCU\Software\Classes`.
@@ -29,7 +35,10 @@ const ALL_KNOWN_KEYS: &[&str] = &[
     DIR_HANDLER,
     ALL_OBJ_HANDLER,
     r"CLSID\{9B4C2E1A-7F3D-4A8B-B62E-5C1D8E4A9F30}",
+    r"CLSID\{9B4C2E1A-7F3D-4A8B-B62E-5C1D8E4A9F31}",
     r"Directory\Background\shell\zap",
+    r"Directory\Background\shell\zap_contents",
+    r"Directory\Background\shell\zap_sweep",
     r"AllFilesystemObjects\shell\zap",
     r"AllFilesystemObjects\shell\zap-1-dialog",
     r"AllFilesystemObjects\shell\zap-2-recycle",
@@ -106,6 +115,8 @@ struct Labels {
     recycle: &'static str,
     quick: &'static str,
     background: &'static str,
+    background_contents: &'static str,
+    background_sweep: &'static str,
 }
 
 fn labels(language: Language, layout: MenuLayout) -> Labels {
@@ -117,24 +128,32 @@ fn labels(language: Language, layout: MenuLayout) -> Labels {
             recycle: "Переместить в корзину",
             quick: "Удалить навсегда (без подтверждения)",
             background: "Zap: удалить открытую папку…",
+            background_contents: "Zap: очистить содержимое этой папки…",
+            background_sweep: "Zap: очистить артефакты сборки…",
         },
         (Language::Russian, MenuLayout::Flat) => Labels {
             dialog: "Zap: удалить с подтверждением…",
             recycle: "Zap: переместить в корзину",
             quick: "Zap: удалить навсегда (без подтверждения)",
             background: "Zap: удалить открытую папку…",
+            background_contents: "Zap: очистить содержимое этой папки…",
+            background_sweep: "Zap: очистить артефакты сборки…",
         },
         (_, MenuLayout::Submenu) => Labels {
             dialog: "Delete with confirmation…",
             recycle: "Move to Recycle Bin",
             quick: "Delete permanently (no confirmation)",
             background: "Zap: Delete open folder…",
+            background_contents: "Zap: Empty this folder…",
+            background_sweep: "Zap: Clean dev artifacts…",
         },
         (_, MenuLayout::Flat) => Labels {
             dialog: "Zap: Delete with confirmation…",
             recycle: "Zap: Move to Recycle Bin",
             quick: "Zap: Delete permanently (no confirmation)",
             background: "Zap: Delete open folder…",
+            background_contents: "Zap: Empty this folder…",
+            background_sweep: "Zap: Clean dev artifacts…",
         },
     }
 }
@@ -156,16 +175,19 @@ pub fn plan(settings: &Settings, targets: &MenuTargets) -> Vec<KeySpec> {
 
     if has_item_actions {
         let grouped = menu.layout == MenuLayout::Submenu;
-        let decorate = |mut item: KeySpec, top_level: bool| {
+        let zap_icon = format!("{},0", quoted(&targets.zapg));
+        let decorate = |mut item: KeySpec, top_level: bool, icon: &str| {
             if menu.icons {
-                item = item.str("Icon", format!("{},0", quoted(&targets.zapg)));
+                item = item.str("Icon", icon);
             }
             if menu.shift_only && top_level {
                 item = item.str("Extended", "");
             }
             item.str("MultiSelectModel", "Player")
         };
-        let surfaces = ["*", "Directory"];
+        // Not "*": for a shortcut Explorer hands those verbs the target, so
+        // deleting a .lnk would delete the file it points to.
+        let surfaces = ["AllFilesystemObjects"];
         if grouped {
             for surface in surfaces {
                 keys.push(decorate(
@@ -173,10 +195,11 @@ pub fn plan(settings: &Settings, targets: &MenuTargets) -> Vec<KeySpec> {
                         .str("MUIVerb", "Zap")
                         .str("SubCommands", ""),
                     true,
+                    &zap_icon,
                 ));
             }
         }
-        for (enabled, suffix, label, exe, arg, clsid) in [
+        for (enabled, suffix, label, exe, arg, clsid, icon) in [
             (
                 menu.show_dialog,
                 "zap-1-dialog",
@@ -184,6 +207,7 @@ pub fn plan(settings: &Settings, targets: &MenuTargets) -> Vec<KeySpec> {
                 &targets.zapg,
                 "dialog",
                 "{2A7821B3-9307-4DBB-9AF0-F2716E22B637}",
+                zap_icon.as_str(),
             ),
             (
                 menu.show_recycle,
@@ -192,6 +216,7 @@ pub fn plan(settings: &Settings, targets: &MenuTargets) -> Vec<KeySpec> {
                 &targets.zapw,
                 "recycle",
                 "{B677B570-29D2-4BD8-91F6-4895E54DAAB8}",
+                ICON_RECYCLE,
             ),
             (
                 menu.show_quick_delete,
@@ -200,6 +225,7 @@ pub fn plan(settings: &Settings, targets: &MenuTargets) -> Vec<KeySpec> {
                 &targets.zapw,
                 "delete",
                 "{8BBF7D6E-160A-4099-B3A3-9A74277386F7}",
+                ICON_PERMANENT_DELETE,
             ),
         ] {
             if !enabled {
@@ -212,7 +238,11 @@ pub fn plan(settings: &Settings, targets: &MenuTargets) -> Vec<KeySpec> {
             for surface in surfaces {
                 let branch = if grouped { r"zap\shell\" } else { "" };
                 let path = format!(r"{CLASSES}\{surface}\shell\{branch}{suffix}");
-                let mut verb = decorate(KeySpec::new(path.clone()).str("MUIVerb", label), !grouped);
+                let mut verb = decorate(
+                    KeySpec::new(path.clone()).str("MUIVerb", label),
+                    !grouped,
+                    icon,
+                );
                 if grouped && arg == "delete" && (menu.show_dialog || menu.show_recycle) {
                     verb = verb.str("SeparatorBefore", "");
                 }
@@ -235,7 +265,49 @@ pub fn plan(settings: &Settings, targets: &MenuTargets) -> Vec<KeySpec> {
             item = item.str("Extended", "");
         }
         keys.push(item);
-        keys.push(KeySpec::new(format!(r"{path}\command")).str("", format!("{zapg} \"%V\"")));
+        // Append `\.` inside quotes so drive roots (`%V` = `C:\`) expand to
+        // `"C:\\."` instead of `"C:\"`, where `\"` would escape the closing
+        // quote in Windows command-line parsing.
+        keys.push(KeySpec::new(format!(r"{path}\command")).str("", format!(r#"{zapg} "%V\.""#)));
+    }
+
+    if menu.show_background_contents {
+        let zapg = quoted(&targets.zapg);
+        let path = format!(r"{CLASSES}\{BACKGROUND_SHELL}\zap_contents");
+        let mut item = KeySpec::new(path.clone())
+            .str("MUIVerb", text.background_contents)
+            .str("Position", "Bottom");
+        if menu.icons {
+            item = item.str("Icon", format!("{zapg},0"));
+        }
+        if menu.shift_only {
+            item = item.str("Extended", "");
+        }
+        keys.push(item);
+        // Always open the confirmation dialog with --contents-only; never delete silently.
+        keys.push(
+            KeySpec::new(format!(r"{path}\command"))
+                .str("", format!(r#"{zapg} --contents-only "%V\.""#)),
+        );
+    }
+
+    if menu.show_background_sweep {
+        let zapg = quoted(&targets.zapg);
+        let path = format!(r"{CLASSES}\{BACKGROUND_SHELL}\zap_sweep");
+        let mut item = KeySpec::new(path.clone())
+            .str("MUIVerb", text.background_sweep)
+            .str("Position", "Bottom");
+        if menu.icons {
+            item = item.str("Icon", ICON_SWEEP);
+        }
+        if menu.shift_only {
+            item = item.str("Extended", "");
+        }
+        keys.push(item);
+        // Always open the read-only Sweep scanner; never delete automatically.
+        keys.push(
+            KeySpec::new(format!(r"{path}\command")).str("", format!(r#"{zapg} --sweep "%V\.""#)),
+        );
     }
 
     keys
@@ -717,8 +789,12 @@ mod tests {
         assert!(find(&keys, &format!(r"CLSID\{CLSID_SHELL_EXT}")).is_none());
         assert!(find(&keys, STAR_HANDLER).is_none());
         assert!(find(&keys, DIR_HANDLER).is_none());
-        assert!(find(&keys, r"*\shell\zap").is_some());
-        assert!(find(&keys, r"Directory\shell\zap").is_some());
+        assert!(find(&keys, r"AllFilesystemObjects\shell\zap").is_some());
+        // These surfaces resolve a shortcut to its target.
+        assert!(!keys.iter().any(|k| {
+            k.path.starts_with(&format!(r"{CLASSES}\*\"))
+                || k.path.starts_with(&format!(r"{CLASSES}\Directory\shell\"))
+        }));
         assert!(keys.iter().any(|k| k.path.ends_with(r"LocalServer32")));
         assert!(!keys.iter().any(|k| k.path == EXPLORER_KEY));
     }
@@ -795,6 +871,73 @@ mod tests {
         assert!(!cmd.contains("--yes"));
     }
 
+    #[cfg(windows)]
+    fn parse_windows_command_line(cmd: &str) -> Vec<String> {
+        use std::ffi::c_void;
+        #[link(name = "shell32")]
+        extern "system" {
+            fn CommandLineToArgvW(lp_cmd_line: *const u16, p_num_args: *mut i32) -> *mut *mut u16;
+        }
+        #[link(name = "kernel32")]
+        extern "system" {
+            fn LocalFree(h_mem: *mut c_void) -> *mut c_void;
+        }
+        let wide: Vec<u16> = cmd.encode_utf16().chain(std::iter::once(0)).collect();
+        let mut argc: i32 = 0;
+        // SAFETY: `wide` is NUL-terminated and `argc` is a valid out-pointer.
+        let argv = unsafe { CommandLineToArgvW(wide.as_ptr(), &mut argc) };
+        assert!(!argv.is_null(), "CommandLineToArgvW failed for: {cmd}");
+        let count = usize::try_from(argc).expect("negative argc");
+        let mut args = Vec::with_capacity(count);
+        // SAFETY: `argv` points to `count` NUL-terminated UTF-16 strings allocated by Windows.
+        unsafe {
+            for i in 0..count {
+                let ptr = *argv.add(i);
+                let mut len = 0;
+                while *ptr.add(len) != 0 {
+                    len += 1;
+                }
+                args.push(String::from_utf16(std::slice::from_raw_parts(ptr, len)).unwrap());
+            }
+            LocalFree(argv.cast::<c_void>());
+        }
+        args
+    }
+
+    #[test]
+    fn background_command_escapes_drive_root_trailing_backslash() {
+        let keys = plan(&english(MenuSettings::default()), &targets());
+        let command = find(&keys, r"Directory\Background\shell\zap\command").unwrap();
+        let RegValue::Str(template) = value(command, "").unwrap() else {
+            panic!("command must be a string");
+        };
+        assert_eq!(template, r#""C:\Zap\bin\zapg.exe" "%V\.""#);
+
+        let drive_cmd = template.replace("%V", r"C:\");
+        assert_eq!(drive_cmd, r#""C:\Zap\bin\zapg.exe" "C:\\.""#);
+        let dir_cmd = template.replace("%V", r"C:\dir");
+        assert_eq!(dir_cmd, r#""C:\Zap\bin\zapg.exe" "C:\dir\.""#);
+
+        #[cfg(windows)]
+        for (input, expected) in [
+            (r"C:\", r"C:\"),
+            (r"C:\dir", r"C:\dir"),
+            (r"C:\My Folder", r"C:\My Folder"),
+        ] {
+            let expanded = template.replace("%V", input);
+            let args = parse_windows_command_line(&expanded);
+            assert_eq!(args.len(), 2, "{expanded}");
+            assert_eq!(args[0], r"C:\Zap\bin\zapg.exe");
+            assert!(!args[1].contains('"'), "escaped quote in {}", args[1]);
+            let normalized: PathBuf = Path::new(&args[1]).components().collect();
+            assert_eq!(normalized, PathBuf::from(expected));
+            assert_eq!(
+                std::path::absolute(Path::new(&args[1])).unwrap(),
+                PathBuf::from(expected)
+            );
+        }
+    }
+
     #[test]
     fn shift_only_marks_background_extended_and_unregister_covers_everything() {
         let keys = plan(
@@ -866,5 +1009,150 @@ mod tests {
                 "missing {expected} in ALL_KNOWN_KEYS"
             );
         }
+    }
+
+    #[test]
+    fn background_contents_entry_is_disabled_by_default() {
+        let keys = plan(&english(MenuSettings::default()), &targets());
+        assert!(find(&keys, r"Directory\Background\shell\zap_contents").is_none());
+        assert!(find(&keys, r"Directory\Background\shell\zap_contents\command").is_none());
+    }
+
+    #[test]
+    fn background_contents_entry_opens_dialog_with_contents_only_and_cleans_up() {
+        let en_keys = plan(
+            &english(MenuSettings {
+                show_background_contents: true,
+                shift_only: true,
+                icons: true,
+                ..MenuSettings::default()
+            }),
+            &targets(),
+        );
+        preflight(&en_keys).unwrap();
+        assert!(ALL_KNOWN_KEYS.contains(&r"Directory\Background\shell\zap_contents"));
+
+        let item = find(&en_keys, r"Directory\Background\shell\zap_contents").unwrap();
+        assert_eq!(
+            value(item, "MUIVerb"),
+            Some(&RegValue::Str("Zap: Empty this folder…".to_owned()))
+        );
+        assert_eq!(
+            value(item, "Position"),
+            Some(&RegValue::Str("Bottom".to_owned()))
+        );
+        assert_eq!(
+            value(item, "Icon"),
+            Some(&RegValue::Str(r#""C:\Zap\bin\zapg.exe",0"#.to_owned()))
+        );
+        assert_eq!(value(item, "Extended"), Some(&RegValue::Str(String::new())));
+        assert!(value(item, "MultiSelectModel").is_none());
+
+        let command = find(&en_keys, r"Directory\Background\shell\zap_contents\command").unwrap();
+        let RegValue::Str(cmd) = value(command, "").unwrap() else {
+            panic!("command must be a string");
+        };
+        assert_eq!(cmd, r#""C:\Zap\bin\zapg.exe" --contents-only "%V\.""#);
+        assert!(
+            !cmd.contains("zapw"),
+            "background contents must never delete silently"
+        );
+        assert!(
+            !cmd.contains("--yes"),
+            "background contents must never skip confirmation"
+        );
+
+        let ru_keys = plan(
+            &Settings {
+                language: Language::Russian,
+                menu: MenuSettings {
+                    show_background_contents: true,
+                    icons: false,
+                    shift_only: false,
+                    ..MenuSettings::default()
+                },
+                ..Settings::default()
+            },
+            &targets(),
+        );
+        let ru_item = find(&ru_keys, r"Directory\Background\shell\zap_contents").unwrap();
+        assert_eq!(
+            value(ru_item, "MUIVerb"),
+            Some(&RegValue::Str(
+                "Zap: очистить содержимое этой папки…".to_owned()
+            ))
+        );
+        assert!(value(ru_item, "Icon").is_none());
+        assert!(value(ru_item, "Extended").is_none());
+
+        let disabled = plan(
+            &english(MenuSettings {
+                enabled: false,
+                show_background_contents: true,
+                ..MenuSettings::default()
+            }),
+            &targets(),
+        );
+        assert!(disabled.is_empty());
+    }
+
+    #[test]
+    fn action_icons_are_distinct_for_recycle_and_permanent_delete() {
+        let keys = plan(&english(MenuSettings::default()), &targets());
+        let root = find(&keys, r"AllFilesystemObjects\shell\zap").unwrap();
+        let dialog = find(&keys, r"zap\shell\zap-1-dialog").unwrap();
+        let recycle = find(&keys, r"zap\shell\zap-2-recycle").unwrap();
+        let quick = find(&keys, r"zap\shell\zap-3-delete").unwrap();
+
+        assert_eq!(
+            value(root, "Icon"),
+            Some(&RegValue::Str(r#""C:\Zap\bin\zapg.exe",0"#.to_owned()))
+        );
+        assert_eq!(
+            value(dialog, "Icon"),
+            Some(&RegValue::Str(r#""C:\Zap\bin\zapg.exe",0"#.to_owned()))
+        );
+        assert_eq!(
+            value(recycle, "Icon"),
+            Some(&RegValue::Str(ICON_RECYCLE.to_owned()))
+        );
+        assert_eq!(
+            value(quick, "Icon"),
+            Some(&RegValue::Str(ICON_PERMANENT_DELETE.to_owned()))
+        );
+    }
+
+    #[test]
+    fn background_sweep_entry_opens_readonly_sweep_and_cleans_up() {
+        let keys = plan(
+            &english(MenuSettings {
+                show_background_sweep: true,
+                shift_only: true,
+                icons: true,
+                ..MenuSettings::default()
+            }),
+            &targets(),
+        );
+        preflight(&keys).unwrap();
+        assert!(ALL_KNOWN_KEYS.contains(&r"Directory\Background\shell\zap_sweep"));
+        assert!(ALL_KNOWN_KEYS.contains(&r"CLSID\{9B4C2E1A-7F3D-4A8B-B62E-5C1D8E4A9F31}"));
+
+        let item = find(&keys, r"Directory\Background\shell\zap_sweep").unwrap();
+        assert_eq!(
+            value(item, "MUIVerb"),
+            Some(&RegValue::Str("Zap: Clean dev artifacts…".to_owned()))
+        );
+        assert_eq!(
+            value(item, "Icon"),
+            Some(&RegValue::Str(ICON_SWEEP.to_owned()))
+        );
+        assert_eq!(value(item, "Extended"), Some(&RegValue::Str(String::new())));
+        let cmd = find(&keys, r"Directory\Background\shell\zap_sweep\command").unwrap();
+        assert_eq!(
+            value(cmd, ""),
+            Some(&RegValue::Str(
+                r#""C:\Zap\bin\zapg.exe" --sweep "%V\.""#.to_owned()
+            ))
+        );
     }
 }

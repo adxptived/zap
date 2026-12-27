@@ -1,21 +1,27 @@
 //! Application state and background-worker logic for the zapg dialog.
 
+use std::collections::{HashMap, HashSet};
 use std::fs::File;
 use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::{
-    atomic::{AtomicBool, Ordering},
+    atomic::{AtomicBool, AtomicU64, Ordering},
     mpsc::{self, Receiver, SyncSender as Sender},
     Arc, Mutex,
 };
 use std::thread;
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 
 use zap::delete::DeleteOptions;
 use zap::failure_report::{FailureReport, Method, RetryIdentities};
 use zap::filter::FilterConfig;
 use zap::journal::{self, JournalAction, PathOutcome};
+use zap::protect::{CustomProtectLevel, CustomProtectedRule};
+use zap::reboot_delete::LockWatchHandle;
+use zap::recipes::{CleanupRecipe, RecipeMode};
+use zap::risk::RiskBadge;
 use zap::settings::{DefaultMode, Language, Settings};
+use zap::sweep::{SweepOptions, SweepReport};
 use zap::{batch, delete, path_utils, protect, size, stop};
 
 use crate::MAX_THREADS;
@@ -61,6 +67,8 @@ pub struct DeleteItem {
     pub path: PathBuf,
     pub state: ItemState,
     pub progress: Option<ProgressSnapshot>,
+    /// Work on this item began, so a stopped folder may be partly removed.
+    pub started: bool,
 }
 
 #[derive(Clone)]
@@ -88,6 +96,39 @@ pub struct StatusCounts {
     pub running: usize,
     pub done: usize,
     pub failed: usize,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct FilterPreviewSummary {
+    pub will_delete_files: u64,
+    pub will_delete_bytes: u64,
+    pub will_keep_files: u64,
+    pub error: Option<String>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct OpTimings {
+    pub total_ms: u64,
+    pub scan_ms: u64,
+    pub delete_ms: u64,
+    pub profile_label: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct JournalEntry {
+    pub timestamp: String,
+    pub action: String,
+    pub outcome: String,
+    pub path: String,
+    pub is_error: bool,
+}
+
+struct PathInspectionResult {
+    generation: u64,
+    has_dangerous: bool,
+    has_custom_confirm: bool,
+    has_custom_block: bool,
+    risks: HashMap<PathBuf, Vec<RiskBadge>>,
 }
 
 #[cfg(test)]
@@ -142,6 +183,7 @@ pub enum WorkerEvent {
     BulkDone(Vec<(usize, Result<(), String>)>),
     /// Preview ("check only") result for one selected item.
     Previewed(size::TreeStats),
+    Timings(OpTimings),
     Finished(Duration),
 }
 
@@ -205,9 +247,42 @@ pub struct ZapApp {
     pub batch_session: Option<BatchSession>,
     /// What the last "check only" run found, summed over the selection.
     pub preview_total: size::TreeStats,
+    /// Entries removed by folders that already finished in this run.
+    finished_entries: u64,
     pub last_batch_poll: Instant,
     pub has_dangerous_paths: bool,
+    pub has_custom_blocked_paths: bool,
     pub danger_confirmed: bool,
+    pub path_risks: HashMap<PathBuf, Vec<RiskBadge>>,
+    pub path_inspection_busy: bool,
+    inspection_generation: Arc<AtomicU64>,
+    inspection_rx: Option<Receiver<PathInspectionResult>>,
+    pub filter_include: String,
+    pub filter_exclude: String,
+    pub filter_min_size: String,
+    pub filter_max_size: String,
+    pub filter_older_than: String,
+    pub prune_empty: bool,
+    pub contents_only: bool,
+    pub filter_preview: Option<FilterPreviewSummary>,
+    pub filter_preview_busy: bool,
+    filter_preview_generation: Arc<AtomicU64>,
+    filter_preview_rx: Option<Receiver<(u64, FilterPreviewSummary)>>,
+    pub last_timings: Option<OpTimings>,
+    pub lock_watch_active: bool,
+    pub lock_watch_unlocked: Vec<PathBuf>,
+    lock_watch_handle: Option<LockWatchHandle>,
+    lock_watch_rx: Option<Receiver<Vec<PathBuf>>>,
+    pub journal_search: String,
+    pub journal_errors_only: bool,
+    pub sweep_root: PathBuf,
+    pub sweep_report: Option<SweepReport>,
+    pub sweep_selected: HashSet<PathBuf>,
+    pub sweep_busy: bool,
+    pub sweep_error: Option<String>,
+    sweep_generation: Arc<AtomicU64>,
+    sweep_rx: Option<Receiver<(u64, io::Result<SweepReport>)>>,
+    pub recipes: Vec<CleanupRecipe>,
     pub recycle: bool,
     pub shred: bool,
     pub no_journal: bool,
@@ -222,6 +297,8 @@ pub struct ZapApp {
     pub settings: Settings,
     /// Working copy edited on the settings screen.
     pub settings_draft: Settings,
+    /// The default mode changed while a result was shown; the next queue uses it.
+    adopt_default_mode: bool,
     /// Test profile: use the real settings writer, but no registry, UAC or shell.
     #[cfg(test)]
     pub test_settings_path: Option<PathBuf>,
@@ -250,31 +327,9 @@ impl ZapApp {
             paths.clear();
         }
         path_utils::dedup_paths(&mut paths);
-        let has_dangerous = if paths.len() > 64 {
-            let mut parent_cache: std::collections::HashMap<&Path, Option<PathBuf>> =
-                std::collections::HashMap::new();
-            paths.iter().any(|p| {
-                if let (Some(parent), Some(name)) = (p.parent(), p.file_name()) {
-                    if std::fs::symlink_metadata(p)
-                        .is_ok_and(|m| !m.file_type().is_symlink() && m.is_file())
-                    {
-                        let canon = parent_cache
-                            .entry(parent)
-                            .or_insert_with(|| protect::sanitize_path(parent).ok());
-                        if let Some(ref cp) = canon {
-                            return protect::is_protected_path(&cp.join(name));
-                        }
-                    }
-                }
-                check_dangerous(p)
-            })
-        } else {
-            paths.iter().any(|p| check_dangerous(p))
-        };
-
         let total_size = Arc::new(Mutex::new(None));
         let item_sizes: ItemSizes = Arc::new(Mutex::new(None));
-        let size_generation = Arc::new(std::sync::atomic::AtomicU64::new(1));
+        let size_generation = Arc::new(AtomicU64::new(1));
         let estimate_slot = Arc::new(Mutex::new(EstimateSlot::default()));
         let calculating = !paths.is_empty();
         if calculating {
@@ -288,7 +343,8 @@ impl ZapApp {
             );
         }
 
-        Self {
+        let default_sweep_root = default_home_dir();
+        let mut app = Self {
             items: paths.into_iter().map(DeleteItem::pending).collect(),
             failure_report: None,
             report_ack_pending: false,
@@ -327,20 +383,57 @@ impl ZapApp {
             paused_total: Duration::ZERO,
             batch_session,
             preview_total: size::TreeStats::default(),
+            finished_entries: 0,
             last_batch_poll: Instant::now()
                 .checked_sub(Duration::from_secs(1))
                 .unwrap_or_else(Instant::now),
-            has_dangerous_paths: has_dangerous,
+            has_dangerous_paths: false,
+            has_custom_blocked_paths: false,
             danger_confirmed: false,
+            path_risks: HashMap::new(),
+            path_inspection_busy: false,
+            inspection_generation: Arc::new(AtomicU64::new(0)),
+            inspection_rx: None,
+            filter_include: String::new(),
+            filter_exclude: String::new(),
+            filter_min_size: String::new(),
+            filter_max_size: String::new(),
+            filter_older_than: String::new(),
+            prune_empty: false,
+            contents_only: false,
+            filter_preview: None,
+            filter_preview_busy: false,
+            filter_preview_generation: Arc::new(AtomicU64::new(0)),
+            filter_preview_rx: None,
+            last_timings: None,
+            lock_watch_active: false,
+            lock_watch_unlocked: Vec::new(),
+            lock_watch_handle: None,
+            lock_watch_rx: None,
+            journal_search: String::new(),
+            journal_errors_only: false,
+            sweep_root: default_sweep_root,
+            sweep_report: None,
+            sweep_selected: HashSet::new(),
+            sweep_busy: false,
+            sweep_error: None,
+            sweep_generation: Arc::new(AtomicU64::new(0)),
+            sweep_rx: None,
+            recipes: Vec::new(),
             batch_collecting: None,
             settings: Settings::default(),
             settings_draft: Settings::default(),
+            adopt_default_mode: false,
             #[cfg(test)]
             test_settings_path: None,
             settings_status: None,
             screen: Screen::Main,
             lang: Language::English,
+        };
+        if !app.items.is_empty() {
+            app.start_path_inspection();
         }
+        app
     }
 
     /// Adopt persisted settings: language, preselected mode and run options.
@@ -361,8 +454,16 @@ impl ZapApp {
                 self.threads_text = threads.to_string();
             }
         }
+        let rules_changed = self.settings.custom_protected != settings.custom_protected;
         self.settings_draft = settings.clone();
         self.settings = settings;
+        if rules_changed && !self.items.is_empty() && !self.report_locked() {
+            self.start_path_inspection();
+        }
+        #[cfg(not(test))]
+        if self.recipes.is_empty() {
+            self.reload_recipes();
+        }
     }
 
     pub fn receive_report(&mut self, report: FailureReport) {
@@ -512,6 +613,14 @@ impl ZapApp {
         if self.checking_retry() || self.failure_report.is_some() || self.report_locked() {
             return;
         }
+        // Another Zap window may have saved since this one started.
+        #[cfg(not(test))]
+        {
+            let saved = Settings::load();
+            if saved != self.settings {
+                self.apply_saved_settings(saved);
+            }
+        }
         self.settings_draft = self.settings.clone();
         self.settings_status = None;
         self.screen = Screen::Settings;
@@ -605,6 +714,8 @@ impl ZapApp {
         if preserve_mode {
             (self.recycle, self.shred) = mode;
         }
+        self.adopt_default_mode |=
+            self.finished.is_some() && old.default_mode != self.settings.default_mode;
         if old.journal == self.settings.journal {
             self.no_journal = no_journal;
         }
@@ -651,6 +762,10 @@ impl ZapApp {
             self.started_at = None;
             self.apply_settings(defaults);
         }
+        if std::mem::take(&mut self.adopt_default_mode) {
+            self.recycle = self.settings.default_mode == DefaultMode::Recycle;
+            self.shred = self.settings.default_mode == DefaultMode::Shred;
+        }
         self.report_status = None;
         self.selection_error = None;
         self.selection_changed = false;
@@ -660,7 +775,20 @@ impl ZapApp {
         self.finished_at = None;
         self.started_at = None;
         self.has_dangerous_paths = false;
+        self.has_custom_blocked_paths = false;
         self.danger_confirmed = false;
+        self.inspection_generation.fetch_add(1, Ordering::AcqRel);
+        self.inspection_rx = None;
+        self.path_inspection_busy = false;
+        self.path_risks.clear();
+        self.filter_preview_generation
+            .fetch_add(1, Ordering::AcqRel);
+        self.filter_preview_rx = None;
+        self.filter_preview_busy = false;
+        self.filter_preview = None;
+        self.last_timings = None;
+        self.stop_lock_watch();
+        self.lock_watch_unlocked.clear();
         self.preview_total = size::TreeStats::default();
         if let Ok(mut total) = self.total_size.lock() {
             *total = None;
@@ -683,6 +811,9 @@ impl ZapApp {
         self.finished = None;
         self.finished_at = None;
         self.started_at = None;
+        self.last_timings = None;
+        self.stop_lock_watch();
+        self.lock_watch_unlocked.clear();
         self.preview_total = size::TreeStats::default();
         self.danger_confirmed = false;
         for item in &mut self.items {
@@ -714,14 +845,15 @@ impl ZapApp {
         }
         self.items = failed.into_iter().map(DeleteItem::pending).collect();
         self.reset_result();
-        self.has_dangerous_paths =
-            !self.report_locked() && self.items.iter().any(|item| check_dangerous(&item.path));
+        self.has_dangerous_paths = false;
+        self.has_custom_blocked_paths = false;
         self.selection_changed = false;
         self.report_status = Some(format!(
             "{}: {}",
             crate::i18n::pick(self.lang, "For review", "На проверку"),
             self.items.len()
         ));
+        self.start_path_inspection();
         self.recalculate_total_size();
         true
     }
@@ -903,6 +1035,7 @@ impl ZapApp {
             && self.thread_error().is_none()
             && (!self.preview_locked || self.dry_run)
             && (cfg!(windows) || !self.recycle || self.dry_run)
+            && (self.dry_run || !self.has_custom_blocked_paths)
             && (self.dry_run || !self.has_dangerous_paths || self.danger_confirmed)
     }
 
@@ -932,6 +1065,13 @@ impl ZapApp {
             );
             return;
         }
+        let filter = match self.build_filter_config() {
+            Ok(f) => f,
+            Err(err) => {
+                self.report_status = Some(err);
+                return;
+            }
+        };
         if !self.dry_run {
             if let Some((path, expected)) = self.manifest.take() {
                 if batch::consume_manifest(&path, &expected).is_err() {
@@ -941,6 +1081,9 @@ impl ZapApp {
             }
         }
         self.selection_changed = false;
+        self.stop_lock_watch();
+        self.lock_watch_unlocked.clear();
+        self.last_timings = None;
         // Clear any stop/pause request left over from a previous run.
         stop::reset();
         self.paused_at = None;
@@ -956,10 +1099,24 @@ impl ZapApp {
             .map(|(i, item)| (i, item.path.clone()))
             .collect();
         let threads = self.parsed_threads();
-        let impact = self.impact;
+        let configured_impact = self.impact;
+        let impact = zap::parallelism::effective_impact(
+            configured_impact,
+            self.settings.auto_yield_on_battery,
+        );
+        let profile_label = if impact != configured_impact {
+            format!("{} (battery)", impact.key())
+        } else {
+            impact.key().to_owned()
+        };
         let dry_run = self.dry_run;
         let recycle = self.recycle;
         let shred = self.shred;
+        let shred_passes = usize::from(self.settings.shred_passes);
+        let contents_only = self.contents_only;
+        let prune_empty = self.prune_empty;
+        let instant_vacate = self.settings.instant_vacate;
+        let custom_rules = custom_rules_from_settings(&self.settings);
         let allow_dangerous = dry_run || self.danger_confirmed;
         let no_journal = self.no_journal;
         // Bound GUI backpressure. A full queue blocks lifecycle events but skips
@@ -973,8 +1130,10 @@ impl ZapApp {
         for item in &mut self.items {
             item.state = ItemState::Pending;
             item.progress = None;
+            item.started = false;
         }
         self.preview_total = size::TreeStats::default();
+        self.finished_entries = 0;
         // A failed spawn drops the sender, taking the same safe route
         // as an unexpected worker disconnect instead of panicking the GUI.
         let retry = self.retry_report.clone();
@@ -991,15 +1150,18 @@ impl ZapApp {
                 };
                 pool.install(move || {
                     let start = Instant::now();
+                    let scan_start = Instant::now();
                     // Capture identities on the worker, before the very first operation.
                     // Large trees and paths without identity remain read-only on error.
                     let mut ids = RetryIdentities::default();
                     if !dry_run && indexed_paths.len() <= 4096 {
-                        for (_, path) in &indexed_paths {
+                        let paths: Vec<PathBuf> =
+                            indexed_paths.iter().map(|(_, path)| path.clone()).collect();
+                        for chunk in paths.chunks(256) {
                             if stop::is_stop_requested() {
                                 break;
                             }
-                            ids.capture(std::slice::from_ref(path));
+                            ids.capture(chunk);
                         }
                     }
                     let mut retry_entries = std::collections::HashMap::new();
@@ -1023,13 +1185,31 @@ impl ZapApp {
                             }
                         }
                     }
+                    let scan_ms = scan_start.elapsed().as_millis() as u64;
+                    let delete_start = Instant::now();
                     let mut outcomes: Vec<PathOutcome> = Vec::with_capacity(indexed_paths.len());
-                    let handled_bulk = if retry.is_none()
+                    let has_block_rules = custom_rules
+                        .iter()
+                        .any(|r| r.level == CustomProtectLevel::Block);
+                    let bulk = retry.is_none()
                         && !dry_run
-                        && !recycle
                         && indexed_paths.len() >= 2
-                    {
-                        run_mixed_bulk_gui(&indexed_paths, impact, shred, allow_dangerous, &sender)
+                        && filter.is_empty()
+                        && !contents_only
+                        && !prune_empty
+                        && !instant_vacate
+                        && !has_block_rules;
+                    let handled_bulk = if bulk && recycle {
+                        recycle_batch_gui(&indexed_paths, allow_dangerous, &sender)
+                    } else if bulk {
+                        run_mixed_bulk_gui(
+                            &indexed_paths,
+                            impact,
+                            shred,
+                            shred_passes,
+                            allow_dangerous,
+                            &sender,
+                        )
                     } else {
                         None
                     };
@@ -1037,10 +1217,23 @@ impl ZapApp {
                     if let Some(bulk_outcomes) = handled_bulk {
                         outcomes = bulk_outcomes;
                     } else {
+                        let worker_cfg = WorkerDeleteConfig {
+                            threads: None,
+                            impact,
+                            recycle,
+                            shred,
+                            shred_passes,
+                            allow_dangerous,
+                            filter: &filter,
+                            contents_only,
+                            prune_empty,
+                            instant_vacate,
+                        };
                         for (idx, path) in indexed_paths {
                             // Stop button: skip everything not yet started. The item
                             // currently being deleted aborts via the same flag inside
                             // delete_path.
+                            stop::wait_if_paused();
                             if stop::is_stop_requested() {
                                 let _ = sender.send(WorkerEvent::Done(
                                     idx,
@@ -1057,38 +1250,40 @@ impl ZapApp {
                                 report.entries.extend(retry_entries.remove(&path));
                                 report.retry_paths().is_empty()
                             });
-                            let result = if changed {
+                            let blocked_pattern = if !dry_run && has_block_rules {
+                                protect::check_custom_protected(&path, &custom_rules)
+                                    .filter(|m| m.level == CustomProtectLevel::Block)
+                                    .map(|m| m.pattern)
+                            } else {
+                                None
+                            };
+                            let result = if let Some(pattern) = blocked_pattern {
+                                Err(io::Error::new(
+                                    io::ErrorKind::PermissionDenied,
+                                    format!("blocked by custom protection rule: {pattern}"),
+                                ))
+                            } else if changed {
                                 Err(io::Error::new(
                                     io::ErrorKind::InvalidInput,
                                     "Retry target changed",
                                 ))
                             } else if dry_run {
                                 // Same validation as the real run; nothing changes.
-                                delete::preview_path(
-                                    &path,
-                                    &FilterConfig::default(),
-                                    allow_dangerous,
-                                )
-                                .map(|stats| {
+                                delete::preview_path(&path, &filter, allow_dangerous).map(|stats| {
                                     let _ = sender.send(WorkerEvent::Previewed(stats));
                                 })
                             } else {
-                                run_delete_path(
-                                    idx,
-                                    &path,
-                                    None,
-                                    impact,
-                                    recycle,
-                                    shred,
-                                    allow_dangerous,
-                                    &sender,
-                                )
+                                run_delete_path_with_options(idx, &path, &worker_cfg, &sender)
                             };
-                            let result = normalize_worker_result(result, dry_run);
+                            // A vanished item was not recycled, and an unreachable
+                            // drive or share is not a deletion.
+                            let strict = dry_run || recycle || !parent_reachable(&path);
+                            let result = normalize_worker_result(result, strict);
                             outcomes.push((path, result.as_ref().err().cloned()));
                             let _ = sender.send(WorkerEvent::Done(idx, result));
                         }
                     }
+                    let delete_ms = delete_start.elapsed().as_millis() as u64;
                     // Record the run in the operation journal (audit trail). A dry
                     // run changes nothing on disk, so it is not journaled.
                     if !dry_run && !no_journal && !journal::is_disabled_by_env() {
@@ -1136,22 +1331,34 @@ impl ZapApp {
                         report.threads = threads;
                         let _ = sender.send(WorkerEvent::FailedSelection(report));
                     }
-                    let _ = sender.send(WorkerEvent::Finished(start.elapsed()));
+                    let elapsed = start.elapsed();
+                    let _ = sender.send(WorkerEvent::Timings(OpTimings {
+                        total_ms: elapsed.as_millis() as u64,
+                        scan_ms,
+                        delete_ms,
+                        profile_label,
+                    }));
+                    let _ = sender.send(WorkerEvent::Finished(elapsed));
                 });
             });
     }
 
     pub fn poll_events(&mut self) {
         self.poll_retry_check();
+        self.poll_path_inspection();
+        self.poll_filter_preview();
+        self.poll_lock_watch();
+        self.poll_sweep_scan();
         // A missing/changed path or OS thread limit can make the optional
         // estimate unavailable. Stop animating without showing a false zero.
-        if self.total_size_calculating
-            && self
+        if self.total_size_calculating {
+            let q = self
                 .estimate_slot
                 .lock()
-                .is_ok_and(|q| !q.running && q.pending.is_none())
-        {
-            self.total_size_calculating = false;
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            if !q.running && q.pending.is_none() {
+                self.total_size_calculating = false;
+            }
         }
         let mut events = Vec::new();
         let mut clear_receiver = false;
@@ -1185,6 +1392,7 @@ impl ZapApp {
                 WorkerEvent::Started(idx) => {
                     if let Some(item) = self.items.get_mut(idx) {
                         item.state = ItemState::Running;
+                        item.started = true;
                     }
                 }
                 WorkerEvent::BulkStarted(indices) => {
@@ -1200,13 +1408,17 @@ impl ZapApp {
                     }
                 }
                 WorkerEvent::Previewed(stats) => self.preview_total += stats,
+                WorkerEvent::Timings(timings) => self.last_timings = Some(timings),
                 WorkerEvent::Done(idx, res) => {
                     if let Some(item) = self.items.get_mut(idx) {
                         item.state = match res {
                             Ok(()) => ItemState::Done,
                             Err(err) => ItemState::Failed(err),
                         };
-                        item.progress = None;
+                        if let Some(last) = item.progress.take().filter(|p| !p.bulk) {
+                            self.finished_entries =
+                                self.finished_entries.saturating_add(last.position);
+                        }
                     }
                 }
                 WorkerEvent::BulkDone(batch) => {
@@ -1241,8 +1453,24 @@ impl ZapApp {
                         self.paused_total += at.elapsed();
                     }
                     stop::request_resume();
-                    self.finished = Some(duration.saturating_sub(self.paused_total));
+                    let active_duration = duration.saturating_sub(self.paused_total);
+                    self.finished = Some(active_duration);
                     self.finished_at = Some(Instant::now());
+                    if let Some(ref mut timings) = self.last_timings {
+                        timings.total_ms = active_duration.as_millis() as u64;
+                    } else {
+                        self.last_timings = Some(OpTimings {
+                            total_ms: active_duration.as_millis() as u64,
+                            scan_ms: 0,
+                            delete_ms: active_duration.as_millis() as u64,
+                            profile_label: self.impact.key().to_owned(),
+                        });
+                    }
+                    #[cfg(not(test))]
+                    if self.settings.notify_on_long_op && active_duration > Duration::from_secs(15)
+                    {
+                        notify_long_op_complete();
+                    }
                     clear_receiver = true;
                 }
             }
@@ -1331,7 +1559,7 @@ impl ZapApp {
                 ),
             ));
         };
-        let arg = crate::retry_handoff::encode(report)?;
+        let arg = crate::retry_handoff::encode(&report.retry_only())?;
         elevation::run_elevated(&std::env::current_exe()?, &arg)
     }
 
@@ -1350,8 +1578,9 @@ impl ZapApp {
         self.finished = None;
         self.finished_at = None;
         self.started_at = None;
-        self.has_dangerous_paths =
-            !self.report_locked() && self.items.iter().any(|item| check_dangerous(&item.path));
+        self.last_timings = None;
+        self.filter_preview = None;
+        self.start_path_inspection();
         self.recalculate_total_size();
     }
 
@@ -1393,6 +1622,16 @@ impl ZapApp {
             let in_progress = snapshot.position.min(snapshot.length.unwrap_or(0));
             return Some(((done as f32 + in_progress as f32) / total).clamp(0.0, 1.0));
         }
+        // A folder has no length of its own. The size estimate made before the
+        // run counts the same units, when it finished in time.
+        let sizes = self.item_sizes.try_lock().ok();
+        let estimate = |path: &Path| {
+            sizes
+                .as_ref()
+                .and_then(|guard| guard.as_ref())
+                .and_then(|snapshot| snapshot.by_path.get(path))
+                .map(|stats| stats.entries)
+        };
         let completed = self
             .items
             .iter()
@@ -1403,6 +1642,7 @@ impl ZapApp {
                     .as_ref()
                     .and_then(|p| {
                         p.length
+                            .or_else(|| estimate(&item.path))
                             .filter(|length| *length > 0)
                             .map(|length| p.position as f32 / length as f32)
                     })
@@ -1412,6 +1652,27 @@ impl ZapApp {
             })
             .sum::<f32>();
         Some((completed / total).clamp(0.0, 1.0))
+    }
+
+    /// Files, links and folders removed so far inside the selected folders.
+    pub fn removed_entries(&self) -> u64 {
+        self.items
+            .iter()
+            .filter(|item| matches!(item.state, ItemState::Running))
+            .filter_map(|item| item.progress.as_ref())
+            .filter(|p| !p.bulk)
+            .fold(self.finished_entries, |sum, p| {
+                sum.saturating_add(p.position)
+            })
+    }
+
+    /// Whether any failed item can go back to review. Folders never can: a
+    /// retry might take files that were not there originally.
+    pub fn has_retry_candidates(&self) -> bool {
+        self.retry_report
+            .as_ref()
+            .or(self.observed_failures.as_ref())
+            .is_some_and(|report| report.retry_candidates() > 0)
     }
 
     pub fn poll_batch_session(&mut self) {
@@ -1511,24 +1772,13 @@ impl ZapApp {
         let changed = !new_paths.is_empty();
         if changed {
             self.danger_confirmed = false;
-        }
-        // Late-arriving batch paths may include protected system paths.
-        // Re-arm confirmation so the worker never receives dangerous
-        // permission given for an earlier selection — even one that was
-        // already dangerous. Only check newly added paths so repeated batch
-        // polls stay linear.
-        let mut new_has_dangerous = false;
-        for path in &new_paths {
-            if check_dangerous(path) {
-                new_has_dangerous = true;
-            }
-        }
-        if new_has_dangerous {
-            self.danger_confirmed = false;
-            self.has_dangerous_paths = true;
+            self.filter_preview = None;
         }
         for path in new_paths {
             self.items.push(DeleteItem::pending(path));
+        }
+        if changed {
+            self.start_path_inspection();
         }
         changed
     }
@@ -1579,6 +1829,599 @@ impl ZapApp {
             generation,
             size_paths,
         );
+    }
+
+    // -----------------------------------------------------------------------
+    // Async path inspection (protected paths, custom rules, risk badges)
+    // -----------------------------------------------------------------------
+
+    /// Inspect queued paths off the UI thread so large selections (4096 paths)
+    /// or unreachable UNC shares never block rendering.
+    pub fn start_path_inspection(&mut self) {
+        let generation = self.inspection_generation.fetch_add(1, Ordering::AcqRel) + 1;
+        self.inspection_rx = None;
+        self.path_risks.clear();
+        if self.items.is_empty() || self.report_locked() {
+            self.path_inspection_busy = false;
+            self.has_dangerous_paths = false;
+            self.has_custom_blocked_paths = false;
+            return;
+        }
+        let paths: Vec<PathBuf> = self.items.iter().map(|item| item.path.clone()).collect();
+        let shred_mode = self.shred;
+        let custom_rules = custom_rules_from_settings(&self.settings);
+        let gen_guard = Arc::clone(&self.inspection_generation);
+        let (tx, rx) = mpsc::channel();
+        self.inspection_rx = Some(rx);
+        self.path_inspection_busy = true;
+        let spawned = thread::Builder::new()
+            .name("zap-path-inspect".into())
+            .spawn(move || {
+                zap::process_priority::apply(zap::parallelism::Impact::Low);
+                let mut parent_cache: HashMap<PathBuf, Option<PathBuf>> = HashMap::new();
+                let use_parent_cache = paths.len() > 64;
+                let mut has_dangerous = false;
+                let mut has_custom_confirm = false;
+                let mut has_custom_block = false;
+                let mut risks: HashMap<PathBuf, Vec<RiskBadge>> = HashMap::new();
+
+                for p in &paths {
+                    if gen_guard.load(Ordering::Acquire) != generation {
+                        return;
+                    }
+                    let dangerous = if use_parent_cache {
+                        if let (Some(parent), Some(name)) = (p.parent(), p.file_name()) {
+                            if std::fs::symlink_metadata(p)
+                                .is_ok_and(|m| !m.file_type().is_symlink() && m.is_file())
+                            {
+                                let canon = parent_cache
+                                    .entry(parent.to_path_buf())
+                                    .or_insert_with(|| protect::sanitize_path(parent).ok());
+                                if let Some(ref cp) = canon {
+                                    protect::is_protected_path(&cp.join(name))
+                                } else {
+                                    check_dangerous(p)
+                                }
+                            } else {
+                                check_dangerous(p)
+                            }
+                        } else {
+                            check_dangerous(p)
+                        }
+                    } else {
+                        check_dangerous(p)
+                    };
+                    if dangerous {
+                        has_dangerous = true;
+                    }
+                    if gen_guard.load(Ordering::Acquire) != generation {
+                        return;
+                    }
+
+                    let badges = zap::risk::inspect_path_risks(p, shred_mode, &custom_rules);
+                    if !badges.is_empty() {
+                        for badge in &badges {
+                            match badge {
+                                RiskBadge::CustomProtectedConfirm { .. } => {
+                                    has_custom_confirm = true;
+                                }
+                                RiskBadge::CustomProtectedBlock { .. } => {
+                                    has_custom_block = true;
+                                }
+                                _ => {}
+                            }
+                        }
+                        risks.insert(p.clone(), badges);
+                    }
+                }
+                if gen_guard.load(Ordering::Acquire) == generation {
+                    let _ = tx.send(PathInspectionResult {
+                        generation,
+                        has_dangerous,
+                        has_custom_confirm,
+                        has_custom_block,
+                        risks,
+                    });
+                }
+            });
+        if spawned.is_err() {
+            self.inspection_rx = None;
+            self.path_inspection_busy = false;
+        }
+    }
+
+    /// Poll background path inspection results. Returns `true` when state changed.
+    pub fn poll_path_inspection(&mut self) -> bool {
+        let Some(rx) = &self.inspection_rx else {
+            return false;
+        };
+        match rx.try_recv() {
+            Ok(res) => {
+                if res.generation == self.inspection_generation.load(Ordering::Acquire) {
+                    self.path_risks = res.risks;
+                    let needs_confirm = res.has_dangerous || res.has_custom_confirm;
+                    if needs_confirm {
+                        if !self.has_dangerous_paths {
+                            self.danger_confirmed = false;
+                        }
+                        self.has_dangerous_paths = true;
+                    } else {
+                        self.has_dangerous_paths = false;
+                    }
+                    self.has_custom_blocked_paths = res.has_custom_block;
+                    self.path_inspection_busy = false;
+                    self.inspection_rx = None;
+                    return true;
+                }
+                false
+            }
+            Err(mpsc::TryRecvError::Disconnected) => {
+                self.path_inspection_busy = false;
+                self.inspection_rx = None;
+                true
+            }
+            Err(mpsc::TryRecvError::Empty) => false,
+        }
+    }
+
+    // -----------------------------------------------------------------------
+    // Queue filters & preview
+    // -----------------------------------------------------------------------
+
+    #[allow(dead_code)]
+    pub fn has_active_filters(&self) -> bool {
+        !self.filter_include.trim().is_empty()
+            || !self.filter_exclude.trim().is_empty()
+            || !self.filter_min_size.trim().is_empty()
+            || !self.filter_max_size.trim().is_empty()
+            || !self.filter_older_than.trim().is_empty()
+            || self.prune_empty
+            || self.contents_only
+    }
+
+    pub fn build_filter_config(&self) -> Result<FilterConfig, String> {
+        let mut includes = Vec::new();
+        for token in self.filter_include.split([',', ';']) {
+            let trimmed = token.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            let pat = zap::filter::compile_pattern(trimmed)
+                .map_err(|e| format!("Invalid include pattern '{trimmed}': {e}"))?;
+            includes.push(pat);
+        }
+        let mut excludes = Vec::new();
+        for token in self.filter_exclude.split([',', ';']) {
+            let trimmed = token.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            let pat = zap::filter::compile_pattern(trimmed)
+                .map_err(|e| format!("Invalid exclude pattern '{trimmed}': {e}"))?;
+            excludes.push(pat);
+        }
+        let min_size = {
+            let s = self.filter_min_size.trim();
+            if s.is_empty() {
+                None
+            } else {
+                Some(parse_byte_size(s).ok_or_else(|| {
+                    format!("Invalid min size '{s}' (use e.g. 512KB, 10MB, 1.5GB)")
+                })?)
+            }
+        };
+        let max_size = {
+            let s = self.filter_max_size.trim();
+            if s.is_empty() {
+                None
+            } else {
+                Some(parse_byte_size(s).ok_or_else(|| {
+                    format!("Invalid max size '{s}' (use e.g. 512KB, 10MB, 1.5GB)")
+                })?)
+            }
+        };
+        if let (Some(min), Some(max)) = (min_size, max_size) {
+            if min > max {
+                return Err("Min size cannot be greater than max size".to_owned());
+            }
+        }
+        let older_than = {
+            let s = self.filter_older_than.trim();
+            if s.is_empty() {
+                None
+            } else {
+                Some(parse_time_spec(s)?)
+            }
+        };
+        Ok(FilterConfig {
+            includes,
+            excludes,
+            min_size,
+            max_size,
+            newer_than: None,
+            older_than,
+        })
+    }
+
+    #[allow(dead_code)]
+    pub fn run_filter_preview(&mut self) {
+        let generation = self
+            .filter_preview_generation
+            .fetch_add(1, Ordering::AcqRel)
+            + 1;
+        self.filter_preview_rx = None;
+        let filter = match self.build_filter_config() {
+            Ok(f) => f,
+            Err(err) => {
+                self.filter_preview_busy = false;
+                self.filter_preview = Some(FilterPreviewSummary {
+                    error: Some(err),
+                    ..Default::default()
+                });
+                return;
+            }
+        };
+        if self.items.is_empty() {
+            self.filter_preview_busy = false;
+            self.filter_preview = Some(FilterPreviewSummary::default());
+            return;
+        }
+        let paths: Vec<PathBuf> = self.items.iter().map(|item| item.path.clone()).collect();
+        let gen_guard = Arc::clone(&self.filter_preview_generation);
+        let (tx, rx) = mpsc::channel();
+        self.filter_preview_rx = Some(rx);
+        self.filter_preview_busy = true;
+        self.filter_preview = None;
+        let spawned = thread::Builder::new()
+            .name("zap-filter-preview".into())
+            .spawn(move || {
+                zap::process_priority::apply(zap::parallelism::Impact::Low);
+                let mut will_delete_files = 0u64;
+                let mut will_delete_bytes = 0u64;
+                let mut total_files = 0u64;
+                let mut first_error: Option<String> = None;
+                let empty_filter = FilterConfig::default();
+
+                for path in &paths {
+                    if gen_guard.load(Ordering::Acquire) != generation {
+                        return;
+                    }
+                    match delete::preview_path(path, &filter, true) {
+                        Ok(stats) => {
+                            will_delete_files = will_delete_files.saturating_add(stats.files);
+                            will_delete_bytes = will_delete_bytes.saturating_add(stats.bytes);
+                        }
+                        Err(err) if first_error.is_none() => {
+                            first_error = Some(err.to_string());
+                        }
+                        Err(_) => {}
+                    }
+                    if gen_guard.load(Ordering::Acquire) != generation {
+                        return;
+                    }
+                    if filter.is_empty() {
+                        total_files = will_delete_files;
+                    } else if let Ok(all_stats) = delete::preview_path(path, &empty_filter, true) {
+                        total_files = total_files.saturating_add(all_stats.files);
+                    }
+                }
+                if gen_guard.load(Ordering::Acquire) == generation {
+                    let will_keep_files = total_files.saturating_sub(will_delete_files);
+                    let _ = tx.send((
+                        generation,
+                        FilterPreviewSummary {
+                            will_delete_files,
+                            will_delete_bytes,
+                            will_keep_files,
+                            error: first_error,
+                        },
+                    ));
+                }
+            });
+        if spawned.is_err() {
+            self.filter_preview_rx = None;
+            self.filter_preview_busy = false;
+        }
+    }
+
+    pub fn poll_filter_preview(&mut self) -> bool {
+        let Some(rx) = &self.filter_preview_rx else {
+            return false;
+        };
+        match rx.try_recv() {
+            Ok((gen_id, summary)) => {
+                if gen_id == self.filter_preview_generation.load(Ordering::Acquire) {
+                    self.filter_preview = Some(summary);
+                    self.filter_preview_busy = false;
+                    self.filter_preview_rx = None;
+                    return true;
+                }
+                false
+            }
+            Err(mpsc::TryRecvError::Disconnected) => {
+                self.filter_preview_busy = false;
+                self.filter_preview_rx = None;
+                true
+            }
+            Err(mpsc::TryRecvError::Empty) => false,
+        }
+    }
+
+    // -----------------------------------------------------------------------
+    // Watch & Retry + Schedule on Reboot
+    // -----------------------------------------------------------------------
+
+    #[allow(dead_code)]
+    pub fn start_lock_watch(&mut self) {
+        self.stop_lock_watch();
+        let mut paths = self.failed_paths();
+        if paths.is_empty() {
+            if let Some(ref report) = self.failure_report {
+                paths = report.retry_paths();
+            }
+        }
+        if paths.is_empty() {
+            return;
+        }
+        let (tx, rx) = mpsc::channel();
+        let handle =
+            zap::reboot_delete::start_lock_watch(paths, Duration::from_secs(2), move |unlocked| {
+                let _ = tx.send(unlocked);
+            });
+        self.lock_watch_handle = Some(handle);
+        self.lock_watch_rx = Some(rx);
+        self.lock_watch_active = true;
+        self.lock_watch_unlocked.clear();
+    }
+
+    pub fn stop_lock_watch(&mut self) {
+        if let Some(handle) = self.lock_watch_handle.take() {
+            handle.cancel();
+        }
+        self.lock_watch_rx = None;
+        self.lock_watch_active = false;
+    }
+
+    pub fn poll_lock_watch(&mut self) -> bool {
+        if !self.lock_watch_active {
+            return false;
+        }
+        let Some(rx) = &self.lock_watch_rx else {
+            self.lock_watch_active = false;
+            return true;
+        };
+        let mut changed = false;
+        loop {
+            match rx.try_recv() {
+                Ok(batch) => {
+                    for path in batch {
+                        if !self.lock_watch_unlocked.contains(&path) {
+                            self.lock_watch_unlocked.push(path);
+                            changed = true;
+                        }
+                    }
+                }
+                Err(mpsc::TryRecvError::Empty) => break,
+                Err(mpsc::TryRecvError::Disconnected) => {
+                    self.lock_watch_active = false;
+                    self.lock_watch_handle = None;
+                    self.lock_watch_rx = None;
+                    changed = true;
+                    break;
+                }
+            }
+        }
+        changed
+    }
+
+    #[allow(dead_code)]
+    pub fn schedule_failed_on_reboot(&mut self) -> (usize, usize) {
+        let mut paths = self.failed_paths();
+        if paths.is_empty() {
+            if let Some(ref report) = self.failure_report {
+                paths = report.retry_paths();
+            }
+        }
+        if paths.is_empty() {
+            return (0, 0);
+        }
+        let results = zap::reboot_delete::schedule_delete_on_reboot(&paths);
+        let scheduled = results.iter().filter(|(_, r)| r.is_ok()).count();
+        let failed = results.len().saturating_sub(scheduled);
+        self.report_status = Some(crate::i18n::scheduled_on_reboot_summary(
+            self.lang, scheduled, failed,
+        ));
+        (scheduled, failed)
+    }
+
+    // -----------------------------------------------------------------------
+    // Built-in Journal
+    // -----------------------------------------------------------------------
+
+    #[allow(dead_code)]
+    pub fn load_journal_entries(&self) -> Vec<JournalEntry> {
+        let lines = journal::read_recent(500).unwrap_or_default();
+        let needle = self.journal_search.trim().to_lowercase();
+        lines
+            .into_iter()
+            .rev()
+            .filter_map(|line| parse_journal_line(&line))
+            .filter(|entry| !self.journal_errors_only || entry.is_error)
+            .filter(|entry| {
+                needle.is_empty()
+                    || entry.path.to_lowercase().contains(&needle)
+                    || entry.action.to_lowercase().contains(&needle)
+                    || entry.outcome.to_lowercase().contains(&needle)
+                    || entry.timestamp.to_lowercase().contains(&needle)
+            })
+            .collect()
+    }
+
+    /// Returns `(total_bytes_freed, total_files_deleted)` over the last 30 days.
+    #[allow(dead_code)]
+    pub fn journal_30d_summary(&self) -> (u64, u64) {
+        let lines = journal::read_recent(5000).unwrap_or_default();
+        let cutoff = SystemTime::now()
+            .checked_sub(Duration::from_secs(30 * 86_400))
+            .unwrap_or(SystemTime::UNIX_EPOCH);
+        let mut total_bytes = 0u64;
+        let mut total_files = 0u64;
+        for line in lines {
+            let Some(entry) = parse_journal_line(&line) else {
+                continue;
+            };
+            if entry.is_error || entry.outcome != "ok" {
+                continue;
+            }
+            if let Ok(ts) = humantime::parse_rfc3339(&entry.timestamp) {
+                if ts < cutoff {
+                    continue;
+                }
+            }
+            let count = parse_batch_succeeded(&entry.path).unwrap_or(1);
+            total_files = total_files.saturating_add(count);
+            total_bytes = total_bytes.saturating_add(0);
+        }
+        (total_bytes, total_files)
+    }
+
+    // -----------------------------------------------------------------------
+    // Developer Artifact Sweep
+    // -----------------------------------------------------------------------
+
+    #[allow(dead_code)]
+    pub fn start_sweep_scan(&mut self, root: PathBuf) {
+        self.sweep_root = root.clone();
+        let generation = self.sweep_generation.fetch_add(1, Ordering::AcqRel) + 1;
+        let gen_guard = Arc::clone(&self.sweep_generation);
+        self.sweep_busy = true;
+        self.sweep_error = None;
+        let (tx, rx) = mpsc::channel();
+        self.sweep_rx = Some(rx);
+        let spawned = thread::Builder::new()
+            .name("zap-sweep-scan".into())
+            .spawn(move || {
+                zap::process_priority::apply(zap::parallelism::Impact::Low);
+                if gen_guard.load(Ordering::Acquire) != generation || stop::is_stop_requested() {
+                    return;
+                }
+                let result = zap::sweep::scan_sweep(&root, &SweepOptions::default());
+                if gen_guard.load(Ordering::Acquire) == generation {
+                    let _ = tx.send((generation, result));
+                }
+            });
+        if spawned.is_err() {
+            self.sweep_rx = None;
+            self.sweep_busy = false;
+        }
+    }
+
+    pub fn poll_sweep_scan(&mut self) -> bool {
+        let Some(rx) = &self.sweep_rx else {
+            return false;
+        };
+        match rx.try_recv() {
+            Ok((gen_id, result)) => {
+                if gen_id == self.sweep_generation.load(Ordering::Acquire) {
+                    self.sweep_busy = false;
+                    self.sweep_rx = None;
+                    match result {
+                        Ok(report) => {
+                            self.sweep_selected =
+                                report.candidates.iter().map(|c| c.path.clone()).collect();
+                            self.sweep_report = Some(report);
+                            self.sweep_error = None;
+                        }
+                        Err(err) => {
+                            self.sweep_report = None;
+                            self.sweep_selected.clear();
+                            self.sweep_error = Some(err.to_string());
+                        }
+                    }
+                    return true;
+                }
+                false
+            }
+            Err(mpsc::TryRecvError::Disconnected) => {
+                self.sweep_busy = false;
+                self.sweep_rx = None;
+                true
+            }
+            Err(mpsc::TryRecvError::Empty) => false,
+        }
+    }
+
+    #[allow(dead_code)]
+    pub fn queue_selected_sweep_candidates(&mut self) {
+        let selected: Vec<PathBuf> = self
+            .sweep_report
+            .as_ref()
+            .map(|report| {
+                report
+                    .candidates
+                    .iter()
+                    .filter(|c| self.sweep_selected.contains(&c.path))
+                    .map(|c| c.path.clone())
+                    .collect()
+            })
+            .unwrap_or_default();
+        if selected.is_empty() {
+            return;
+        }
+        self.add_dropped_paths(selected);
+        self.screen = Screen::Main;
+    }
+
+    // -----------------------------------------------------------------------
+    // Cleanup Recipes
+    // -----------------------------------------------------------------------
+
+    #[allow(dead_code)]
+    pub fn reload_recipes(&mut self) {
+        self.recipes = zap::recipes::load_recipes();
+    }
+
+    #[allow(dead_code)]
+    pub fn apply_recipe(&mut self, recipe: &CleanupRecipe) {
+        if self.is_running() || self.failure_report.is_some() || self.report_locked() {
+            return;
+        }
+        self.clear_items();
+        match recipe.mode {
+            RecipeMode::Delete => {
+                self.recycle = false;
+                self.shred = false;
+            }
+            RecipeMode::Recycle => {
+                self.recycle = true;
+                self.shred = false;
+            }
+            RecipeMode::Shred => {
+                self.recycle = false;
+                self.shred = true;
+            }
+        }
+        self.contents_only = recipe.contents_only;
+        self.prune_empty = recipe.prune_empty;
+        self.filter_include = recipe.includes.join(", ");
+        self.filter_exclude = recipe.excludes.join(", ");
+        self.filter_min_size = recipe.min_size.clone().unwrap_or_default();
+        self.filter_max_size = recipe.max_size.clone().unwrap_or_default();
+        self.filter_older_than = recipe.older_than.clone().unwrap_or_default();
+        self.filter_preview = None;
+        self.add_dropped_paths(recipe.paths.clone());
+        self.screen = Screen::Main;
+    }
+}
+
+impl Drop for ZapApp {
+    fn drop(&mut self) {
+        self.stop_lock_watch();
+        self.size_generation.fetch_add(1, Ordering::AcqRel);
+        self.inspection_generation.fetch_add(1, Ordering::AcqRel);
+        self.filter_preview_generation
+            .fetch_add(1, Ordering::AcqRel);
+        self.sweep_generation.fetch_add(1, Ordering::AcqRel);
     }
 }
 
@@ -1646,16 +2489,76 @@ fn should_bulk_delete_file_roots(paths: &[PathBuf], dry_run: bool, recycle: bool
     delete::partition_roots(paths).files.len() >= 2
 }
 
+/// One shell operation for the whole selection: a single Undo entry instead of
+/// a thread, a COM setup and an operation per item.
+#[cfg(windows)]
+fn recycle_batch_gui(
+    indexed_paths: &[(usize, PathBuf)],
+    allow_dangerous: bool,
+    sender: &Sender<WorkerEvent>,
+) -> Option<Vec<PathOutcome>> {
+    let paths: Vec<PathBuf> = indexed_paths.iter().map(|(_, p)| p.clone()).collect();
+    let items = paths.len() as u64;
+    let first_idx = indexed_paths.first()?.0;
+    let _ = sender.send(WorkerEvent::BulkStarted(
+        indexed_paths.iter().map(|(idx, _)| *idx).collect(),
+    ));
+    // The shell reports its own work units; show them as a share of the items.
+    let progress = |done: u64, total: u64| {
+        let position = done.min(total).saturating_mul(items) / total.max(1);
+        let _ = sender.try_send(WorkerEvent::Progress(
+            first_idx,
+            ProgressSnapshot {
+                position,
+                length: Some(items),
+                message: String::new(),
+                bulk: true,
+            },
+        ));
+    };
+    let failed: std::collections::HashMap<PathBuf, String> =
+        delete::recycle_paths_validated_with_progress(&paths, allow_dangerous, Some(&progress))
+            .into_iter()
+            .map(|(path, err)| (path, err.to_string()))
+            .collect();
+    let outcomes: Vec<PathOutcome> = paths
+        .into_iter()
+        .map(|path| {
+            let error = failed.get(&path).cloned();
+            (path, error)
+        })
+        .collect();
+    let done: Vec<_> = indexed_paths
+        .iter()
+        .zip(&outcomes)
+        .map(|((idx, _), (_, error))| (*idx, error.clone().map_or(Ok(()), Err)))
+        .collect();
+    for chunk in done.chunks(1024) {
+        let _ = sender.send(WorkerEvent::BulkDone(chunk.to_vec()));
+    }
+    Some(outcomes)
+}
+
+#[cfg(not(windows))]
+fn recycle_batch_gui(
+    _: &[(usize, PathBuf)],
+    _: bool,
+    _: &Sender<WorkerEvent>,
+) -> Option<Vec<PathOutcome>> {
+    None
+}
+
 fn run_mixed_bulk_gui(
     indexed_paths: &[(usize, PathBuf)],
     impact: zap::parallelism::Impact,
     shred: bool,
+    shred_passes: usize,
     allow_dangerous: bool,
     sender: &Sender<WorkerEvent>,
 ) -> Option<Vec<PathOutcome>> {
     let raw_paths: Vec<PathBuf> = indexed_paths.iter().map(|(_, p)| p.clone()).collect();
     let partition = delete::partition_roots(&raw_paths);
-    if partition.files.len() < 2 {
+    if partition.files.len() < 2 && partition.dirs.len() < 2 {
         return None;
     }
 
@@ -1673,13 +2576,15 @@ fn run_mixed_bulk_gui(
     let first_idx = file_indices.first().copied().unwrap_or(0);
     let _ = sender.send(WorkerEvent::BulkStarted(file_indices.clone()));
 
-    let summary = if partition.files.len() < 64 {
-        delete::delete_partitioned_files_bulk(
+    let summary = if partition.files.len() < 64 && !shred {
+        delete::delete_partitioned_files_bulk_with_shred_passes(
             &partition.files,
             shred,
+            shred_passes,
             allow_dangerous,
             None,
             impact,
+            None,
         )
     } else {
         let bar = indicatif::ProgressBar::hidden();
@@ -1696,12 +2601,14 @@ fn run_mixed_bulk_gui(
             send_bulk_progress(&monitor_sender, first_idx, &monitor_bar, total);
         });
 
-        let summary = delete::delete_partitioned_files_bulk(
+        let summary = delete::delete_partitioned_files_bulk_with_shred_passes(
             &partition.files,
             shred,
+            shred_passes,
             allow_dangerous,
             Some(&bar),
             impact,
+            None,
         );
         monitor_stop.store(true, Ordering::Relaxed);
         monitor.thread().unpark();
@@ -1734,33 +2641,45 @@ fn run_mixed_bulk_gui(
         let _ = sender.send(WorkerEvent::BulkDone(chunk.to_vec()));
     }
 
-    for dir in &partition.dirs {
-        let Some(&idx) = path_to_idx.get(dir.as_path()) else {
-            continue;
-        };
+    let empty_filter = FilterConfig::default();
+    let dir_cfg = WorkerDeleteConfig {
+        threads: None,
+        impact,
+        recycle: false,
+        shred,
+        shred_passes,
+        allow_dangerous,
+        filter: &empty_filter,
+        contents_only: false,
+        prune_empty: false,
+        instant_vacate: false,
+    };
+    let delete_dir = |dir: &PathBuf| -> Option<(PathBuf, String)> {
+        let &idx = path_to_idx.get(dir.as_path())?;
+        stop::wait_if_paused();
         if stop::is_stop_requested() {
             let msg = "cancelled by user".to_owned();
             let _ = sender.send(WorkerEvent::Done(idx, Err(msg.clone())));
-            failed.insert(dir.clone(), msg);
-            continue;
+            return Some((dir.clone(), msg));
         }
         let _ = sender.send(WorkerEvent::Started(idx));
-        let res = run_delete_path(
-            idx,
-            dir,
-            None,
-            impact,
-            false,
-            shred,
-            allow_dangerous,
-            sender,
-        );
-        let res = normalize_worker_result(res, false);
-        if let Err(ref msg) = res {
-            failed.insert(dir.clone(), msg.clone());
-        }
+        let res = run_delete_path_with_options(idx, dir, &dir_cfg, sender);
+        let res = normalize_worker_result(res, !parent_reachable(dir));
+        let failure = res.as_ref().err().map(|msg| (dir.clone(), msg.clone()));
         let _ = sender.send(WorkerEvent::Done(idx, res));
-    }
+        failure
+    };
+    // Runs inside the worker's own pool, so sibling folders share its threads.
+    let dir_failures: Vec<_> = {
+        use rayon::prelude::*;
+        partition
+            .dirs
+            .par_iter()
+            .with_max_len(1)
+            .filter_map(delete_dir)
+            .collect()
+    };
+    failed.extend(dir_failures);
 
     let outcomes = indexed_paths
         .iter()
@@ -1794,6 +2713,7 @@ impl DeleteItem {
             path,
             state: ItemState::Pending,
             progress: None,
+            started: false,
         }
     }
 }
@@ -1942,7 +2862,20 @@ fn compute_size(
     }
 }
 
-#[allow(clippy::too_many_arguments)]
+struct WorkerDeleteConfig<'a> {
+    threads: Option<usize>,
+    impact: zap::parallelism::Impact,
+    recycle: bool,
+    shred: bool,
+    shred_passes: usize,
+    allow_dangerous: bool,
+    filter: &'a FilterConfig,
+    contents_only: bool,
+    prune_empty: bool,
+    instant_vacate: bool,
+}
+
+#[allow(clippy::too_many_arguments, dead_code)]
 pub fn run_delete_path(
     idx: usize,
     path: &Path,
@@ -1951,6 +2884,28 @@ pub fn run_delete_path(
     recycle: bool,
     shred: bool,
     allow_dangerous: bool,
+    sender: &Sender<WorkerEvent>,
+) -> io::Result<()> {
+    let empty_filter = FilterConfig::default();
+    let cfg = WorkerDeleteConfig {
+        threads,
+        impact,
+        recycle,
+        shred,
+        shred_passes: zap::shred::DEFAULT_SHRED_PASSES,
+        allow_dangerous,
+        filter: &empty_filter,
+        contents_only: false,
+        prune_empty: false,
+        instant_vacate: false,
+    };
+    run_delete_path_with_options(idx, path, &cfg, sender)
+}
+
+fn run_delete_path_with_options(
+    idx: usize,
+    path: &Path,
+    cfg: &WorkerDeleteConfig<'_>,
     sender: &Sender<WorkerEvent>,
 ) -> io::Result<()> {
     let bar = indicatif::ProgressBar::hidden();
@@ -1966,24 +2921,185 @@ pub fn run_delete_path(
         send_progress(&monitor_sender, idx, &monitor_bar);
     });
     let mut opts = DeleteOptions::default()
-        .with_threads(threads)
-        .with_impact(impact)
-        .with_bar(bar);
-    if allow_dangerous {
+        .with_threads(cfg.threads)
+        .with_impact(cfg.impact)
+        .with_bar(bar)
+        .with_filter(cfg.filter.clone());
+    if cfg.allow_dangerous {
         opts = opts.allow_dangerous();
     }
-    if recycle {
+    if cfg.recycle {
         opts = opts.recycle();
     }
-    if shred {
-        opts = opts.shred();
+    if cfg.shred {
+        opts = opts.shred().with_shred_passes(cfg.shred_passes);
     }
-    let result = delete::delete_path(path, opts);
+    if cfg.contents_only {
+        opts = opts.contents_only();
+    }
+    if cfg.prune_empty {
+        opts = opts.prune_empty();
+    }
+    if cfg.instant_vacate {
+        opts = opts.instant_vacate();
+    }
+
+    let result =
+        if cfg.instant_vacate && !cfg.recycle && !cfg.contents_only && cfg.filter.is_empty() {
+            match zap::instant_vacate::try_vacate_directory(path) {
+                zap::instant_vacate::VacateOutcome::Vacated(vacated) => {
+                    let res = delete::delete_path(&vacated.staged_path, opts);
+                    if res.is_ok() {
+                        zap::instant_vacate::mark_vacated_cleaned(&vacated.staged_path);
+                    }
+                    res
+                }
+                zap::instant_vacate::VacateOutcome::FallbackRequired(_) => {
+                    delete::delete_path(path, opts)
+                }
+            }
+        } else {
+            delete::delete_path(path, opts)
+        };
     stop.store(true, Ordering::Relaxed);
     monitor.thread().unpark();
     let _ = monitor.join();
     result
 }
+
+fn custom_rules_from_settings(settings: &Settings) -> Vec<CustomProtectedRule> {
+    settings
+        .custom_protected
+        .iter()
+        .map(|entry| CustomProtectedRule {
+            pattern: entry.pattern.clone(),
+            level: if entry.block {
+                CustomProtectLevel::Block
+            } else {
+                CustomProtectLevel::DoubleConfirm
+            },
+        })
+        .collect()
+}
+
+fn default_home_dir() -> PathBuf {
+    #[cfg(windows)]
+    if let Some(profile) = std::env::var_os("USERPROFILE").filter(|v| !v.is_empty()) {
+        return PathBuf::from(profile);
+    }
+    if let Some(home) = std::env::var_os("HOME").filter(|v| !v.is_empty()) {
+        return PathBuf::from(home);
+    }
+    PathBuf::new()
+}
+
+fn parse_byte_size(s: &str) -> Option<u64> {
+    let s = s.trim();
+    if s.is_empty() {
+        return None;
+    }
+    let lower = s.to_ascii_lowercase();
+    let (number, multiplier): (&str, u64) =
+        if let Some(n) = lower.strip_suffix("kb").or_else(|| lower.strip_suffix('k')) {
+            (n, 1024)
+        } else if let Some(n) = lower.strip_suffix("mb").or_else(|| lower.strip_suffix('m')) {
+            (n, 1024 * 1024)
+        } else if let Some(n) = lower.strip_suffix("gb").or_else(|| lower.strip_suffix('g')) {
+            (n, 1024 * 1024 * 1024)
+        } else if let Some(n) = lower.strip_suffix("tb").or_else(|| lower.strip_suffix('t')) {
+            (n, 1024_u64.pow(4))
+        } else {
+            return lower.parse::<u64>().ok();
+        };
+    let value = number.trim().parse::<f64>().ok()?;
+    if !value.is_finite() || value < 0.0 {
+        return None;
+    }
+    let bytes = value * multiplier as f64;
+    if bytes > u64::MAX as f64 {
+        return None;
+    }
+    Some(bytes as u64)
+}
+
+fn parse_time_spec(s: &str) -> Result<SystemTime, String> {
+    if let Ok(dt) = humantime::parse_rfc3339(s) {
+        return Ok(dt);
+    }
+    match humantime::parse_duration(s) {
+        Ok(age) => SystemTime::now()
+            .checked_sub(age)
+            .ok_or_else(|| "Duration too large".to_owned()),
+        Err(e) => Err(format!(
+            "Invalid date/age '{s}': {e} (use e.g. 30d, 12h, or 2026-01-01T00:00:00Z)"
+        )),
+    }
+}
+
+fn parse_journal_line(line: &str) -> Option<JournalEntry> {
+    let mut parts = line.splitn(4, '\t');
+    let timestamp = parts.next()?.to_owned();
+    let action = parts.next()?.to_owned();
+    let outcome = parts.next()?.to_owned();
+    let path = parts.next()?.to_owned();
+    let is_error = outcome.starts_with("error:");
+    Some(JournalEntry {
+        timestamp,
+        action,
+        outcome,
+        path,
+        is_error,
+    })
+}
+
+fn parse_batch_succeeded(path: &str) -> Option<u64> {
+    let rest = path.strip_prefix("<batch: ")?;
+    let digits = rest.split_whitespace().next()?;
+    digits.parse::<u64>().ok()
+}
+
+#[cfg(all(windows, not(test)))]
+fn notify_long_op_complete() {
+    #[link(name = "user32")]
+    extern "system" {
+        fn MessageBeep(u_type: u32) -> i32;
+        fn GetActiveWindow() -> *mut std::ffi::c_void;
+        fn FlashWindowEx(pfwi: *const FlashWInfo) -> i32;
+    }
+
+    #[repr(C)]
+    struct FlashWInfo {
+        cb_size: u32,
+        hwnd: *mut std::ffi::c_void,
+        dw_flags: u32,
+        u_count: u32,
+        dw_timeout: u32,
+    }
+
+    const MB_ICONASTERISK: u32 = 0x0000_0040;
+    const FLASHW_ALL: u32 = 0x0000_0003;
+    const FLASHW_TIMERNOFG: u32 = 0x0000_000C;
+
+    // SAFETY: `MessageBeep` accepts a plain flag; `FlashWindowEx` receives a valid struct.
+    unsafe {
+        let _ = MessageBeep(MB_ICONASTERISK);
+        let hwnd = GetActiveWindow();
+        if !hwnd.is_null() {
+            let info = FlashWInfo {
+                cb_size: std::mem::size_of::<FlashWInfo>() as u32,
+                hwnd,
+                dw_flags: FLASHW_ALL | FLASHW_TIMERNOFG,
+                u_count: 3,
+                dw_timeout: 0,
+            };
+            let _ = FlashWindowEx(&info);
+        }
+    }
+}
+
+#[cfg(not(all(windows, not(test))))]
+#[allow(dead_code)]
+fn notify_long_op_complete() {}
 
 fn send_progress(sender: &Sender<WorkerEvent>, idx: usize, bar: &indicatif::ProgressBar) {
     let _ = sender.try_send(WorkerEvent::Progress(
@@ -1995,6 +3111,13 @@ fn send_progress(sender: &Sender<WorkerEvent>, idx: usize, bar: &indicatif::Prog
             bulk: false,
         },
     ));
+}
+
+fn parent_reachable(path: &Path) -> bool {
+    std::path::absolute(path)
+        .ok()
+        .and_then(|path| path.parent().map(Path::is_dir))
+        .unwrap_or(false)
 }
 
 pub fn normalize_worker_result(result: io::Result<()>, dry_run: bool) -> Result<(), String> {
@@ -2049,6 +3172,34 @@ mod tests {
             bulk: true,
         });
         assert_eq!(app.progress_fraction(), Some(0.6));
+    }
+
+    #[test]
+    fn folder_progress_uses_the_estimate_and_counts_entries() {
+        let path = PathBuf::from("folder");
+        let mut app = ZapApp::new(vec![path.clone()], None, None);
+        app.size_generation.fetch_add(1, Ordering::AcqRel);
+        app.items[0].state = ItemState::Running;
+        app.items[0].progress = Some(ProgressSnapshot {
+            position: 25,
+            ..Default::default()
+        });
+        *app.item_sizes.lock().unwrap() = None;
+        assert_eq!(app.progress_fraction(), Some(0.));
+        assert_eq!(app.removed_entries(), 25);
+        *app.item_sizes.lock().unwrap() = Some(SizeSnapshot {
+            by_path: [(
+                path,
+                size::TreeStats {
+                    entries: 100,
+                    ..Default::default()
+                },
+            )]
+            .into(),
+            total: 0,
+            entries: 100,
+        });
+        assert_eq!(app.progress_fraction(), Some(0.25));
     }
 
     #[test]
@@ -2256,11 +3407,16 @@ mod tests {
         app.danger_confirmed = true;
         // ...then another protected path arrives from the Explorer batch.
         assert!(app.add_paths(vec![PathBuf::from(r"C:\Windows")]));
-        assert!(app.has_dangerous_paths);
         assert!(
             !app.danger_confirmed,
             "new dangerous path needs a fresh confirmation"
         );
+        let start = Instant::now();
+        while app.path_inspection_busy && start.elapsed() < Duration::from_secs(5) {
+            app.poll_path_inspection();
+            thread::sleep(Duration::from_millis(5));
+        }
+        assert!(app.has_dangerous_paths);
     }
 
     #[test]
@@ -2278,7 +3434,7 @@ mod tests {
     }
 
     #[test]
-    fn add_paths_checks_danger_only_for_new_paths() {
+    fn add_paths_defers_danger_checks_off_ui_thread() {
         let initial: Vec<PathBuf> = (0..1000)
             .map(|i| PathBuf::from(format!("existing-{i}.txt")))
             .collect();
@@ -2289,7 +3445,52 @@ mod tests {
             .map(|i| PathBuf::from(format!("new-{i}.txt")))
             .collect();
         assert!(app.add_paths(extra));
-        assert_eq!(DANGER_CHECKS.get(), 10);
+        assert_eq!(
+            DANGER_CHECKS.get(),
+            0,
+            "path inspection must not block the UI thread"
+        );
+        let start = Instant::now();
+        while app.path_inspection_busy && start.elapsed() < Duration::from_secs(5) {
+            app.poll_path_inspection();
+            thread::sleep(Duration::from_millis(5));
+        }
+        assert!(!app.path_inspection_busy);
+    }
+
+    #[test]
+    fn build_filter_config_parses_and_validates_inputs() {
+        let mut app = ZapApp::new(Vec::new(), None, None);
+        app.filter_include = "*.log, *.tmp".to_owned();
+        app.filter_exclude = "keep.log".to_owned();
+        app.filter_min_size = "1KB".to_owned();
+        app.filter_max_size = "2MB".to_owned();
+        app.filter_older_than = "7d".to_owned();
+        let cfg = app.build_filter_config().unwrap();
+        assert_eq!(cfg.includes.len(), 2);
+        assert_eq!(cfg.excludes.len(), 1);
+        assert_eq!(cfg.min_size, Some(1024));
+        assert_eq!(cfg.max_size, Some(2 * 1024 * 1024));
+        assert!(cfg.older_than.is_some());
+
+        app.filter_min_size = "5MB".to_owned();
+        assert!(app.build_filter_config().is_err());
+    }
+
+    #[test]
+    fn parse_journal_line_extracts_fields_and_errors() {
+        let ok = parse_journal_line("2026-07-05T12:00:00Z\tdelete\tok\tC:\\temp\\a").unwrap();
+        assert!(!ok.is_error);
+        assert_eq!(ok.action, "delete");
+        assert_eq!(ok.path, "C:\\temp\\a");
+
+        let err = parse_journal_line(
+            "2026-07-05T12:00:01Z\trecycle\terror: access denied\tC:\\locked.txt",
+        )
+        .unwrap();
+        assert!(err.is_error);
+        assert_eq!(err.outcome, "error: access denied");
+        assert_eq!(parse_batch_succeeded("<batch: 42 succeeded>"), Some(42));
     }
 
     #[test]

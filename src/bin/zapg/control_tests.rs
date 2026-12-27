@@ -208,6 +208,7 @@ fn retry_skips_every_cancellation_spelling_and_unverifiable_file() {
             path: w.file(&format!("f{i}")),
             state: ItemState::Failed(err.to_string()),
             progress: None,
+            started: false,
         });
     }
     app.finished = Some(Duration::from_millis(20));
@@ -343,7 +344,10 @@ fn menu_failure_restores_saved_settings_and_retains_retry_draft() {
         app.settings_draft.clone(),
         Err(io::Error::other("simulated menu error")),
     );
-    assert!(app.settings_status.is_some_and(|(_, error)| error));
+    assert!(app
+        .settings_status
+        .as_ref()
+        .is_some_and(|(_, error)| *error));
     assert_eq!(before, Settings::parse(&fs::read_to_string(path).unwrap()));
     assert_eq!(before, app.settings);
     assert_ne!(before, app.settings_draft);
@@ -361,4 +365,35 @@ fn changed_manifest_blocks_confirmed_operation() {
     app.start();
     assert!(!app.is_running() && app.selection_error.is_some());
     assert!(file.is_file() && other.is_file() && list.exists());
+}
+
+#[test]
+fn missing_drive_or_unreachable_path_surfaces_failure_not_done() {
+    let w = Workspace::new("unreachable");
+    let mut targets = vec![w.0.join("missing-parent").join("target.txt")];
+    #[cfg(windows)]
+    if let Some(letter) = ('D'..='Z')
+        .rev()
+        .find(|l| !std::path::Path::new(&format!("{l}:\\")).exists())
+    {
+        targets.push(PathBuf::from(format!("{letter}:\\zap-missing\\target.txt")));
+    }
+
+    for target in targets {
+        let mut app = w.app();
+        app.settings.auto_close = true;
+        app.add_dropped_paths(vec![target]);
+        app.start();
+        await_completion(&mut app);
+
+        let counts = app.status_counts();
+        assert_eq!(
+            (counts.done, counts.failed),
+            (0, 1),
+            "unreachable path must fail rather than report Done"
+        );
+        assert!(matches!(app.items[0].state, ItemState::Failed(_)));
+        assert!(app.observed_failures.is_some());
+        assert!(!should_auto_close(&app, &counts));
+    }
 }

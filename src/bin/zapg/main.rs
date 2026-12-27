@@ -37,6 +37,9 @@ fn main() -> std::process::ExitCode {
 #[cfg(windows)]
 fn main() -> std::process::ExitCode {
     use zap::failure_report::{diagnostics, Notice};
+    std::panic::set_hook(Box::new(|_| {
+        diagnostics("zapg-panic", 0);
+    }));
     // A failed graphics backend must not spawn another viewer recursively.
     let argv = batch::checked_arguments(std::env::args_os().skip(1));
     let headless = std::env::var_os("ZAP_HEADLESS").is_some();
@@ -141,6 +144,10 @@ fn main() -> std::process::ExitCode {
             zap::context_menu::unregister()
         };
         if result.is_err() {
+            // A window here would leave a silent setup waiting forever.
+            if args.quiet {
+                return fail("startup_failed");
+            }
             let _ = show(
                 problem(
                     if ru {
@@ -194,7 +201,7 @@ fn prepare_app(
             Duration::from_secs(60),
         )?;
         if paths.is_empty() {
-            return Ok(None);
+            return Err("Explorer sent no selection".into());
         }
         batch::validate_input(&paths)?;
         allow_foreground();
@@ -207,11 +214,12 @@ fn prepare_app(
         (paths, None, None)
     } else if args.batch {
         let config = format!(
-            "preview={} delete={} recycle={} shred={} no_journal={} threads={:?} impact={:?}",
+            "preview={} delete={} recycle={} shred={} contents_only={} no_journal={} threads={:?} impact={:?}",
             args.dry_run,
             args.delete,
             args.recycle,
             args.shred,
+            args.contents_only,
             args.no_journal,
             args.threads,
             args.impact
@@ -250,6 +258,12 @@ fn prepare_app(
         app.shred = true;
         app.recycle = false;
     }
+    if args.contents_only {
+        app.contents_only = true;
+        if app.recycle {
+            app.recycle = false;
+        }
+    }
     if args.no_journal {
         app.no_journal = true;
     }
@@ -260,7 +274,16 @@ fn prepare_app(
     if let Some(impact) = args.impact {
         app.impact = impact;
     }
-    if args.settings {
+    if args.sweep {
+        let root = app
+            .items
+            .first()
+            .map(|item| item.path.clone())
+            .and_then(|p| std::path::absolute(&p).ok().or(Some(p)))
+            .unwrap_or_else(|| std::env::current_dir().unwrap_or_default());
+        app.clear_items();
+        app.start_sweep_scan(root);
+    } else if args.settings {
         app.open_settings();
     }
     Ok(Some(app))
@@ -350,10 +373,14 @@ struct GuiArgs {
     recycle: bool,
     delete: bool,
     shred: bool,
+    contents_only: bool,
+    sweep: bool,
     no_journal: bool,
     settings: bool,
     register_menu: bool,
     unregister_menu: bool,
+    /// Registration from setup: report failure by exit code only.
+    quiet: bool,
     #[cfg(windows)]
     com_server: Option<zap::shell_verb::VerbKind>,
     threads: Option<usize>,
@@ -413,6 +440,8 @@ fn parse_args_from(args: impl IntoIterator<Item = std::ffi::OsString>) -> GuiArg
             Some("--recycle") => parsed.recycle = true,
             Some("--delete") => parsed.delete = true,
             Some("--shred") => parsed.shred = true,
+            Some("--contents-only") => parsed.contents_only = true,
+            Some("--sweep") => parsed.sweep = true,
             Some("--no-journal") => parsed.no_journal = true,
             Some("--paths-file" | "--consume-paths-file") => {
                 let consume = arg == "--consume-paths-file";
@@ -429,6 +458,7 @@ fn parse_args_from(args: impl IntoIterator<Item = std::ffi::OsString>) -> GuiArg
             Some("--settings") => parsed.settings = true,
             Some("--register-menu") => parsed.register_menu = true,
             Some("--unregister-menu") => parsed.unregister_menu = true,
+            Some("--quiet") => parsed.quiet = true,
             #[cfg(windows)]
             Some(zap::shell_verb::COM_SERVER_FLAG) => {
                 parsed.invalid |= parsed.com_server.is_some();
@@ -473,9 +503,12 @@ fn parse_args_from(args: impl IntoIterator<Item = std::ffi::OsString>) -> GuiArg
             }
         }
     }
-    parsed.invalid |=
-        (parsed.recycle && parsed.shred) || (parsed.delete && (parsed.recycle || parsed.shred));
-    parsed.invalid |= (parsed.register_menu || parsed.unregister_menu) && count != 1;
+    parsed.invalid |= (parsed.recycle && parsed.shred)
+        || (parsed.delete && (parsed.recycle || parsed.shred))
+        || (parsed.contents_only && parsed.recycle);
+    let registration = parsed.register_menu || parsed.unregister_menu;
+    parsed.invalid |= registration && count != 1 + usize::from(parsed.quiet);
+    parsed.invalid |= parsed.quiet && !registration;
     #[cfg(windows)]
     {
         parsed.invalid |= parsed.com_server.is_some()
@@ -487,6 +520,7 @@ fn parse_args_from(args: impl IntoIterator<Item = std::ffi::OsString>) -> GuiArg
                 || parsed.delete
                 || parsed.shred
                 || parsed.recycle
+                || parsed.contents_only
                 || parsed.no_journal
                 || parsed.threads.is_some()
                 || parsed.impact.is_some());
@@ -662,6 +696,18 @@ mod tests {
         assert!(paths_file.exists() && args.manifest.is_some());
         let _ = std::fs::remove_dir_all(&dir);
     }
+
+    #[test]
+    fn parse_args_supports_contents_only_and_rejects_recycle_conflict() {
+        let ok = parse_args_from(["--contents-only", r"C:\tmp\folder"].map(OsString::from));
+        assert!(!ok.invalid);
+        assert!(ok.contents_only);
+        assert_eq!(ok.paths, vec![PathBuf::from(r"C:\tmp\folder")]);
+
+        let conflict =
+            parse_args_from(["--contents-only", "--recycle", r"C:\tmp\folder"].map(OsString::from));
+        assert!(conflict.invalid);
+    }
 }
 
 #[cfg(all(test, windows))]
@@ -673,6 +719,7 @@ fn com_dialog_never_accepts_operation_overrides() {
         "--shred",
         "--recycle",
         "--delete",
+        "--contents-only",
         "--no-journal",
         "--batch",
         "--settings",

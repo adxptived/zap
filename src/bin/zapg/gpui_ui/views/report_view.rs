@@ -4,14 +4,28 @@ use crate::gpui_ui::components::{Button, ButtonVariant, Select};
 use crate::gpui_ui::controls::{file_caption, full_path_display};
 use crate::gpui_ui::theme::Theme;
 use crate::gpui_ui::views::root::{AppScreen, OpenSelect, ZapRootView};
+use crate::i18n;
 use gpui::{
-    div, prelude::*, px, svg, uniform_list, AnyElement, ClipboardItem, Context, ScrollHandle,
-    UniformListScrollHandle, Window,
+    div, prelude::*, px, svg, uniform_list, AnyElement, ClipboardItem, Context, FontWeight,
+    ScrollHandle, UniformListScrollHandle, Window,
 };
 use zap::{
-    failure_report::{Method, Reason},
+    failure_report::{classify_access_denied_hint, Method, Reason},
+    lock_inspector::LockingProcess,
     settings::Language,
 };
+
+fn format_locking_process(p: &LockingProcess) -> String {
+    if !p.app_name.is_empty() && !p.app_name.eq_ignore_ascii_case(&p.name) && !p.name.is_empty() {
+        format!("{} ({}, PID {})", p.app_name, p.name, p.pid)
+    } else if !p.name.is_empty() {
+        format!("{} (PID {})", p.name, p.pid)
+    } else if !p.app_name.is_empty() {
+        format!("{} (PID {})", p.app_name, p.pid)
+    } else {
+        format!("PID {}", p.pid)
+    }
+}
 fn short_reason(reason: Reason, lang: Language) -> &'static str {
     let (en, ru) = match reason {
         Reason::Locked => ("In use", "Заняты"),
@@ -146,10 +160,43 @@ impl ZapRootView {
             return div().into_any_element();
         };
         let reason = entry.reason();
+        let lang = self.app.lang;
         let copyable = entry.path.to_str().is_some_and(|p| p == entry.path_text());
+        let hint_text = if reason == Reason::Denied {
+            classify_access_denied_hint(&entry.path).hint(lang)
+        } else {
+            reason.hint(lang)
+        };
+        let lock_section = (!entry.locked_by.is_empty()).then(|| {
+            let mut box_el = div()
+                .rounded(px(12.))
+                .bg(theme.danger_soft)
+                .px_3()
+                .py_2()
+                .flex()
+                .flex_col()
+                .gap_1()
+                .child(
+                    div()
+                        .text_size(px(11.5))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(theme.danger)
+                        .child(i18n::locked_by_label(lang)),
+                );
+            for proc_info in &entry.locked_by {
+                box_el = box_el.child(
+                    div()
+                        .font_family(theme.font_mono.clone())
+                        .text_size(px(11.5))
+                        .text_color(theme.text_primary)
+                        .child(format_locking_process(proc_info)),
+                );
+            }
+            box_el
+        });
         self.dialog_card(
             theme,
-            reason.title(self.app.lang),
+            reason.title(lang),
             div()
                 .flex()
                 .flex_col()
@@ -160,8 +207,9 @@ impl ZapRootView {
                         .text_size(px(13.))
                         .line_height(px(21.))
                         .text_color(theme.text_secondary)
-                        .child(reason.hint(self.app.lang)),
+                        .child(hint_text),
                 )
+                .children(lock_section)
                 .child(
                     div()
                         .id("reported-entry")
@@ -279,6 +327,7 @@ impl ZapRootView {
         let hover = theme.bg_active;
         let muted = theme.text_secondary;
         let emphasis = theme.danger;
+        let danger_soft = theme.danger_soft;
         let divider = theme.border_subtle;
         let list = uniform_list(
             "worker-issues",
@@ -297,11 +346,22 @@ impl ZapRootView {
                         let reason = this.report_rows.reason_at(idx)?;
                         let caption = reason.title(lang);
                         let is_selected = Some(idx) == selected;
+                        let lock_badge = (!entry.locked_by.is_empty()).then(|| {
+                            let first = format_locking_process(&entry.locked_by[0]);
+                            let extra = entry.locked_by.len().saturating_sub(1);
+                            if extra > 0 {
+                                format!("{}: {first} +{extra}", i18n::locked_by_label(lang))
+                            } else {
+                                format!("{}: {first}", i18n::locked_by_label(lang))
+                            }
+                        });
+                        let denied_hint = (reason == Reason::Denied)
+                            .then(|| classify_access_denied_hint(&entry.path).hint(lang));
                         Some(
                             div()
                                 .id(("worker-issue", idx))
                                 .w_full()
-                                .h(px(53.))
+                                .h(px(62.))
                                 .border_b_1()
                                 .border_color(divider)
                                 .when(is_selected, |el| el.rounded(px(10.)))
@@ -339,7 +399,7 @@ impl ZapRootView {
                                             div()
                                                 .truncate()
                                                 .text_size(px(13.5))
-                                                .font_weight(gpui::FontWeight::SEMIBOLD)
+                                                .font_weight(FontWeight::SEMIBOLD)
                                                 .child(name),
                                         )
                                         .child(
@@ -348,11 +408,35 @@ impl ZapRootView {
                                                 .text_size(px(11.5))
                                                 .text_color(muted)
                                                 .child(parent),
-                                        ),
+                                        )
+                                        .when_some(lock_badge, |el, badge| {
+                                            el.child(
+                                                div()
+                                                    .mt(px(1.))
+                                                    .px(px(6.))
+                                                    .py(px(1.))
+                                                    .rounded_full()
+                                                    .bg(danger_soft)
+                                                    .truncate()
+                                                    .text_size(px(10.5))
+                                                    .font_weight(FontWeight::MEDIUM)
+                                                    .text_color(emphasis)
+                                                    .child(badge),
+                                            )
+                                        })
+                                        .when_some(denied_hint, |el, hint| {
+                                            el.child(
+                                                div()
+                                                    .truncate()
+                                                    .text_size(px(10.5))
+                                                    .text_color(emphasis)
+                                                    .child(hint),
+                                            )
+                                        }),
                                 )
                                 .child(
                                     div()
-                                        .w(px(153.))
+                                        .w(px(136.))
                                         .flex_none()
                                         .text_right()
                                         .truncate()
@@ -496,6 +580,177 @@ impl ZapRootView {
                             "Доступны только счётчики. Подробные записи для этой выборки не сохранены."
                         )).into_any_element()
                 } else {list.into_any_element()}));
+        let candidates = if limited {
+            0
+        } else {
+            self.report_rows.candidates
+        };
+        let has_locked = self
+            .report_rows
+            .groups
+            .iter()
+            .any(|(reason, count)| *reason == Reason::Locked && *count > 0);
+        let mut recovery_tools = div().flex_none().flex().items_center().flex_wrap().gap_2();
+        if has_locked || self.app.lock_watch_active {
+            recovery_tools = recovery_tools.child(
+                Button::new(
+                    "worker-watch-locks",
+                    if self.app.lock_watch_active {
+                        i18n::stop_watching(lang)
+                    } else {
+                        i18n::watch_and_retry(lang)
+                    },
+                )
+                .compact(true)
+                .icon("icons/locked.svg")
+                .variant(if self.app.lock_watch_active {
+                    ButtonVariant::Primary
+                } else {
+                    ButtonVariant::Secondary
+                })
+                .disabled(!self.app.lock_watch_active && (limited || candidates == 0))
+                .on_click(cx.listener(|this, _, _, cx| {
+                    if this.app.lock_watch_active {
+                        this.app.stop_lock_watch();
+                    } else {
+                        this.app.start_lock_watch();
+                    }
+                    cx.notify();
+                })),
+            );
+        }
+        recovery_tools = recovery_tools.child(
+            Button::new("worker-schedule-reboot", i18n::schedule_on_reboot(lang))
+                .compact(true)
+                .variant(ButtonVariant::Ghost)
+                .disabled(limited || candidates == 0)
+                .on_click(cx.listener(|this, _, _, cx| {
+                    let lang = this.app.lang;
+                    let (ok, err) = this.app.schedule_failed_on_reboot();
+                    this.notice = Some(i18n::scheduled_on_reboot_summary(lang, ok, err));
+                    cx.notify();
+                })),
+        );
+        if self.app.lock_watch_active && self.app.lock_watch_unlocked.is_empty() {
+            recovery_tools = recovery_tools.child(
+                div()
+                    .text_size(px(12.))
+                    .text_color(theme.text_secondary)
+                    .child(i18n::watching_locks(lang)),
+            );
+        }
+        content = content.child(recovery_tools);
+        if !self.app.lock_watch_unlocked.is_empty() {
+            let unlocked_count = self.app.lock_watch_unlocked.len();
+            content = content.child(
+                div()
+                    .flex_none()
+                    .px_3()
+                    .py_2()
+                    .rounded(px(12.))
+                    .bg(theme.success_soft)
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap_2()
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .text_size(px(12.5))
+                            .text_color(theme.success)
+                            .child(if lang == Language::Russian {
+                                format!("Освободились файлы: {unlocked_count}")
+                            } else {
+                                format!("Files unlocked: {unlocked_count}")
+                            }),
+                    )
+                    .child(
+                        Button::new(
+                            "worker-retry-unlocked",
+                            self.tr("Retry unlocked", "Повторить освобождённые"),
+                        )
+                        .compact(true)
+                        .variant(ButtonVariant::Primary)
+                        .disabled(limited || candidates == 0)
+                        .on_click(cx.listener(|this, _, window, cx| {
+                            this.app.stop_lock_watch();
+                            this.focus.focus(window);
+                            this.open_select = None;
+                            this.notice = None;
+                            if this.app.review_report_failures() {
+                                this.selected_index = Some(0);
+                                this.review_scroll = ScrollHandle::new();
+                                this.queue_scroll = UniformListScrollHandle::new();
+                            }
+                            cx.notify();
+                        })),
+                    ),
+            );
+        }
+        if let Some(ref timings) = self.app.last_timings {
+            let expanded = self.timings_expanded;
+            let summary_line = i18n::timings_summary(
+                lang,
+                timings.scan_ms,
+                timings.delete_ms,
+                timings.total_ms,
+                &timings.profile_label,
+            );
+            content = content.child(
+                div()
+                    .flex_none()
+                    .rounded(px(10.))
+                    .bg(theme.bg_surface)
+                    .border_1()
+                    .border_color(theme.border_subtle)
+                    .flex()
+                    .flex_col()
+                    .child(
+                        div()
+                            .id("report-timings-toggle")
+                            .px_3()
+                            .py(px(6.))
+                            .cursor_pointer()
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .gap_2()
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.timings_expanded ^= true;
+                                cx.notify();
+                            }))
+                            .child(
+                                div()
+                                    .text_size(px(12.))
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(theme.text_secondary)
+                                    .child(i18n::timings_label(lang)),
+                            )
+                            .child(
+                                svg()
+                                    .path(if expanded {
+                                        "icons/chevron-down.svg"
+                                    } else {
+                                        "icons/next.svg"
+                                    })
+                                    .size(px(12.))
+                                    .text_color(theme.text_muted),
+                            ),
+                    )
+                    .when(expanded, |el| {
+                        el.child(
+                            div()
+                                .px_3()
+                                .pb_2()
+                                .font_family(theme.font_mono.clone())
+                                .text_size(px(11.5))
+                                .text_color(theme.text_primary)
+                                .child(summary_line),
+                        )
+                    }),
+            );
+        }
         if let Some(message) = &self.app.report_status {
             content = content.child(
                 div()
@@ -505,11 +760,6 @@ impl ZapRootView {
                     .child(message.clone()),
             );
         }
-        let candidates = if limited {
-            0
-        } else {
-            self.report_rows.candidates
-        };
         let mut controls = div().flex_none().flex().items_center().gap_2().child(
             Button::new("worker-done", self.tr("Close", "Закрыть"))
                 .variant(if candidates > 0 {

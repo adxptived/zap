@@ -852,6 +852,21 @@ mod tests {
     }
 
     #[test]
+    fn drive_root_in_hdrop_decodes_cleanly_and_is_rejected_by_selection_complete() {
+        let mut units: Vec<u16> = r"C:\".encode_utf16().collect();
+        units.push(0);
+        units.push(0);
+        let payload: Vec<u8> = units.iter().flat_map(|u| u.to_le_bytes()).collect();
+        let buf = build_hdrop(20, 1, &payload);
+        let parsed = parse_hdrop(&buf);
+        assert_eq!(parsed, vec![PathBuf::from(r"C:\")]);
+        assert!(!selection::complete(&parsed, parsed.len()));
+
+        let dir = vec![PathBuf::from(r"C:\dir")];
+        assert!(selection::complete(&dir, dir.len()));
+    }
+
+    #[test]
     fn cfstr_shellidlist_constant_matches_windows_format_name() {
         let len = CFSTR_SHELLIDLIST.len() - 1;
         assert_eq!(CFSTR_SHELLIDLIST[len], 0);

@@ -25,6 +25,7 @@ raw-window-handle = "0.6.2"
 
 [dependencies]
 zap = { path = "../../.." }
+humantime = "2"
 indicatif = "0.17"
 rayon = "1.10"
 

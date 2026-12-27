@@ -2,12 +2,178 @@
 pub mod com;
 #[cfg(test)]
 mod controls_tests;
+pub mod explorer_command;
 #[cfg(windows)]
 mod icon;
 pub mod paths;
 #[cfg(any(windows, test))]
 mod query;
 pub mod settings;
+
+/// Route COM class-factory lookup across both Zap shell handlers:
+/// - [`explorer_command::CLSID_EXPLORER_COMMAND`] (Windows 11 top-level `IExplorerCommand`)
+/// - [`com::CLSID_SHELL_EXT`] (classic `IContextMenu` / `IShellExtInit`)
+///
+/// # Safety
+/// `rclsid`, `riid`, and `ppv` must point to valid memory owned by the caller.
+#[cfg(windows)]
+pub unsafe fn dispatch_class_object(
+    rclsid: *const com::Guid,
+    riid: *const com::Guid,
+    ppv: *mut *mut std::ffi::c_void,
+) -> i32 {
+    const E_POINTER: i32 = 0x8000_4003_u32 as i32;
+    const E_INVALIDARG: i32 = 0x8007_0057_u32 as i32;
+
+    if ppv.is_null() {
+        return E_POINTER;
+    }
+    *ppv = std::ptr::null_mut();
+    if rclsid.is_null() || riid.is_null() {
+        return E_INVALIDARG;
+    }
+    let clsid = *rclsid;
+    let cmd_guid = explorer_command::CommandGuid(clsid.0, clsid.1, clsid.2, clsid.3);
+    if cmd_guid == explorer_command::CLSID_EXPLORER_COMMAND {
+        explorer_command::get_class_object(rclsid, riid, ppv)
+    } else {
+        com::DllGetClassObject(rclsid, riid, ppv)
+    }
+}
+
+/// Return `true` when both the classic `IContextMenu` and Windows 11
+/// `IExplorerCommand` COM servers have zero active objects and locks.
+#[cfg(windows)]
+pub fn can_unload_now() -> bool {
+    // SAFETY: `DllCanUnloadNow` has no pointer preconditions.
+    let classic_idle = unsafe { com::DllCanUnloadNow() } == 0;
+    classic_idle && explorer_command::can_unload_now()
+}
+
+#[cfg(test)]
+mod explorer_command_contract_tests {
+    use super::explorer_command::{
+        icon_spec, subcommands_for, CommandKind, SelectionState, CLSID_EXPLORER_COMMAND,
+        CLSID_EXPLORER_COMMAND_STR, ECF_DEFAULT, ECF_HASSUBCOMMANDS, ECF_ISSEPARATOR, ECS_DISABLED,
+        ECS_ENABLED, ECS_HIDDEN,
+    };
+    use super::settings::{Language, MenuAction, MenuLayout, ShellMenuConfig};
+    use std::path::Path;
+
+    #[test]
+    fn explorer_command_titles_flags_and_states_follow_settings() {
+        let mut cfg = ShellMenuConfig {
+            language: Language::English,
+            ..ShellMenuConfig::default()
+        };
+
+        assert_eq!(CommandKind::Root.title(&cfg), Some("Zap"));
+        assert_eq!(
+            CommandKind::Action(MenuAction::Dialog).title(&cfg),
+            Some("Delete with confirmation…")
+        );
+        assert_eq!(
+            CommandKind::Action(MenuAction::Recycle).title(&cfg),
+            Some("Move to Recycle Bin")
+        );
+        assert_eq!(
+            CommandKind::Action(MenuAction::QuickDelete).title(&cfg),
+            Some("Delete permanently (no confirmation)")
+        );
+        assert_eq!(CommandKind::Separator.title(&cfg), None);
+
+        cfg.language = Language::Russian;
+        assert_eq!(CommandKind::Root.title(&cfg), Some("Zap"));
+        assert_eq!(
+            CommandKind::Action(MenuAction::Dialog).title(&cfg),
+            Some("Удалить с подтверждением…")
+        );
+
+        assert_eq!(CommandKind::Root.flags(), ECF_HASSUBCOMMANDS);
+        assert_eq!(CommandKind::Action(MenuAction::Dialog).flags(), ECF_DEFAULT);
+        assert_eq!(CommandKind::Separator.flags(), ECF_ISSEPARATOR);
+
+        // Enabled / Shift-only / Selection states
+        assert_eq!(
+            CommandKind::Root.state(&cfg, SelectionState::Valid, false),
+            ECS_ENABLED
+        );
+        assert_eq!(
+            CommandKind::Root.state(&cfg, SelectionState::Empty, false),
+            ECS_HIDDEN
+        );
+        assert_eq!(
+            CommandKind::Root.state(&cfg, SelectionState::TooLarge, false),
+            ECS_DISABLED
+        );
+        assert_eq!(
+            CommandKind::Separator.state(&cfg, SelectionState::TooLarge, false),
+            ECS_HIDDEN
+        );
+
+        cfg.shift_only = true;
+        assert_eq!(
+            CommandKind::Root.state(&cfg, SelectionState::Valid, false),
+            ECS_HIDDEN
+        );
+        assert_eq!(
+            CommandKind::Root.state(&cfg, SelectionState::Valid, true),
+            ECS_ENABLED
+        );
+
+        cfg.enabled = false;
+        assert_eq!(
+            CommandKind::Root.state(&cfg, SelectionState::Valid, true),
+            ECS_HIDDEN
+        );
+    }
+
+    #[test]
+    fn explorer_command_subcommands_icons_and_clsid_contract() {
+        let cfg = ShellMenuConfig {
+            layout: MenuLayout::Flat,
+            ..ShellMenuConfig::default()
+        };
+        // Win11 top-level root always emits submenu structure with separator before QuickDelete.
+        assert_eq!(
+            subcommands_for(&cfg),
+            vec![
+                CommandKind::Action(MenuAction::Dialog),
+                CommandKind::Action(MenuAction::Recycle),
+                CommandKind::Separator,
+                CommandKind::Action(MenuAction::QuickDelete),
+            ]
+        );
+
+        let no_icons = ShellMenuConfig {
+            icons: false,
+            ..ShellMenuConfig::default()
+        };
+        assert_eq!(icon_spec(&no_icons, Path::new("nonexistent")), None);
+        assert!(icon_spec(&cfg, Path::new("nonexistent"))
+            .unwrap()
+            .ends_with("zapg.exe,0"));
+
+        // CLSID string matches numeric GUID and all canonical GUIDs are distinct.
+        assert_eq!(
+            CLSID_EXPLORER_COMMAND_STR,
+            "{9B4C2E1A-7F3D-4A8B-B62E-5C1D8E4A9F31}"
+        );
+        assert_eq!(CommandKind::Root.canonical_guid(), CLSID_EXPLORER_COMMAND);
+        let guids = [
+            CommandKind::Root.canonical_guid(),
+            CommandKind::Action(MenuAction::Dialog).canonical_guid(),
+            CommandKind::Action(MenuAction::Recycle).canonical_guid(),
+            CommandKind::Action(MenuAction::QuickDelete).canonical_guid(),
+            CommandKind::Separator.canonical_guid(),
+        ];
+        for i in 0..guids.len() {
+            for j in (i + 1)..guids.len() {
+                assert_ne!(guids[i], guids[j]);
+            }
+        }
+    }
+}
 
 #[cfg(all(windows, test))]
 mod tests {
@@ -316,6 +482,152 @@ mod tests {
             cm_release(ctx_menu);
             init_release(shell_init);
             assert_eq!(DllCanUnloadNow(), 0, "DLL must report S_OK once released");
+        }
+    }
+
+    #[test]
+    fn explorer_command_com_dispatch_and_subcommand_enumeration() {
+        use super::dispatch_class_object;
+        use super::explorer_command::{
+            can_unload_now as ec_can_unload, CommandGuid, CLSID_EXPLORER_COMMAND,
+            ECF_HASSUBCOMMANDS, ECS_HIDDEN, IID_IENUM_EXPLORER_COMMAND, IID_IEXPLORER_COMMAND,
+        };
+
+        #[link(name = "ole32")]
+        extern "system" {
+            fn CoTaskMemFree(pv: Ptr);
+        }
+
+        let _guard = super::com::NATIVE_TEST_LOCK.lock().unwrap();
+        let clsid_ec = Guid(
+            CLSID_EXPLORER_COMMAND.0,
+            CLSID_EXPLORER_COMMAND.1,
+            CLSID_EXPLORER_COMMAND.2,
+            CLSID_EXPLORER_COMMAND.3,
+        );
+        let unknown_clsid = Guid(0x1111_2222, 0x3333, 0x4444, [0; 8]);
+        const CLASS_E_CLASSNOTAVAILABLE: Hresult = 0x8004_0111_u32 as i32;
+
+        unsafe {
+            let mut factory: Ptr = ptr::null_mut();
+            assert_eq!(
+                dispatch_class_object(&unknown_clsid, &IID_ICLASS_FACTORY, &mut factory),
+                CLASS_E_CLASSNOTAVAILABLE
+            );
+            assert!(factory.is_null());
+
+            // Dispatch CLSID_EXPLORER_COMMAND -> IClassFactory -> IExplorerCommand.
+            assert_eq!(
+                dispatch_class_object(&clsid_ec, &IID_ICLASS_FACTORY, &mut factory),
+                0
+            );
+            assert!(!factory.is_null());
+
+            let cf_vtbl = *(factory as *const *const usize);
+            let cf_release: unsafe extern "system" fn(Ptr) -> u32 =
+                std::mem::transmute_copy::<usize, _>(&*cf_vtbl.add(2));
+            let create_instance: unsafe extern "system" fn(
+                Ptr,
+                Ptr,
+                *const CommandGuid,
+                *mut Ptr,
+            ) -> Hresult = std::mem::transmute_copy::<usize, _>(&*cf_vtbl.add(3));
+
+            let mut root_cmd: Ptr = ptr::null_mut();
+            assert_eq!(
+                create_instance(
+                    factory,
+                    ptr::null_mut(),
+                    &IID_IEXPLORER_COMMAND,
+                    &mut root_cmd,
+                ),
+                0
+            );
+            assert!(!root_cmd.is_null());
+            cf_release(factory);
+
+            let ec_vtbl = *(root_cmd as *const *const usize);
+            let ec_release: unsafe extern "system" fn(Ptr) -> u32 =
+                std::mem::transmute_copy::<usize, _>(&*ec_vtbl.add(2));
+            let ec_get_title: unsafe extern "system" fn(Ptr, Ptr, *mut *mut u16) -> Hresult =
+                std::mem::transmute_copy::<usize, _>(&*ec_vtbl.add(3));
+            let ec_get_canonical: unsafe extern "system" fn(Ptr, *mut CommandGuid) -> Hresult =
+                std::mem::transmute_copy::<usize, _>(&*ec_vtbl.add(6));
+            let ec_get_state: unsafe extern "system" fn(Ptr, Ptr, i32, *mut u32) -> Hresult =
+                std::mem::transmute_copy::<usize, _>(&*ec_vtbl.add(7));
+            let ec_get_flags: unsafe extern "system" fn(Ptr, *mut u32) -> Hresult =
+                std::mem::transmute_copy::<usize, _>(&*ec_vtbl.add(9));
+            let ec_enum_sub: unsafe extern "system" fn(Ptr, *mut Ptr) -> Hresult =
+                std::mem::transmute_copy::<usize, _>(&*ec_vtbl.add(10));
+
+            let mut title_ptr: *mut u16 = ptr::null_mut();
+            assert_eq!(ec_get_title(root_cmd, ptr::null_mut(), &mut title_ptr), 0);
+            assert!(!title_ptr.is_null());
+            let mut len = 0usize;
+            while *title_ptr.add(len) != 0 {
+                len += 1;
+            }
+            let title = String::from_utf16(std::slice::from_raw_parts(title_ptr, len)).unwrap();
+            CoTaskMemFree(title_ptr as Ptr);
+            assert_eq!(title, "Zap");
+
+            let mut canonical = CommandGuid(0, 0, 0, [0; 8]);
+            assert_eq!(ec_get_canonical(root_cmd, &mut canonical), 0);
+            assert_eq!(canonical, CLSID_EXPLORER_COMMAND);
+
+            let mut flags = 0u32;
+            assert_eq!(ec_get_flags(root_cmd, &mut flags), 0);
+            assert_eq!(flags, ECF_HASSUBCOMMANDS);
+
+            let mut state = 0u32;
+            assert_eq!(ec_get_state(root_cmd, ptr::null_mut(), 0, &mut state), 0);
+            assert_eq!(state, ECS_HIDDEN);
+
+            // Enumerate subcommands via IEnumExplorerCommand.
+            let temp_cfg = std::env::temp_dir().join(format!("zap-ec-cfg-{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&temp_cfg);
+            std::env::set_var("APPDATA", &temp_cfg);
+
+            let mut enum_ptr: Ptr = ptr::null_mut();
+            assert_eq!(ec_enum_sub(root_cmd, &mut enum_ptr), 0);
+            assert!(!enum_ptr.is_null());
+
+            let enum_vtbl = *(enum_ptr as *const *const usize);
+            let enum_qi: unsafe extern "system" fn(Ptr, *const CommandGuid, *mut Ptr) -> Hresult =
+                std::mem::transmute_copy::<usize, _>(&*enum_vtbl.add(0));
+            let enum_release: unsafe extern "system" fn(Ptr) -> u32 =
+                std::mem::transmute_copy::<usize, _>(&*enum_vtbl.add(2));
+            let enum_next: unsafe extern "system" fn(Ptr, u32, *mut Ptr, *mut u32) -> Hresult =
+                std::mem::transmute_copy::<usize, _>(&*enum_vtbl.add(3));
+            let enum_reset: unsafe extern "system" fn(Ptr) -> Hresult =
+                std::mem::transmute_copy::<usize, _>(&*enum_vtbl.add(5));
+
+            let mut enum_alias: Ptr = ptr::null_mut();
+            assert_eq!(
+                enum_qi(enum_ptr, &IID_IENUM_EXPLORER_COMMAND, &mut enum_alias),
+                0
+            );
+            enum_release(enum_alias);
+
+            let mut batch: [Ptr; 8] = [ptr::null_mut(); 8];
+            let mut fetched = 0u32;
+            let hr = enum_next(enum_ptr, 8, batch.as_mut_ptr(), &mut fetched);
+            assert_eq!(hr, 1, "S_FALSE when fewer than requested remain");
+            assert_eq!(fetched, 4, "Dialog, Recycle, Separator, QuickDelete");
+            for &cmd in &batch[..fetched as usize] {
+                assert!(!cmd.is_null());
+                ec_release(cmd);
+            }
+
+            assert_eq!(enum_reset(enum_ptr), 0);
+            enum_release(enum_ptr);
+            ec_release(root_cmd);
+
+            std::env::remove_var("APPDATA");
+            let _ = std::fs::remove_dir_all(&temp_cfg);
+
+            assert!(ec_can_unload(), "all explorer command objects must release");
+            assert!(super::can_unload_now());
         }
     }
 }

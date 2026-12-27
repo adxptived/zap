@@ -28,11 +28,23 @@ pub struct Theme {
 }
 
 impl Theme {
+    pub fn resolve(pref: zap::settings::ThemePreference, appearance: WindowAppearance) -> Self {
+        let dark = match pref {
+            zap::settings::ThemePreference::Light => false,
+            zap::settings::ThemePreference::Dark => true,
+            zap::settings::ThemePreference::System => matches!(
+                appearance,
+                WindowAppearance::Dark | WindowAppearance::VibrantDark
+            ),
+        };
+        Self::from_dark(dark)
+    }
+
     pub fn from_appearance(appearance: WindowAppearance) -> Self {
-        let dark = matches!(
-            appearance,
-            WindowAppearance::Dark | WindowAppearance::VibrantDark
-        );
+        Self::resolve(zap::settings::ThemePreference::System, appearance)
+    }
+
+    fn from_dark(dark: bool) -> Self {
         let s = if dark { DARK } else { LIGHT };
         Self {
             bg_base: rgb(s.base).into(),

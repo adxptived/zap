@@ -4,11 +4,7 @@ use gpui::{
     div, prelude::*, px, svg, ClipboardItem, Context, ExternalPaths, FocusHandle, Focusable,
     ScrollHandle, Window,
 };
-use zap::{
-    parallelism,
-    settings::{Language, MenuLayout},
-    stop,
-};
+use zap::{parallelism, settings::Language, stop};
 
 use crate::app::{should_auto_close, Screen, ZapApp};
 use crate::gpui_ui::actions::*;
@@ -19,6 +15,12 @@ use crate::gpui_ui::theme::Theme;
 use crate::gpui_ui::window::render_titlebar;
 use crate::i18n::pick;
 use zap::failure_report::Reason;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum ExtraScreen {
+    Journal,
+    Sweep,
+}
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum AppScreen {
@@ -67,12 +69,19 @@ pub struct ZapRootView {
     pub settings_retry_menu: Option<bool>,
     pub queue_scroll: gpui::UniformListScrollHandle,
     pub last_poll_notify: Instant,
+    pub extra_screen: Option<ExtraScreen>,
+    pub filters_expanded: bool,
+    pub timings_expanded: bool,
+    pub journal_scroll: ScrollHandle,
+    pub sweep_scroll: ScrollHandle,
+    pub update_status: Option<String>,
 }
 
 impl ZapRootView {
     pub fn new(mut app: ZapApp, window: &mut Window, cx: &mut Context<Self>) -> Self {
         app.taskbar =
             crate::taskbar::window_handle(window).and_then(crate::taskbar::TaskbarProgress::new);
+        cx.set_global(Theme::resolve(app.settings.theme, window.appearance()));
         let focus = cx.focus_handle();
         focus.focus(window);
         let view = cx.weak_entity();
@@ -98,6 +107,10 @@ impl ZapRootView {
                         || this.app.total_size_calculating
                         || this.app.batch_collecting.is_some()
                         || this.app.batch_session.is_some()
+                        || this.app.path_inspection_busy
+                        || this.app.filter_preview_busy
+                        || this.app.lock_watch_active
+                        || this.app.sweep_busy
                 })
                 .unwrap_or(false);
             let delay = if active {
@@ -119,6 +132,7 @@ impl ZapRootView {
 
         // Index once; moving focus or hovering a row never scans the entire report.
         let report_rows = Self::index_report(&app);
+        let initial_extra = app.sweep_busy.then_some(ExtraScreen::Sweep);
         Self {
             manual: super::manual::Manual::new(cx.focus_handle()),
             report_rows,
@@ -148,6 +162,12 @@ impl ZapRootView {
             settings_retry_menu: None,
             queue_scroll: gpui::UniformListScrollHandle::new(),
             last_poll_notify: Instant::now(),
+            extra_screen: initial_extra,
+            filters_expanded: false,
+            timings_expanded: false,
+            journal_scroll: ScrollHandle::new(),
+            sweep_scroll: ScrollHandle::new(),
+            update_status: None,
         }
     }
 
@@ -326,12 +346,21 @@ impl ZapRootView {
         let was_active = self.app.is_running()
             || self.app.total_size_calculating
             || self.app.batch_collecting.is_some()
-            || self.app.batch_session.is_some();
+            || self.app.batch_session.is_some()
+            || self.app.path_inspection_busy
+            || self.app.filter_preview_busy
+            || self.app.lock_watch_active
+            || self.app.sweep_busy;
         let pending = (
             self.app.items.len(),
             self.app.total_size_calculating,
             self.app.batch_collecting.is_some(),
             self.app.selection_error.is_some(),
+            self.app.path_inspection_busy,
+            self.app.filter_preview_busy,
+            self.app.lock_watch_active,
+            self.app.lock_watch_unlocked.len(),
+            self.app.sweep_busy,
         );
         let checking = self.app.checking_retry();
         let running = self.app.is_running();
@@ -401,6 +430,11 @@ impl ZapRootView {
                     self.app.total_size_calculating,
                     self.app.batch_collecting.is_some(),
                     self.app.selection_error.is_some(),
+                    self.app.path_inspection_busy,
+                    self.app.filter_preview_busy,
+                    self.app.lock_watch_active,
+                    self.app.lock_watch_unlocked.len(),
+                    self.app.sweep_busy,
                 )
             {
                 cx.notify();
@@ -433,7 +467,11 @@ impl ZapRootView {
         let now_active = self.app.is_running()
             || self.app.total_size_calculating
             || self.app.batch_collecting.is_some()
-            || self.app.batch_session.is_some();
+            || self.app.batch_session.is_some()
+            || self.app.path_inspection_busy
+            || self.app.filter_preview_busy
+            || self.app.lock_watch_active
+            || self.app.sweep_busy;
         #[cfg(windows)]
         if was_active || now_active {
             if self.app.is_running() {
@@ -506,11 +544,125 @@ impl ZapRootView {
         }))
     }
 
+    pub fn open_journal(&mut self, cx: &mut Context<Self>) {
+        if self.app.is_running() || self.app.batch_collecting.is_some() {
+            return;
+        }
+        self.open_select = None;
+        self.journal_scroll = ScrollHandle::new();
+        self.extra_screen = Some(ExtraScreen::Journal);
+        cx.notify();
+    }
+
+    pub fn open_sweep(&mut self, cx: &mut Context<Self>) {
+        if self.app.is_running() || self.app.batch_collecting.is_some() {
+            return;
+        }
+        self.open_select = None;
+        self.sweep_scroll = ScrollHandle::new();
+        self.extra_screen = Some(ExtraScreen::Sweep);
+        cx.notify();
+    }
+
+    pub fn close_extra_screen(&mut self, cx: &mut Context<Self>) {
+        self.extra_screen = None;
+        cx.notify();
+    }
+
+    pub fn pick_sweep_folder(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.app.sweep_busy || self.app.is_running() {
+            return;
+        }
+        self.focus.focus(window);
+        let hwnd = crate::taskbar::window_handle(window).unwrap_or(0);
+        let task = cx.background_executor().spawn(async move {
+            let handle = std::thread::Builder::new()
+                .name("zap-sweep-picker".into())
+                .spawn(move || native_picker::open_file_dialog(hwnd, true))
+                .map_err(|err| err.to_string())?;
+            handle
+                .join()
+                .map_err(|_| "folder picker thread panicked".to_owned())?
+        });
+        cx.spawn(async move |view, cx| {
+            let result = task.await;
+            let _ = view.update(cx, |this, cx| {
+                match result {
+                    Ok(Some(paths)) => {
+                        if let Some(dir) = paths.into_iter().next() {
+                            this.app.start_sweep_scan(dir);
+                        }
+                    }
+                    Ok(None) => return,
+                    Err(error) => this.action_error = Some(error),
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    pub fn pick_protected_folder(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.app.is_running() {
+            return;
+        }
+        self.focus.focus(window);
+        let hwnd = crate::taskbar::window_handle(window).unwrap_or(0);
+        let task = cx.background_executor().spawn(async move {
+            let handle = std::thread::Builder::new()
+                .name("zap-protected-picker".into())
+                .spawn(move || native_picker::open_file_dialog(hwnd, true))
+                .map_err(|err| err.to_string())?;
+            handle
+                .join()
+                .map_err(|_| "folder picker thread panicked".to_owned())?
+        });
+        cx.spawn(async move |view, cx| {
+            let result = task.await;
+            let _ = view.update(cx, |this, cx| {
+                match result {
+                    Ok(Some(paths)) => {
+                        let mut changed = false;
+                        for path in paths {
+                            let pattern = path.to_string_lossy().into_owned();
+                            if pattern.is_empty() {
+                                continue;
+                            }
+                            let exists = this
+                                .app
+                                .settings_draft
+                                .custom_protected
+                                .iter()
+                                .any(|entry| entry.pattern.eq_ignore_ascii_case(&pattern));
+                            if !exists {
+                                this.app.settings_draft.custom_protected.push(
+                                    zap::settings::CustomProtectedEntry {
+                                        pattern,
+                                        block: false,
+                                    },
+                                );
+                                changed = true;
+                            }
+                        }
+                        if changed {
+                            this.save_setting(false);
+                        }
+                    }
+                    Ok(None) => return,
+                    Err(error) => this.action_error = Some(error),
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
     pub fn show_settings(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if !self.selection_blocked()
             && !self.app.is_running()
             && !self.app.report_locked()
             && self.app.failure_report.is_none()
+            && self.extra_screen.is_none()
             && !self.manual.open
             && !self.choose_mode
             && self.path_detail.is_none()
@@ -572,6 +724,11 @@ impl ZapRootView {
             &self.sheet_scroll
         } else if self.close_prompt || self.close_after_stop {
             return;
+        } else if let Some(extra) = self.extra_screen {
+            match extra {
+                ExtraScreen::Journal => &self.journal_scroll,
+                ExtraScreen::Sweep => &self.sweep_scroll,
+            }
         } else {
             match self.current_screen() {
                 AppScreen::Settings => &self.settings_scroll,
@@ -618,14 +775,18 @@ impl ZapRootView {
             return;
         }
         self.focus.focus(window);
-        let result = cx.prompt_for_paths(gpui::PathPromptOptions {
-            files: !folders,
-            directories: folders,
-            multiple: true,
-            prompt: None,
+        let hwnd = crate::taskbar::window_handle(window).unwrap_or(0);
+        let task = cx.background_executor().spawn(async move {
+            let handle = std::thread::Builder::new()
+                .name("zap-file-picker".into())
+                .spawn(move || native_picker::open_file_dialog(hwnd, folders))
+                .map_err(|err| err.to_string())?;
+            handle
+                .join()
+                .map_err(|_| "file picker thread panicked".to_owned())?
         });
         cx.spawn(async move |view, cx| {
-            let Ok(result) = result.await else { return };
+            let result = task.await;
             let _ = view.update(cx, |this, cx| {
                 if !matches!(this.current_screen(), AppScreen::Idle | AppScreen::Queue)
                     || this.app.report_locked()
@@ -647,7 +808,7 @@ impl ZapRootView {
                         this.action_error = None;
                     }
                     Ok(None) => return,
-                    Err(error) => this.action_error = Some(error.to_string()),
+                    Err(error) => this.action_error = Some(error),
                 }
                 cx.notify();
             });
@@ -695,16 +856,6 @@ impl ZapRootView {
         };
         self.open_select = None;
         self.save_setting(false);
-    }
-
-    pub fn toggle_menu_layout(&mut self) {
-        let layout = &mut self.app.settings_draft.menu.layout;
-        *layout = if *layout == MenuLayout::Submenu {
-            MenuLayout::Flat
-        } else {
-            MenuLayout::Submenu
-        };
-        self.save_setting(true);
     }
 
     fn close_or_prompt(&mut self, window: &mut Window) {
@@ -876,7 +1027,10 @@ impl ZapRootView {
             self.close_manual(window, cx);
             return;
         }
-        if self.path_detail.take().is_some() || std::mem::take(&mut self.choose_mode) {
+        if self.path_detail.take().is_some()
+            || std::mem::take(&mut self.choose_mode)
+            || self.extra_screen.take().is_some()
+        {
             cx.notify();
             return;
         }
@@ -974,8 +1128,11 @@ impl Focusable for ZapRootView {
 }
 
 impl Render for ZapRootView {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let theme = cx.global::<Theme>().clone();
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let theme = Theme::resolve(self.app.settings.theme, window.appearance());
+        if cx.global::<Theme>().bg_base != theme.bg_base {
+            cx.set_global(theme.clone());
+        }
         let screen = self.current_screen();
         if screen == AppScreen::WorkerReport {
             self.app.acknowledge_report();
@@ -988,7 +1145,9 @@ impl Render for ZapRootView {
             || self.close_prompt
             || self.choose_mode
             || self.path_detail.is_some();
-        self.visible_review = (!overlay && screen == AppScreen::Queue).then(|| self.review());
+        self.visible_review =
+            (!overlay && self.extra_screen.is_none() && screen == AppScreen::Queue)
+                .then(|| self.review());
         let key_ctx = if self.manual.open {
             "ZapPath"
         } else if screen == AppScreen::WorkerReport && self.path_detail.is_some() {
@@ -1228,6 +1387,11 @@ impl Render for ZapRootView {
                     .into_any_element(),
                 cx,
             )
+        } else if let Some(extra) = self.extra_screen {
+            match extra {
+                ExtraScreen::Journal => self.render_journal(&theme, cx).into_any_element(),
+                ExtraScreen::Sweep => self.render_sweep(&theme, cx).into_any_element(),
+            }
         } else {
             match screen {
                 AppScreen::WorkerReport => self.render_worker_report(&theme, cx),
@@ -1274,6 +1438,7 @@ impl Render for ZapRootView {
             .on_action(cx.listener(Self::on_escape_back))
             .on_drop(cx.listener(|this, paths: &ExternalPaths, window, cx| {
                 if matches!(this.current_screen(), AppScreen::Idle | AppScreen::Queue)
+                    && this.extra_screen.is_none()
                     && !this.app.report_locked()
                     && !this.selection_blocked()
                     && this.app.batch_collecting.is_none()
@@ -1380,5 +1545,329 @@ impl Render for ZapRootView {
                     .flex_col()
                     .child(content),
             )
+    }
+}
+
+/// Native Windows `IFileOpenDialog` wrapper with `FOS_NODEREFERENCELINKS` so
+/// selecting a `.lnk` shortcut returns the shortcut file itself rather than
+/// dereferencing it to its target.
+mod native_picker {
+    use std::ffi::{c_void, OsString};
+    use std::os::windows::ffi::OsStringExt;
+    use std::path::PathBuf;
+    use std::ptr;
+
+    #[repr(C)]
+    struct Guid {
+        data1: u32,
+        data2: u16,
+        data3: u16,
+        data4: [u8; 8],
+    }
+
+    /// CLSID_FileOpenDialog {DC1C5A9C-E88A-4DDE-A5A1-60F82A20AEF7}
+    const CLSID_FILE_OPEN_DIALOG: Guid = Guid {
+        data1: 0xDC1C_5A9C,
+        data2: 0xE88A,
+        data3: 0x4DDE,
+        data4: [0xA5, 0xA1, 0x60, 0xF8, 0x2A, 0x20, 0xAE, 0xF7],
+    };
+
+    /// IID_IFileOpenDialog {D57C7288-D4AD-4768-BE02-9D969532D960}
+    const IID_IFILE_OPEN_DIALOG: Guid = Guid {
+        data1: 0xD57C_7288,
+        data2: 0xD4AD,
+        data3: 0x4768,
+        data4: [0xBE, 0x02, 0x9D, 0x96, 0x95, 0x32, 0xD9, 0x60],
+    };
+
+    const CLSCTX_INPROC_SERVER: u32 = 0x1;
+    const COINIT_APARTMENTTHREADED: u32 = 0x2;
+    const COINIT_DISABLE_OLE1DDE: u32 = 0x4;
+    const RPC_E_CHANGED_MODE: i32 = 0x8001_0106_u32 as i32;
+    const HRESULT_ERROR_CANCELLED: i32 = 0x8007_04C7_u32 as i32;
+    const SIGDN_FILESYSPATH: u32 = 0x8005_8000;
+
+    pub(super) const FOS_PICKFOLDERS: u32 = 0x0000_0020;
+    pub(super) const FOS_FORCEFILESYSTEM: u32 = 0x0000_0040;
+    pub(super) const FOS_ALLOWMULTISELECT: u32 = 0x0000_0200;
+    pub(super) const FOS_PATHMUSTEXIST: u32 = 0x0000_0800;
+    pub(super) const FOS_FILEMUSTEXIST: u32 = 0x0000_1000;
+    pub(super) const FOS_NODEREFERENCELINKS: u32 = 0x0010_0000;
+
+    pub(super) fn file_dialog_options(existing: u32, folders: bool) -> u32 {
+        let mut options = existing
+            | FOS_FORCEFILESYSTEM
+            | FOS_ALLOWMULTISELECT
+            | FOS_PATHMUSTEXIST
+            | FOS_FILEMUSTEXIST
+            | FOS_NODEREFERENCELINKS;
+        if folders {
+            options |= FOS_PICKFOLDERS;
+        }
+        options
+    }
+
+    #[repr(C)]
+    #[allow(non_snake_case, dead_code)]
+    struct IFileOpenDialogVtbl {
+        QueryInterface: usize,
+        AddRef: usize,
+        Release: unsafe extern "system" fn(*mut IFileOpenDialog) -> u32,
+        Show: unsafe extern "system" fn(*mut IFileOpenDialog, *mut c_void) -> i32,
+        SetFileTypes: usize,
+        SetFileTypeIndex: usize,
+        GetFileTypeIndex: usize,
+        Advise: usize,
+        Unadvise: usize,
+        SetOptions: unsafe extern "system" fn(*mut IFileOpenDialog, u32) -> i32,
+        GetOptions: unsafe extern "system" fn(*mut IFileOpenDialog, *mut u32) -> i32,
+        SetDefaultFolder: usize,
+        SetFolder: usize,
+        GetFolder: usize,
+        GetCurrentSelection: usize,
+        SetFileName: usize,
+        GetFileName: usize,
+        SetTitle: usize,
+        SetOkButtonLabel: usize,
+        SetFileNameLabel: usize,
+        GetResult: usize,
+        AddPlace: usize,
+        SetDefaultExtension: usize,
+        Close: usize,
+        SetClientGuid: usize,
+        ClearClientData: usize,
+        SetFilter: usize,
+        GetResults:
+            unsafe extern "system" fn(*mut IFileOpenDialog, *mut *mut IShellItemArray) -> i32,
+        GetSelectedItems: usize,
+    }
+
+    #[repr(C)]
+    struct IFileOpenDialog {
+        vtbl: *const IFileOpenDialogVtbl,
+    }
+
+    #[repr(C)]
+    #[allow(non_snake_case, dead_code)]
+    struct IShellItemArrayVtbl {
+        QueryInterface: usize,
+        AddRef: usize,
+        Release: unsafe extern "system" fn(*mut IShellItemArray) -> u32,
+        BindToHandler: usize,
+        GetPropertyStore: usize,
+        GetPropertyDescriptionList: usize,
+        GetAttributes: usize,
+        GetCount: unsafe extern "system" fn(*mut IShellItemArray, *mut u32) -> i32,
+        GetItemAt:
+            unsafe extern "system" fn(*mut IShellItemArray, u32, *mut *mut IShellItem) -> i32,
+        EnumItems: usize,
+    }
+
+    #[repr(C)]
+    struct IShellItemArray {
+        vtbl: *const IShellItemArrayVtbl,
+    }
+
+    #[repr(C)]
+    #[allow(non_snake_case, dead_code)]
+    struct IShellItemVtbl {
+        QueryInterface: usize,
+        AddRef: usize,
+        Release: unsafe extern "system" fn(*mut IShellItem) -> u32,
+        BindToHandler: usize,
+        GetParent: usize,
+        GetDisplayName: unsafe extern "system" fn(*mut IShellItem, u32, *mut *mut u16) -> i32,
+        GetAttributes: usize,
+        Compare: usize,
+    }
+
+    #[repr(C)]
+    struct IShellItem {
+        vtbl: *const IShellItemVtbl,
+    }
+
+    #[link(name = "ole32")]
+    extern "system" {
+        fn CoInitializeEx(reserved: *mut c_void, co_init: u32) -> i32;
+        fn CoUninitialize();
+        fn CoCreateInstance(
+            clsid: *const Guid,
+            outer: *mut c_void,
+            cls_context: u32,
+            iid: *const Guid,
+            out: *mut *mut c_void,
+        ) -> i32;
+        fn CoTaskMemFree(pv: *mut c_void);
+    }
+
+    struct ComInit {
+        must_uninitialize: bool,
+    }
+
+    impl ComInit {
+        fn new() -> Result<Self, String> {
+            let hr = unsafe {
+                CoInitializeEx(
+                    ptr::null_mut(),
+                    COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE,
+                )
+            };
+            let must_uninitialize = match hr {
+                0 | 1 => true,
+                RPC_E_CHANGED_MODE => false,
+                _ => return Err(format!("CoInitializeEx failed: {hr:#010x}")),
+            };
+            Ok(Self { must_uninitialize })
+        }
+    }
+
+    impl Drop for ComInit {
+        fn drop(&mut self) {
+            if self.must_uninitialize {
+                unsafe { CoUninitialize() };
+            }
+        }
+    }
+
+    struct DialogGuard(*mut IFileOpenDialog);
+    impl Drop for DialogGuard {
+        fn drop(&mut self) {
+            if !self.0.is_null() {
+                unsafe { ((*(*self.0).vtbl).Release)(self.0) };
+            }
+        }
+    }
+
+    struct ArrayGuard(*mut IShellItemArray);
+    impl Drop for ArrayGuard {
+        fn drop(&mut self) {
+            if !self.0.is_null() {
+                unsafe { ((*(*self.0).vtbl).Release)(self.0) };
+            }
+        }
+    }
+
+    struct ItemGuard(*mut IShellItem);
+    impl Drop for ItemGuard {
+        fn drop(&mut self) {
+            if !self.0.is_null() {
+                unsafe { ((*(*self.0).vtbl).Release)(self.0) };
+            }
+        }
+    }
+
+    struct WidePtrGuard(*mut u16);
+    impl Drop for WidePtrGuard {
+        fn drop(&mut self) {
+            if !self.0.is_null() {
+                unsafe { CoTaskMemFree(self.0.cast()) };
+            }
+        }
+    }
+
+    pub(super) fn open_file_dialog(
+        hwnd: usize,
+        folders: bool,
+    ) -> Result<Option<Vec<PathBuf>>, String> {
+        let _com = ComInit::new()?;
+
+        let mut raw_dialog: *mut c_void = ptr::null_mut();
+        let hr = unsafe {
+            CoCreateInstance(
+                &CLSID_FILE_OPEN_DIALOG,
+                ptr::null_mut(),
+                CLSCTX_INPROC_SERVER,
+                &IID_IFILE_OPEN_DIALOG,
+                &mut raw_dialog,
+            )
+        };
+        if hr < 0 || raw_dialog.is_null() {
+            return Err(format!("Failed to open file dialog ({hr:#010x})"));
+        }
+        let dialog = DialogGuard(raw_dialog.cast::<IFileOpenDialog>());
+
+        let mut existing = 0u32;
+        let hr = unsafe { ((*(*dialog.0).vtbl).GetOptions)(dialog.0, &mut existing) };
+        if hr < 0 {
+            return Err(format!("Failed to read file dialog options ({hr:#010x})"));
+        }
+        let options = file_dialog_options(existing, folders);
+        let hr = unsafe { ((*(*dialog.0).vtbl).SetOptions)(dialog.0, options) };
+        if hr < 0 {
+            return Err(format!("Failed to configure file dialog ({hr:#010x})"));
+        }
+
+        let hr = unsafe { ((*(*dialog.0).vtbl).Show)(dialog.0, hwnd as *mut c_void) };
+        if hr == HRESULT_ERROR_CANCELLED {
+            return Ok(None);
+        }
+        if hr < 0 {
+            return Err(format!("File dialog failed ({hr:#010x})"));
+        }
+
+        let mut raw_results: *mut IShellItemArray = ptr::null_mut();
+        let hr = unsafe { ((*(*dialog.0).vtbl).GetResults)(dialog.0, &mut raw_results) };
+        if hr < 0 || raw_results.is_null() {
+            return Err(format!("Failed to read selected items ({hr:#010x})"));
+        }
+        let results = ArrayGuard(raw_results);
+
+        let mut count = 0u32;
+        let hr = unsafe { ((*(*results.0).vtbl).GetCount)(results.0, &mut count) };
+        if hr < 0 {
+            return Err(format!("Failed to count selected items ({hr:#010x})"));
+        }
+
+        let mut paths = Vec::with_capacity(count as usize);
+        for index in 0..count {
+            let mut raw_item: *mut IShellItem = ptr::null_mut();
+            let hr = unsafe { ((*(*results.0).vtbl).GetItemAt)(results.0, index, &mut raw_item) };
+            if hr < 0 || raw_item.is_null() {
+                return Err(format!("Failed to read selected item {index} ({hr:#010x})"));
+            }
+            let item = ItemGuard(raw_item);
+
+            let mut wide_ptr: *mut u16 = ptr::null_mut();
+            let hr = unsafe {
+                ((*(*item.0).vtbl).GetDisplayName)(item.0, SIGDN_FILESYSPATH, &mut wide_ptr)
+            };
+            if hr < 0 || wide_ptr.is_null() {
+                return Err(format!("Failed to read path for item {index} ({hr:#010x})"));
+            }
+            let wide_guard = WidePtrGuard(wide_ptr);
+            let path = unsafe {
+                let mut len = 0usize;
+                while *wide_guard.0.add(len) != 0 {
+                    len += 1;
+                }
+                let slice = std::slice::from_raw_parts(wide_guard.0, len);
+                PathBuf::from(OsString::from_wide(slice))
+            };
+            paths.push(path);
+        }
+
+        Ok((!paths.is_empty()).then_some(paths))
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        #[test]
+        fn file_picker_options_include_fos_nodereferencelinks() {
+            let file_opts = file_dialog_options(0, false);
+            assert_ne!(file_opts & FOS_NODEREFERENCELINKS, 0);
+            assert_ne!(file_opts & FOS_FORCEFILESYSTEM, 0);
+            assert_ne!(file_opts & FOS_ALLOWMULTISELECT, 0);
+            assert_ne!(file_opts & FOS_PATHMUSTEXIST, 0);
+            assert_ne!(file_opts & FOS_FILEMUSTEXIST, 0);
+            assert_eq!(file_opts & FOS_PICKFOLDERS, 0);
+
+            let folder_opts = file_dialog_options(0x0000_0008, true);
+            assert_ne!(folder_opts & FOS_NODEREFERENCELINKS, 0);
+            assert_ne!(folder_opts & FOS_PICKFOLDERS, 0);
+            assert_ne!(folder_opts & 0x0000_0008, 0);
+        }
     }
 }

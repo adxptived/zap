@@ -4,6 +4,7 @@ use zap::parallelism;
 use crate::gpui_ui::components::{Button, ButtonVariant};
 use crate::gpui_ui::theme::Theme;
 use crate::gpui_ui::views::root::ZapRootView;
+use crate::i18n;
 
 impl ZapRootView {
     pub fn render_main(&self, theme: &Theme, cx: &mut Context<Self>) -> AnyElement {
@@ -51,6 +52,81 @@ impl ZapRootView {
                 "Безвозвратное удаление в обход корзины.",
             )
         };
+        let lang = self.app.lang;
+        let pinned_recipes: Vec<_> = self
+            .app
+            .recipes
+            .iter()
+            .filter(|r| r.pinned)
+            .cloned()
+            .collect();
+        let tools_row = div()
+            .flex_none()
+            .flex()
+            .items_center()
+            .gap_2()
+            .child(
+                Button::new("home-sweep", i18n::nav_sweep(lang))
+                    .icon("icons/folder.svg")
+                    .equal()
+                    .compact(true)
+                    .disabled(collecting)
+                    .on_click(cx.listener(|this, _, _, cx| this.open_sweep(cx))),
+            )
+            .child(
+                Button::new("home-journal", i18n::nav_journal(lang))
+                    .icon("icons/report.svg")
+                    .equal()
+                    .compact(true)
+                    .disabled(collecting)
+                    .on_click(cx.listener(|this, _, _, cx| this.open_journal(cx))),
+            );
+        let recipes_section = (!pinned_recipes.is_empty()).then(|| {
+            let mut chips = div().flex().items_center().gap_2().flex_wrap();
+            for (idx, recipe) in pinned_recipes.into_iter().enumerate() {
+                let label = recipe.name.clone();
+                chips = chips.child(
+                    Button::new(("home-recipe", idx), label)
+                        .icon("icons/zap.svg")
+                        .compact(true)
+                        .disabled(collecting)
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.app.apply_recipe(&recipe);
+                            cx.notify();
+                        })),
+                );
+            }
+            div()
+                .flex_none()
+                .flex()
+                .flex_col()
+                .gap_2()
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .gap_2()
+                        .child(
+                            div()
+                                .text_size(px(13.))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(theme.text_secondary)
+                                .child(i18n::nav_recipes(lang)),
+                        )
+                        .child(
+                            Button::new("home-recipes-reload", i18n::recipes_reload(lang))
+                                .compact(true)
+                                .variant(ButtonVariant::Ghost)
+                                .disabled(collecting)
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.app.reload_recipes();
+                                    cx.notify();
+                                })),
+                        ),
+                )
+                .child(chips)
+        });
         div()
             .id("home-scroll")
             .overflow_y_scroll()
@@ -197,6 +273,8 @@ impl ZapRootView {
                             ),
                     ),
             )
+            .child(tools_row)
+            .children(recipes_section)
             .child(
                 div()
                     .flex_none()

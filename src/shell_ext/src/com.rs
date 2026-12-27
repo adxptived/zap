@@ -1088,7 +1088,12 @@ pub unsafe extern "system" fn DllGetClassObject(
         if rclsid.is_null() || riid.is_null() {
             return E_INVALIDARG;
         }
-        if *rclsid != CLSID_SHELL_EXT {
+        let clsid = *rclsid;
+        let cmd_guid = crate::explorer_command::CommandGuid(clsid.0, clsid.1, clsid.2, clsid.3);
+        if cmd_guid == crate::explorer_command::CLSID_EXPLORER_COMMAND {
+            return crate::explorer_command::get_class_object(rclsid, riid, ppv);
+        }
+        if clsid != CLSID_SHELL_EXT {
             return CLASS_E_CLASSNOTAVAILABLE;
         }
         let factory = ClassFactoryObj::new_com() as Ptr;
@@ -1106,7 +1111,9 @@ pub unsafe extern "system" fn DllGetClassObject(
 #[no_mangle]
 pub unsafe extern "system" fn DllCanUnloadNow() -> Hresult {
     catch_unwind(AssertUnwindSafe(|| {
-        if ACTIVE_OBJECTS.load(Ordering::Acquire) == 0 && SERVER_LOCKS.load(Ordering::Acquire) == 0
+        if ACTIVE_OBJECTS.load(Ordering::Acquire) == 0
+            && SERVER_LOCKS.load(Ordering::Acquire) == 0
+            && crate::explorer_command::can_unload_now()
         {
             S_OK
         } else {

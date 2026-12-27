@@ -9,6 +9,8 @@ use std::fmt::Write as _;
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read};
 use std::path::{Path, PathBuf};
+use std::thread;
+use std::time::{Duration, Instant, SystemTime};
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum Language {
@@ -96,7 +98,118 @@ impl DefaultMode {
             DefaultMode::Shred,
         ]
         .into_iter()
-        .find(|m| m.key() == value)
+        .find(|m| m.key().eq_ignore_ascii_case(value))
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ThemePreference {
+    #[default]
+    System,
+    Light,
+    Dark,
+}
+
+impl ThemePreference {
+    pub const ALL: [ThemePreference; 3] = [Self::System, Self::Light, Self::Dark];
+
+    fn key(self) -> &'static str {
+        match self {
+            Self::System => "system",
+            Self::Light => "light",
+            Self::Dark => "dark",
+        }
+    }
+
+    fn parse(value: &str) -> Option<Self> {
+        Self::ALL
+            .into_iter()
+            .find(|t| t.key().eq_ignore_ascii_case(value))
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CustomProtectedEntry {
+    pub pattern: String,
+    pub block: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MenuPreset {
+    Standard,
+    Minimal,
+    Safe,
+    Full,
+    ShiftOnly,
+}
+
+impl MenuPreset {
+    pub const ALL: [Self; 5] = [
+        Self::Standard,
+        Self::Minimal,
+        Self::Safe,
+        Self::Full,
+        Self::ShiftOnly,
+    ];
+
+    pub fn to_menu_settings(self) -> MenuSettings {
+        match self {
+            Self::Standard => MenuSettings::default(),
+            Self::Minimal => MenuSettings {
+                enabled: true,
+                layout: MenuLayout::Flat,
+                icons: true,
+                show_dialog: true,
+                show_recycle: false,
+                show_quick_delete: false,
+                show_background: true,
+                show_background_contents: false,
+                show_background_sweep: false,
+                shift_only: false,
+            },
+            Self::Safe => MenuSettings {
+                enabled: true,
+                layout: MenuLayout::Submenu,
+                icons: true,
+                show_dialog: true,
+                show_recycle: true,
+                show_quick_delete: false,
+                show_background: true,
+                show_background_contents: false,
+                show_background_sweep: false,
+                shift_only: false,
+            },
+            Self::Full => MenuSettings {
+                enabled: true,
+                layout: MenuLayout::Submenu,
+                icons: true,
+                show_dialog: true,
+                show_recycle: true,
+                show_quick_delete: true,
+                show_background: true,
+                show_background_contents: true,
+                show_background_sweep: true,
+                shift_only: false,
+            },
+            Self::ShiftOnly => MenuSettings {
+                enabled: true,
+                layout: MenuLayout::Submenu,
+                icons: true,
+                show_dialog: true,
+                show_recycle: true,
+                show_quick_delete: true,
+                show_background: true,
+                show_background_contents: false,
+                show_background_sweep: false,
+                shift_only: true,
+            },
+        }
+    }
+
+    pub fn detect(menu: &MenuSettings) -> Option<Self> {
+        Self::ALL
+            .into_iter()
+            .find(|preset| preset.to_menu_settings() == *menu)
     }
 }
 
@@ -113,6 +226,10 @@ pub struct MenuSettings {
     pub show_quick_delete: bool,
     /// Entry on the folder background ("Delete this folder…", dialog only).
     pub show_background: bool,
+    /// Entry on the folder background to empty its contents.
+    pub show_background_contents: bool,
+    /// Entry on the folder background to scan & clean developer build artifacts.
+    pub show_background_sweep: bool,
     /// Only show the entries on Shift + right-click.
     pub shift_only: bool,
 }
@@ -127,6 +244,8 @@ impl Default for MenuSettings {
             show_recycle: true,
             show_quick_delete: true,
             show_background: true,
+            show_background_contents: false,
+            show_background_sweep: false,
             shift_only: false,
         }
     }
@@ -198,6 +317,7 @@ impl Default for StatusSettings {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Settings {
     pub language: Language,
+    pub theme: ThemePreference,
     pub menu: MenuSettings,
     /// Mode preselected when the dialog opens.
     pub default_mode: DefaultMode,
@@ -214,12 +334,29 @@ pub struct Settings {
     /// Computer load profile used when threads are automatic.
     pub impact: crate::parallelism::Impact,
     pub status: StatusSettings,
+    /// Automatically lower worker impact while running on battery power.
+    pub auto_yield_on_battery: bool,
+    /// Move target aside immediately so the original path can be reused while deleting.
+    pub instant_vacate: bool,
+    /// Number of overwrite passes used by shred mode (clamped `1..=35`).
+    pub shred_passes: u8,
+    /// Require confirmation for silent deletion above this byte threshold (`0` = disabled).
+    pub silent_confirm_max_bytes: u64,
+    /// Require confirmation for silent deletion above this item threshold (`0` = disabled).
+    pub silent_confirm_max_items: u64,
+    /// Notify when a long-running operation completes.
+    pub notify_on_long_op: bool,
+    /// Days before reminding about quarantined items (clamped `1..=365`).
+    pub quarantine_remind_days: u32,
+    /// User-defined protected path patterns.
+    pub custom_protected: Vec<CustomProtectedEntry>,
 }
 
 impl Default for Settings {
     fn default() -> Self {
         Self {
             language: Language::Auto,
+            theme: ThemePreference::System,
             menu: MenuSettings::default(),
             default_mode: DefaultMode::Delete,
             auto_close: true,
@@ -229,6 +366,14 @@ impl Default for Settings {
             threads: None,
             impact: crate::parallelism::Impact::Balanced,
             status: StatusSettings::default(),
+            auto_yield_on_battery: false,
+            instant_vacate: false,
+            shred_passes: 3,
+            silent_confirm_max_bytes: 0,
+            silent_confirm_max_items: 0,
+            notify_on_long_op: false,
+            quarantine_remind_days: 7,
+            custom_protected: Vec::new(),
         }
     }
 }
@@ -298,6 +443,137 @@ fn open_read(path: &Path) -> io::Result<File> {
     Ok(file)
 }
 
+const LOCK_TIMEOUT: Duration = Duration::from_secs(5);
+const LOCK_STALE_AGE: Duration = Duration::from_secs(30);
+const LOCK_RETRY_MIN: Duration = Duration::from_millis(5);
+const LOCK_RETRY_MAX: Duration = Duration::from_millis(50);
+
+fn is_reparse_point(meta: &fs::Metadata) -> bool {
+    if meta.file_type().is_symlink() {
+        return true;
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        meta.file_attributes() & 0x0400 != 0
+    }
+    #[cfg(not(windows))]
+    {
+        false
+    }
+}
+
+fn is_transient_lock_error(err: &io::Error) -> bool {
+    if err.kind() == io::ErrorKind::PermissionDenied {
+        return true;
+    }
+    #[cfg(windows)]
+    {
+        matches!(err.raw_os_error(), Some(5 | 32))
+    }
+    #[cfg(not(windows))]
+    {
+        false
+    }
+}
+
+fn ensure_parent_dir(path: &Path) -> io::Result<()> {
+    if let Some(dir) = path.parent().filter(|dir| !dir.as_os_str().is_empty()) {
+        fs::create_dir_all(dir)?;
+        ensure_plain_directory(dir)?;
+    }
+    Ok(())
+}
+
+fn lock_path_for(path: &Path) -> PathBuf {
+    let mut os = path.as_os_str().to_os_string();
+    os.push(".lock");
+    PathBuf::from(os)
+}
+
+fn temp_path_for(path: &Path) -> PathBuf {
+    let mut os = path.as_os_str().to_os_string();
+    os.push(format!(".{:016x}.tmp", rand::random::<u64>()));
+    PathBuf::from(os)
+}
+
+struct SettingsLock {
+    path: PathBuf,
+}
+
+impl SettingsLock {
+    fn acquire(path: &Path) -> io::Result<Self> {
+        Self::acquire_with(path, LOCK_TIMEOUT, LOCK_STALE_AGE)
+    }
+
+    fn acquire_with(path: &Path, timeout: Duration, stale_age: Duration) -> io::Result<Self> {
+        use std::io::Write as _;
+
+        let lock_path = lock_path_for(path);
+        let deadline = Instant::now() + timeout;
+        let mut delay = LOCK_RETRY_MIN;
+
+        loop {
+            let mut options = OpenOptions::new();
+            options.write(true).create_new(true);
+            set_no_follow(&mut options);
+            match options.open(&lock_path) {
+                Ok(mut file) => {
+                    let _ = writeln!(file, "{}", std::process::id());
+                    return Ok(Self { path: lock_path });
+                }
+                Err(err) if err.kind() == io::ErrorKind::AlreadyExists => {
+                    if let Ok(meta) = fs::symlink_metadata(&lock_path) {
+                        if is_reparse_point(&meta) {
+                            return Err(io::Error::new(
+                                io::ErrorKind::InvalidInput,
+                                "settings lock path is a reparse point",
+                            ));
+                        }
+                        if let Ok(modified) = meta.modified() {
+                            if SystemTime::now()
+                                .duration_since(modified)
+                                .unwrap_or_default()
+                                >= stale_age
+                                && fs::remove_file(&lock_path).is_ok()
+                            {
+                                continue;
+                            }
+                        }
+                    }
+                    if Instant::now() >= deadline {
+                        return Err(io::Error::new(
+                            io::ErrorKind::TimedOut,
+                            "timed out waiting for settings lock",
+                        ));
+                    }
+                    let jitter = Duration::from_millis(u64::from(rand::random::<u8>() % 5));
+                    thread::sleep(delay + jitter);
+                    delay = (delay * 2).min(LOCK_RETRY_MAX);
+                }
+                Err(err) if is_transient_lock_error(&err) => {
+                    if Instant::now() >= deadline {
+                        return Err(io::Error::new(
+                            io::ErrorKind::TimedOut,
+                            "timed out waiting for settings lock",
+                        ));
+                    }
+                    let jitter = Duration::from_millis(u64::from(rand::random::<u8>() % 5));
+                    thread::sleep(delay + jitter);
+                    delay = (delay * 2).min(LOCK_RETRY_MAX);
+                }
+                Err(err) => return Err(err),
+            }
+        }
+    }
+}
+
+impl Drop for SettingsLock {
+    fn drop(&mut self) {
+        let _ = fs::remove_file(&self.path);
+    }
+}
+
 impl Settings {
     const FORMAT_VERSION: u32 = 1;
 
@@ -308,7 +584,9 @@ impl Settings {
         Self::load_from(&settings_path())
     }
 
-    fn load_from(path: &Path) -> Self {
+    /// Load settings from an explicit path, falling back to defaults when
+    /// missing, oversized, or unreadable.
+    pub fn load_from(path: &Path) -> Self {
         let Ok(meta) = fs::symlink_metadata(path) else {
             return Self::default();
         };
@@ -334,20 +612,76 @@ impl Settings {
     }
 
     /// Save to an explicit path, including an isolated test profile.
-    pub fn save_to(&self, path: &std::path::Path) -> io::Result<()> {
-        if let Some(dir) = path.parent().filter(|dir| !dir.as_os_str().is_empty()) {
-            fs::create_dir_all(dir)?;
-            ensure_plain_directory(dir)?;
-        }
+    ///
+    /// Serializes concurrent writers via an exclusive lock file and atomic
+    /// temp-file replacement so two Zap windows cannot corrupt `settings.ini`.
+    pub fn save_to(&self, path: &Path) -> io::Result<()> {
+        ensure_parent_dir(path)?;
+        let _lock = SettingsLock::acquire(path)?;
+        self.save_to_unlocked(path)
+    }
+
+    /// Atomically reload, apply a targeted edit, and save to the default
+    /// settings path so concurrent edits from another window are preserved.
+    pub fn update_in_place<F>(edit: F) -> io::Result<Self>
+    where
+        F: FnOnce(&mut Self),
+    {
+        Self::update_in_place_at(&settings_path(), edit)
+    }
+
+    /// Atomically reload, apply a targeted edit, and save to `path` under the
+    /// exclusive settings lock.
+    pub fn update_in_place_at<F>(path: &Path, edit: F) -> io::Result<Self>
+    where
+        F: FnOnce(&mut Self),
+    {
+        ensure_parent_dir(path)?;
+        let _lock = SettingsLock::acquire(path)?;
+        let mut current = Self::load_from(path);
+        edit(&mut current);
+        current.save_to_unlocked(path)?;
+        Ok(current)
+    }
+
+    /// Alias for [`Self::update_in_place_at`].
+    pub fn update_at<F>(path: &Path, edit: F) -> io::Result<Self>
+    where
+        F: FnOnce(&mut Self),
+    {
+        Self::update_in_place_at(path, edit)
+    }
+
+    /// Reload the latest persisted settings under lock, apply `edit`, persist
+    /// the merged result, and update `self` in place.
+    pub fn save_merging<F>(&mut self, edit: F) -> io::Result<()>
+    where
+        F: FnOnce(&mut Self),
+    {
+        self.save_merging_to(&settings_path(), edit)
+    }
+
+    /// Like [`Self::save_merging`], targeting an explicit path.
+    pub fn save_merging_to<F>(&mut self, path: &Path, edit: F) -> io::Result<()>
+    where
+        F: FnOnce(&mut Self),
+    {
+        *self = Self::update_in_place_at(path, edit)?;
+        Ok(())
+    }
+
+    fn save_to_unlocked(&self, path: &Path) -> io::Result<()> {
         // Exclusive creation keeps simultaneous settings windows from
         // truncating each other's staging file.
         use std::io::Write as _;
-        let tmp = path.with_extension(format!("ini.{:016x}.tmp", rand::random::<u64>()));
+        let tmp = temp_path_for(path);
         let mut options = OpenOptions::new();
         options.write(true).create_new(true);
         set_no_follow(&mut options);
         let mut file = options.open(&tmp)?;
-        let written = file.write_all(self.to_text().as_bytes());
+        let written = file
+            .write_all(self.to_text().as_bytes())
+            .and_then(|()| file.flush());
         drop(file);
         let result = written.and_then(|()| atomic_replace(&tmp, path));
         if result.is_err() {
@@ -370,6 +704,7 @@ impl Settings {
             let flag = parse_bool(value);
             match key {
                 "language" => s.language = Language::parse(value).unwrap_or(s.language),
+                "theme" => s.theme = ThemePreference::parse(value).unwrap_or(s.theme),
                 "default_mode" => {
                     s.default_mode = DefaultMode::parse(value).unwrap_or(s.default_mode)
                 }
@@ -378,6 +713,29 @@ impl Settings {
                 "notify_failures" => s.notify_failures = flag.unwrap_or(s.notify_failures),
                 "ignore_errors" => s.ignore_errors = flag.unwrap_or(s.ignore_errors),
                 "impact" => s.impact = crate::parallelism::Impact::parse(value).unwrap_or(s.impact),
+                "auto_yield_on_battery" => {
+                    s.auto_yield_on_battery = flag.unwrap_or(s.auto_yield_on_battery)
+                }
+                "instant_vacate" => s.instant_vacate = flag.unwrap_or(s.instant_vacate),
+                "shred_passes" => {
+                    s.shred_passes = value
+                        .parse::<u8>()
+                        .map(|n| n.clamp(1, 35))
+                        .unwrap_or(s.shred_passes)
+                }
+                "silent_confirm_max_bytes" => {
+                    s.silent_confirm_max_bytes = value.parse().unwrap_or(s.silent_confirm_max_bytes)
+                }
+                "silent_confirm_max_items" => {
+                    s.silent_confirm_max_items = value.parse().unwrap_or(s.silent_confirm_max_items)
+                }
+                "notify_on_long_op" => s.notify_on_long_op = flag.unwrap_or(s.notify_on_long_op),
+                "quarantine_remind_days" => {
+                    s.quarantine_remind_days = value
+                        .parse::<u32>()
+                        .map(|n| n.clamp(1, 365))
+                        .unwrap_or(s.quarantine_remind_days)
+                }
                 "status.taskbar_progress" => {
                     s.status.taskbar_progress = flag.unwrap_or(s.status.taskbar_progress)
                 }
@@ -418,7 +776,26 @@ impl Settings {
                 "menu.background" => {
                     s.menu.show_background = flag.unwrap_or(s.menu.show_background)
                 }
+                "menu.background_contents" => {
+                    s.menu.show_background_contents =
+                        flag.unwrap_or(s.menu.show_background_contents)
+                }
+                "menu.background_sweep" => {
+                    s.menu.show_background_sweep = flag.unwrap_or(s.menu.show_background_sweep)
+                }
                 "menu.shift_only" => s.menu.shift_only = flag.unwrap_or(s.menu.shift_only),
+                "custom_protected.block" if !value.is_empty() && !value.contains('\0') => {
+                    s.custom_protected.push(CustomProtectedEntry {
+                        pattern: value.to_owned(),
+                        block: true,
+                    });
+                }
+                "custom_protected.confirm" if !value.is_empty() && !value.contains('\0') => {
+                    s.custom_protected.push(CustomProtectedEntry {
+                        pattern: value.to_owned(),
+                        block: false,
+                    });
+                }
                 _ => {}
             }
         }
@@ -434,6 +811,7 @@ impl Settings {
             let _ = writeln!(out, "{k} = {v}");
         };
         kv("language", self.language.key());
+        kv("theme", self.theme.key());
         kv("default_mode", self.default_mode.key());
         kv("auto_close", bool_str(self.auto_close));
         kv("journal", bool_str(self.journal));
@@ -446,6 +824,25 @@ impl Settings {
                 .map_or_else(|| "auto".to_owned(), |n| n.to_string()),
         );
         kv("impact", self.impact.key());
+        kv(
+            "auto_yield_on_battery",
+            bool_str(self.auto_yield_on_battery),
+        );
+        kv("instant_vacate", bool_str(self.instant_vacate));
+        kv("shred_passes", &self.shred_passes.clamp(1, 35).to_string());
+        kv(
+            "silent_confirm_max_bytes",
+            &self.silent_confirm_max_bytes.to_string(),
+        );
+        kv(
+            "silent_confirm_max_items",
+            &self.silent_confirm_max_items.to_string(),
+        );
+        kv("notify_on_long_op", bool_str(self.notify_on_long_op));
+        kv(
+            "quarantine_remind_days",
+            &self.quarantine_remind_days.clamp(1, 365).to_string(),
+        );
         kv(
             "status.taskbar_progress",
             bool_str(self.status.taskbar_progress),
@@ -472,7 +869,27 @@ impl Settings {
         kv("menu.recycle", bool_str(self.menu.show_recycle));
         kv("menu.quick_delete", bool_str(self.menu.show_quick_delete));
         kv("menu.background", bool_str(self.menu.show_background));
+        kv(
+            "menu.background_contents",
+            bool_str(self.menu.show_background_contents),
+        );
+        kv(
+            "menu.background_sweep",
+            bool_str(self.menu.show_background_sweep),
+        );
         kv("menu.shift_only", bool_str(self.menu.shift_only));
+        for entry in &self.custom_protected {
+            let pattern = entry.pattern.trim();
+            if pattern.is_empty() || pattern.contains(['\r', '\n', '\0']) {
+                continue;
+            }
+            let key = if entry.block {
+                "custom_protected.block"
+            } else {
+                "custom_protected.confirm"
+            };
+            kv(key, pattern);
+        }
         out
     }
 }
@@ -495,20 +912,27 @@ fn atomic_replace(from: &Path, to: &Path) -> io::Result<()> {
         let mut destination: Vec<u16> = to.as_os_str().encode_wide().collect();
         source.push(0);
         destination.push(0);
-        // SAFETY: both buffers are NUL-terminated UTF-16 strings and remain
-        // alive for the duration of the Win32 call.
-        let ok = unsafe {
-            MoveFileExW(
-                source.as_ptr(),
-                destination.as_ptr(),
-                MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH,
-            )
-        };
-        if ok == 0 {
-            Err(io::Error::last_os_error())
-        } else {
-            Ok(())
+        for attempt in 0..5 {
+            // SAFETY: both buffers are NUL-terminated UTF-16 strings and remain
+            // alive for the duration of the Win32 call.
+            let ok = unsafe {
+                MoveFileExW(
+                    source.as_ptr(),
+                    destination.as_ptr(),
+                    MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH,
+                )
+            };
+            if ok != 0 {
+                return Ok(());
+            }
+            let err = io::Error::last_os_error();
+            if attempt < 4 && is_transient_lock_error(&err) {
+                thread::sleep(Duration::from_millis(5));
+                continue;
+            }
+            return Err(err);
         }
+        unreachable!()
     }
     #[cfg(not(windows))]
     {
@@ -537,9 +961,21 @@ mod tests {
     use super::*;
 
     #[test]
+    fn menu_presets_roundtrip_and_detect() {
+        for preset in MenuPreset::ALL {
+            let menu = preset.to_menu_settings();
+            assert_eq!(MenuPreset::detect(&menu), Some(preset));
+        }
+        assert!(!MenuPreset::Safe.to_menu_settings().show_quick_delete);
+        assert!(MenuPreset::Full.to_menu_settings().show_background_sweep);
+        assert!(MenuPreset::ShiftOnly.to_menu_settings().shift_only);
+    }
+
+    #[test]
     fn round_trips_through_text() {
         let settings = Settings {
             language: Language::Russian,
+            theme: ThemePreference::Dark,
             menu: MenuSettings {
                 enabled: true,
                 layout: MenuLayout::Flat,
@@ -548,6 +984,8 @@ mod tests {
                 show_recycle: false,
                 show_quick_delete: true,
                 show_background: false,
+                show_background_contents: true,
+                show_background_sweep: true,
                 shift_only: true,
             },
             default_mode: DefaultMode::Recycle,
@@ -558,8 +996,114 @@ mod tests {
             threads: Some(6),
             impact: crate::parallelism::Impact::Fast,
             status: StatusSettings::default(),
+            auto_yield_on_battery: true,
+            instant_vacate: true,
+            shred_passes: 7,
+            silent_confirm_max_bytes: 1024 * 1024 * 50,
+            silent_confirm_max_items: 500,
+            notify_on_long_op: true,
+            quarantine_remind_days: 14,
+            custom_protected: vec![
+                CustomProtectedEntry {
+                    pattern: r"C:\Work\Important".to_owned(),
+                    block: true,
+                },
+                CustomProtectedEntry {
+                    pattern: r"D:\Archives\*".to_owned(),
+                    block: false,
+                },
+            ],
         };
         assert_eq!(Settings::parse(&settings.to_text()), settings);
+    }
+
+    #[test]
+    fn new_fields_parse_clamp_and_fallback_on_broken_values() {
+        let clamped = Settings::parse(
+            "theme = LIGHT\n\
+             auto_yield_on_battery = yes\n\
+             instant_vacate = 1\n\
+             shred_passes = 0\n\
+             silent_confirm_max_bytes = 4096\n\
+             silent_confirm_max_items = 42\n\
+             notify_on_long_op = on\n\
+             quarantine_remind_days = 9999\n\
+             menu.background_contents = true\n\
+             custom_protected.block = C:\\Secrets\n\
+             custom_protected.confirm = D:\\Backups\n\
+             custom_protected.block = \n",
+        );
+        assert_eq!(clamped.theme, ThemePreference::Light);
+        assert!(clamped.auto_yield_on_battery);
+        assert!(clamped.instant_vacate);
+        assert_eq!(clamped.shred_passes, 1);
+        assert_eq!(clamped.silent_confirm_max_bytes, 4096);
+        assert_eq!(clamped.silent_confirm_max_items, 42);
+        assert!(clamped.notify_on_long_op);
+        assert_eq!(clamped.quarantine_remind_days, 365);
+        assert!(clamped.menu.show_background_contents);
+        assert_eq!(
+            clamped.custom_protected,
+            vec![
+                CustomProtectedEntry {
+                    pattern: r"C:\Secrets".to_owned(),
+                    block: true,
+                },
+                CustomProtectedEntry {
+                    pattern: r"D:\Backups".to_owned(),
+                    block: false,
+                },
+            ]
+        );
+
+        let upper_clamped = Settings::parse("shred_passes = 99\nquarantine_remind_days = 0\n");
+        assert_eq!(upper_clamped.shred_passes, 35);
+        assert_eq!(upper_clamped.quarantine_remind_days, 1);
+
+        let broken = Settings::parse(
+            "theme = neon\n\
+             auto_yield_on_battery = maybe\n\
+             instant_vacate = nope\n\
+             shred_passes = abc\n\
+             silent_confirm_max_bytes = -1\n\
+             silent_confirm_max_items = many\n\
+             notify_on_long_op = 2\n\
+             quarantine_remind_days = never\n\
+             menu.background_contents = huh\n\
+             custom_protected.block = bad\0value\n\
+             custom_protected.confirm =   \n",
+        );
+        assert_eq!(broken, Settings::default());
+
+        let with_invalid_entries = Settings {
+            shred_passes: 200,
+            quarantine_remind_days: 0,
+            custom_protected: vec![
+                CustomProtectedEntry {
+                    pattern: "  ".to_owned(),
+                    block: true,
+                },
+                CustomProtectedEntry {
+                    pattern: "line1\nline2".to_owned(),
+                    block: true,
+                },
+                CustomProtectedEntry {
+                    pattern: "valid/path".to_owned(),
+                    block: false,
+                },
+            ],
+            ..Settings::default()
+        };
+        let reparsed = Settings::parse(&with_invalid_entries.to_text());
+        assert_eq!(reparsed.shred_passes, 35);
+        assert_eq!(reparsed.quarantine_remind_days, 1);
+        assert_eq!(
+            reparsed.custom_protected,
+            vec![CustomProtectedEntry {
+                pattern: "valid/path".to_owned(),
+                block: false,
+            }]
+        );
     }
 
     #[test]
@@ -669,5 +1213,118 @@ mod tests {
         settings.save_to(&path).unwrap();
         assert!(path.is_file());
         let _ = std::fs::remove_file(path);
+    }
+
+    #[test]
+    fn concurrent_saves_do_not_corrupt_settings() {
+        let root = std::env::temp_dir().join(format!(
+            "zap-settings-concurrent-{}-{}",
+            std::process::id(),
+            rand::random::<u64>()
+        ));
+        let path = root.join("settings.ini");
+        Settings::default().save_to(&path).unwrap();
+
+        let workers: Vec<_> = (0..6usize)
+            .map(|worker_id| {
+                let path = path.clone();
+                thread::spawn(move || {
+                    for iter in 0..8usize {
+                        let s = Settings {
+                            language: match (worker_id + iter) % 2 {
+                                0 => Language::English,
+                                _ => Language::Russian,
+                            },
+                            theme: ThemePreference::ALL[(worker_id + iter) % 3],
+                            shred_passes: ((worker_id + iter) % 10 + 1) as u8,
+                            ..Settings::default()
+                        };
+                        s.save_to(&path).unwrap();
+                    }
+                })
+            })
+            .collect();
+
+        for handle in workers {
+            handle.join().unwrap();
+        }
+
+        let raw = std::fs::read_to_string(&path).unwrap();
+        assert!(raw.contains("version = 1"));
+        assert!(raw.contains("language = "));
+        assert!(raw.contains("theme = "));
+        let loaded = Settings::load_from(&path);
+        assert!(matches!(
+            loaded.language,
+            Language::English | Language::Russian
+        ));
+        assert!((1..=10).contains(&loaded.shred_passes));
+        assert!(!lock_path_for(&path).exists());
+
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn update_at_preserves_concurrent_edits() {
+        let root = std::env::temp_dir().join(format!(
+            "zap-settings-merge-{}-{}",
+            std::process::id(),
+            rand::random::<u64>()
+        ));
+        let path = root.join("settings.ini");
+        Settings::default().save_to(&path).unwrap();
+
+        let p1 = path.clone();
+        let t1 = thread::spawn(move || {
+            Settings::update_at(&p1, |s| s.theme = ThemePreference::Dark).unwrap();
+        });
+        let p2 = path.clone();
+        let t2 = thread::spawn(move || {
+            Settings::update_at(&p2, |s| s.auto_yield_on_battery = true).unwrap();
+        });
+        let p3 = path.clone();
+        let t3 = thread::spawn(move || {
+            Settings::update_at(&p3, |s| s.instant_vacate = true).unwrap();
+        });
+        let p4 = path.clone();
+        let t4 = thread::spawn(move || {
+            Settings::update_at(&p4, |s| s.shred_passes = 9).unwrap();
+        });
+
+        t1.join().unwrap();
+        t2.join().unwrap();
+        t3.join().unwrap();
+        t4.join().unwrap();
+
+        let final_settings = Settings::load_from(&path);
+        assert_eq!(final_settings.theme, ThemePreference::Dark);
+        assert!(final_settings.auto_yield_on_battery);
+        assert!(final_settings.instant_vacate);
+        assert_eq!(final_settings.shred_passes, 9);
+        assert!(!lock_path_for(&path).exists());
+
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn stale_lock_file_is_recovered() {
+        let root = std::env::temp_dir().join(format!(
+            "zap-settings-stale-lock-{}-{}",
+            std::process::id(),
+            rand::random::<u64>()
+        ));
+        std::fs::create_dir_all(&root).unwrap();
+        let path = root.join("settings.ini");
+        let lock_path = lock_path_for(&path);
+        std::fs::write(&lock_path, "999999\n").unwrap();
+
+        {
+            let _lock =
+                SettingsLock::acquire_with(&path, Duration::from_secs(1), Duration::ZERO).unwrap();
+            assert!(lock_path.exists());
+        }
+        assert!(!lock_path.exists());
+
+        let _ = std::fs::remove_dir_all(root);
     }
 }

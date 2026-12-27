@@ -38,6 +38,11 @@ impl ZapRootView {
         } else {
             outcome.success_fraction
         };
+        let removed = if self.app.dry_run || self.app.recycle {
+            0
+        } else {
+            self.app.removed_entries()
+        };
         let elapsed = self.app.active_elapsed().unwrap_or_default();
         let secs = elapsed.as_secs_f64();
         let speed = if secs > 0.05 && done_total > 0 {
@@ -236,7 +241,10 @@ impl ZapRootView {
                                     .font_family(theme.font_mono.clone())
                                     .text_size(px(22.))
                                     .text_color(theme.text_primary)
-                                    .child(if running {
+                                    .child(if running && fraction == 0. && removed > 0 {
+                                        // No size estimate: a count is honest, "0%" is not.
+                                        removed.to_string()
+                                    } else if running {
                                         format!("{:.0}%", fraction * 100.)
                                     } else {
                                         format!("{}/{total}", counts.done)
@@ -283,6 +291,12 @@ impl ZapRootView {
                             ))
                             .flex_wrap()
                             .gap_2()
+                            .when(removed > 0, |el| {
+                                el.child(format!(
+                                    "{}: {removed}",
+                                    self.tr("Removed inside folders", "Удалено в папках")
+                                ))
+                            })
                             .child(format!(
                                 "{}: {speed}/{}",
                                 self.tr("Speed", "Скорость"),
@@ -420,6 +434,14 @@ impl ZapRootView {
                         "icons/file.svg",
                         theme.text_muted,
                         self.tr("Pending", "В очереди"),
+                    ),
+                    ItemState::Failed(_) if item.started && !self.app.dry_run => (
+                        "icons/minus.svg",
+                        theme.danger,
+                        self.tr(
+                            "Interrupted, may be partly removed",
+                            "Прервано, часть могла удалиться",
+                        ),
                     ),
                     _ => (
                         "icons/minus.svg",
@@ -628,6 +650,18 @@ impl ZapRootView {
                 );
             }
             if failures > 0 {
+                let can_retry = self.app.has_retry_candidates();
+                if !can_retry && !self.app.dry_run {
+                    footer = footer.child(
+                        div()
+                            .text_size(px(12.))
+                            .text_color(theme.text_muted)
+                            .child(self.tr(
+                                "Folders and changed files cannot be retried here. Fix the cause and select them again.",
+                                "Папки и изменённые файлы нельзя повторить отсюда. Устраните причину и выберите их заново.",
+                            )),
+                    );
+                }
                 let mut tools = div().flex().items_center().flex_wrap().gap_1();
                 #[cfg(windows)]
                 if !self.app.dry_run
@@ -642,7 +676,7 @@ impl ZapRootView {
                         )
                         .variant(ButtonVariant::Ghost)
                         .compact(true)
-                        .disabled(self.app.checking_retry())
+                        .disabled(self.app.checking_retry() || !can_retry)
                         .on_click(cx.listener(|this, _, window, cx| {
                             if let Err(err) = this.app.retry_failed_elevated() {
                                 this.action_error = Some(err.to_string());
@@ -699,7 +733,7 @@ impl ZapRootView {
                         },
                     )
                     .equal()
-                    .disabled(self.app.checking_retry())
+                    .disabled(self.app.checking_retry() || !can_retry)
                     .on_click(cx.listener(|this, _, window, cx| {
                         this.focus.focus(window);
                         if this.app.retry_failed_in_place() {

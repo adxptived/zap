@@ -741,7 +741,8 @@ mod view {
                 self.copied_until = None;
             }
             // A stationary cursor or stale keyboard focus must not pin a result.
-            let hold = self.copied_until.is_some();
+            // An unread failure report does: nothing else would show it again.
+            let hold = self.copied_until.is_some() || self.feed.snapshot.report.is_some();
             if self.dwell.expired(
                 elapsed,
                 current.terminal() && self.displayed == Some(current),
