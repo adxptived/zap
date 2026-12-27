@@ -1,7 +1,10 @@
 //! Explorer context-menu registration (per user, `HKCU\Software\Classes`).
 //!
-//! File and folder verbs use out-of-process IDropTarget servers. No Zap DLL
-//! is required inside the shell. Windows 11 may group these under Show more options.
+//! File and folder verbs use the in-process `zap_shell.dll` (`IShellExtInit` +
+//! `IContextMenu`) handler registered on `AllFilesystemObjects`. Static
+//! registry verbs with `MultiSelectModel = Player` are capped at 100 selected
+//! items by Windows Explorer (`CRegistryVerbsContextMenu`), whereas
+//! `IContextMenu` receives the full selection (up to 4,096 items) in one call.
 //! Applying settings removes every legacy and current key first so switching
 //! modes or upgrading never leaves stale entries behind.
 //!
@@ -174,82 +177,18 @@ pub fn plan(settings: &Settings, targets: &MenuTargets) -> Vec<KeySpec> {
     let has_item_actions = menu.show_dialog || menu.show_recycle || menu.show_quick_delete;
 
     if has_item_actions {
-        let grouped = menu.layout == MenuLayout::Submenu;
-        let zap_icon = format!("{},0", quoted(&targets.zapg));
-        let decorate = |mut item: KeySpec, top_level: bool, icon: &str| {
-            if menu.icons {
-                item = item.str("Icon", icon);
-            }
-            if menu.shift_only && top_level {
-                item = item.str("Extended", "");
-            }
-            item.str("MultiSelectModel", "Player")
-        };
-        // Not "*": for a shortcut Explorer hands those verbs the target, so
-        // deleting a .lnk would delete the file it points to.
-        let surfaces = ["AllFilesystemObjects"];
-        if grouped {
-            for surface in surfaces {
-                keys.push(decorate(
-                    KeySpec::new(format!(r"{CLASSES}\{surface}\shell\zap"))
-                        .str("MUIVerb", "Zap")
-                        .str("SubCommands", ""),
-                    true,
-                    &zap_icon,
-                ));
-            }
-        }
-        for (enabled, suffix, label, exe, arg, clsid, icon) in [
-            (
-                menu.show_dialog,
-                "zap-1-dialog",
-                text.dialog,
-                &targets.zapg,
-                "dialog",
-                "{2A7821B3-9307-4DBB-9AF0-F2716E22B637}",
-                zap_icon.as_str(),
-            ),
-            (
-                menu.show_recycle,
-                "zap-2-recycle",
-                text.recycle,
-                &targets.zapw,
-                "recycle",
-                "{B677B570-29D2-4BD8-91F6-4895E54DAAB8}",
-                ICON_RECYCLE,
-            ),
-            (
-                menu.show_quick_delete,
-                "zap-3-delete",
-                text.quick,
-                &targets.zapw,
-                "delete",
-                "{8BBF7D6E-160A-4099-B3A3-9A74277386F7}",
-                ICON_PERMANENT_DELETE,
-            ),
-        ] {
-            if !enabled {
-                continue;
-            }
-            keys.push(
-                KeySpec::new(format!(r"{CLASSES}\CLSID\{clsid}\LocalServer32"))
-                    .str("", format!("{} --com-server {arg}", quoted(exe))),
-            );
-            for surface in surfaces {
-                let branch = if grouped { r"zap\shell\" } else { "" };
-                let path = format!(r"{CLASSES}\{surface}\shell\{branch}{suffix}");
-                let mut verb = decorate(
-                    KeySpec::new(path.clone()).str("MUIVerb", label),
-                    !grouped,
-                    icon,
-                );
-                if grouped && arg == "delete" && (menu.show_dialog || menu.show_recycle) {
-                    verb = verb.str("SeparatorBefore", "");
-                }
-                keys.push(verb);
-                keys.push(KeySpec::new(format!(r"{path}\DropTarget")).str("CLSID", clsid));
-            }
-        }
+        // Register zap_shell.dll on AllFilesystemObjects (not "*", which
+        // resolves .lnk shortcuts to their targets). IContextMenu receives the
+        // complete selection (up to 4,096 items) without Explorer's 100-item
+        // static-verb MultiSelectModel=Player cap.
+        let clsid_key = format!(r"{CLASSES}\CLSID\{CLSID_SHELL_EXT}");
+        keys.push(KeySpec::new(clsid_key.clone()).str("", "Zap Context Menu"));
+        keys.push(
+            KeySpec::new(format!(r"{clsid_key}\InprocServer32"))
+                .str("", targets.zap_shell.display().to_string())
+                .str("ThreadingModel", "Apartment"),
+        );
+        keys.push(KeySpec::new(format!(r"{CLASSES}\{ALL_OBJ_HANDLER}")).str("", CLSID_SHELL_EXT));
     }
 
     if menu.show_background {
@@ -413,6 +352,19 @@ pub fn apply(settings: &Settings, targets: &MenuTargets) -> std::io::Result<()> 
                 format!("Invalid menu executable: {}", exe.display()),
             ));
         }
+    }
+    if keys.iter().any(|key| key.path.ends_with(r"InprocServer32"))
+        && (!targets.zap_shell.is_absolute()
+            || targets.zap_shell.to_str().is_none()
+            || !targets.zap_shell.is_file())
+    {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            format!(
+                "Invalid shell extension DLL: {}",
+                targets.zap_shell.display()
+            ),
+        ));
     }
     replace(&keys)
 }
@@ -784,18 +736,32 @@ mod tests {
     }
 
     #[test]
-    fn plan_registers_out_of_process_verbs_without_inproc_shell_extension() {
+    fn plan_registers_shell_extension_on_all_filesystem_objects_only() {
         let keys = plan(&english(MenuSettings::default()), &targets());
-        assert!(find(&keys, &format!(r"CLSID\{CLSID_SHELL_EXT}")).is_none());
+        assert!(find(&keys, &format!(r"CLSID\{CLSID_SHELL_EXT}")).is_some());
+        let inproc = find(&keys, &format!(r"CLSID\{CLSID_SHELL_EXT}\InprocServer32")).unwrap();
+        assert_eq!(
+            value(inproc, ""),
+            Some(&RegValue::Str(r"C:\Zap\bin\zap_shell.dll".to_owned()))
+        );
+        assert_eq!(
+            value(inproc, "ThreadingModel"),
+            Some(&RegValue::Str("Apartment".to_owned()))
+        );
+        let handler = find(&keys, ALL_OBJ_HANDLER).unwrap();
+        assert_eq!(
+            value(handler, ""),
+            Some(&RegValue::Str(CLSID_SHELL_EXT.to_owned()))
+        );
         assert!(find(&keys, STAR_HANDLER).is_none());
         assert!(find(&keys, DIR_HANDLER).is_none());
-        assert!(find(&keys, r"AllFilesystemObjects\shell\zap").is_some());
+        // Static AllFilesystemObjects\shell\zap is capped at 100 items by Explorer.
+        assert!(find(&keys, r"AllFilesystemObjects\shell\zap").is_none());
         // These surfaces resolve a shortcut to its target.
         assert!(!keys.iter().any(|k| {
             k.path.starts_with(&format!(r"{CLASSES}\*\"))
                 || k.path.starts_with(&format!(r"{CLASSES}\Directory\shell\"))
         }));
-        assert!(keys.iter().any(|k| k.path.ends_with(r"LocalServer32")));
         assert!(!keys.iter().any(|k| k.path == EXPLORER_KEY));
     }
 
@@ -1098,28 +1064,11 @@ mod tests {
 
     #[test]
     fn action_icons_are_distinct_for_recycle_and_permanent_delete() {
+        assert_ne!(ICON_RECYCLE, ICON_PERMANENT_DELETE);
+        assert_ne!(ICON_RECYCLE, ICON_SWEEP);
+        assert_ne!(ICON_PERMANENT_DELETE, ICON_SWEEP);
         let keys = plan(&english(MenuSettings::default()), &targets());
-        let root = find(&keys, r"AllFilesystemObjects\shell\zap").unwrap();
-        let dialog = find(&keys, r"zap\shell\zap-1-dialog").unwrap();
-        let recycle = find(&keys, r"zap\shell\zap-2-recycle").unwrap();
-        let quick = find(&keys, r"zap\shell\zap-3-delete").unwrap();
-
-        assert_eq!(
-            value(root, "Icon"),
-            Some(&RegValue::Str(r#""C:\Zap\bin\zapg.exe",0"#.to_owned()))
-        );
-        assert_eq!(
-            value(dialog, "Icon"),
-            Some(&RegValue::Str(r#""C:\Zap\bin\zapg.exe",0"#.to_owned()))
-        );
-        assert_eq!(
-            value(recycle, "Icon"),
-            Some(&RegValue::Str(ICON_RECYCLE.to_owned()))
-        );
-        assert_eq!(
-            value(quick, "Icon"),
-            Some(&RegValue::Str(ICON_PERMANENT_DELETE.to_owned()))
-        );
+        assert!(find(&keys, ALL_OBJ_HANDLER).is_some());
     }
 
     #[test]

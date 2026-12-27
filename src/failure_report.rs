@@ -14,7 +14,7 @@ use std::{
 
 const MAGIC: &[u8; 8] = b"ZAPFAIL2";
 const MAX_PAYLOAD: usize = 16 * 1024 * 1024;
-const MAX_ENTRIES: usize = crate::batch::MAX_INPUT_PATHS;
+const MAX_ENTRIES: usize = 4096;
 const MAX_FIELD: usize = 65_536;
 // Avoid a second unbounded metadata pass on very large Explorer selections.
 const MAX_IDENTITIES: usize = MAX_ENTRIES;
@@ -1226,13 +1226,13 @@ impl Notice {
             (
                 "Не удалось проверить команду",
                 "Список или параметры не прошли проверку. Объекты не изменены.",
-                "Проверьте пути и параметры. Лимит списка: 4096 путей и 8 МиБ.",
+                "Проверьте пути и параметры. Лимит списка: 65 536 путей и 32 МиБ.",
             )
         } else {
             (
                 "Could not verify the request",
                 "The selection or arguments were invalid. No files were changed.",
-                "Check paths and options. List limit: 4096 paths and 8 MiB.",
+                "Check paths and options. List limit: 65,536 paths and 32 MiB.",
             )
         };
         Self {

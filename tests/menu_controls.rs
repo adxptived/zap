@@ -57,62 +57,22 @@ fn menu_matrix_all_512_configs_and_eight_query_conditions() {
                 let with_group = layout == "submenu" && has_selection_verbs;
                 assert_eq!(
                     keys.len(),
-                    usize::from(has_selection_verbs) * actions.len() * 3
-                        + usize::from(with_group)
-                        + usize::from(has_bg) * 2
+                    usize::from(has_selection_verbs) * 3 + usize::from(has_bg) * 2
                 );
                 assert!(key(&keys, r"*\shellex\ContextMenuHandlers\Zap").is_none());
                 assert!(key(&keys, r"Directory\shellex\ContextMenuHandlers\Zap").is_none());
+                assert!(key(&keys, r"AllFilesystemObjects\shell\zap").is_none());
                 if has_selection_verbs {
-                    for (suffix, action) in [
-                        ("1-dialog", MenuAction::Dialog),
-                        ("2-recycle", MenuAction::Recycle),
-                        ("3-delete", MenuAction::QuickDelete),
-                    ] {
-                        if !actions.contains(&action) {
-                            continue;
-                        }
-                        let (id, exe, arg) = match action {
-                            MenuAction::Dialog => {
-                                ("{2A7821B3-9307-4DBB-9AF0-F2716E22B637}", "zapg", "dialog")
-                            }
-                            MenuAction::Recycle => {
-                                ("{B677B570-29D2-4BD8-91F6-4895E54DAAB8}", "zapw", "recycle")
-                            }
-                            MenuAction::QuickDelete => {
-                                ("{8BBF7D6E-160A-4099-B3A3-9A74277386F7}", "zapw", "delete")
-                            }
-                        };
-                        let server = key(&keys, &format!(r"CLSID\{id}\LocalServer32")).unwrap();
-                        assert_eq!(
-                            value(server, ""),
-                            Some(
-                                format!(r#""C:\Запуск Zap\{exe}.exe" --com-server {arg}"#).as_str()
-                            )
-                        );
-                        let base = r"AllFilesystemObjects\shell";
-                        let name = if with_group {
-                            let parent = key(&keys, &format!(r"{base}\zap")).unwrap();
-                            assert_eq!(value(parent, "SubCommands"), Some(""));
-                            assert_eq!(value(parent, "Extended"), has(2).then_some(""));
-                            format!(r"{base}\zap\shell\zap-{suffix}")
-                        } else {
-                            format!(r"{base}\zap-{suffix}")
-                        };
-                        let verb = key(&keys, &name).unwrap();
-                        assert_eq!(
-                            value(verb, "MUIVerb"),
-                            Some(action.label(cfg.language, cfg.layout))
-                        );
-                        assert_eq!(value(verb, "MultiSelectModel"), Some("Player"));
-                        assert_eq!(value(verb, "Icon").is_some(), has(1));
-                        assert_eq!(
-                            value(verb, "Extended"),
-                            (has(2) && !with_group).then_some("")
-                        );
-                        let target = key(&keys, &format!(r"{name}\DropTarget")).unwrap();
-                        assert_eq!(value(target, "CLSID"), Some(id));
-                    }
+                    let clsid = zap::context_menu::CLSID_SHELL_EXT;
+                    let server = key(&keys, &format!(r"CLSID\{clsid}\InprocServer32")).unwrap();
+                    assert_eq!(value(server, ""), Some(r"C:\Запуск Zap\zap_shell.dll"));
+                    assert_eq!(value(server, "ThreadingModel"), Some("Apartment"));
+                    let handler = key(
+                        &keys,
+                        r"AllFilesystemObjects\shellex\ContextMenuHandlers\Zap",
+                    )
+                    .unwrap();
+                    assert_eq!(value(handler, ""), Some(clsid));
                 }
                 let bg = key(&keys, r"Directory\Background\shell\zap");
                 assert_eq!(bg.is_some(), has_bg);

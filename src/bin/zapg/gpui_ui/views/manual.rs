@@ -324,7 +324,7 @@ impl ZapRootView {
                 Issue::Denied=>self.tr("Protected path or access denied. Choose another item.","Защищённый путь или нет доступа. Выберите другой объект."),
                 Issue::Unsupported=>self.tr("Cannot verify this item. Use the system picker for links or other locations.","Не удалось проверить путь. Для ссылок и других расположений используйте системный выбор."),
                 Issue::Clipboard=>self.tr("No path text in the clipboard.","В буфере обмена нет текстового пути."),
-                Issue::QueueLimit=>self.tr("Limit: 4,096 paths or 8 MiB of path data. Remove some queue items first.","Лимит: 4096 путей или 8 МиБ текста путей. Сначала сократите очередь."),
+                Issue::QueueLimit=>self.tr("Limit: 65,536 paths or 32 MiB of path data. Remove some queue items first.","Лимит: 65 536 путей или 32 МиБ текста путей. Сначала сократите очередь."),
                 Issue::TooLong=>self.tr("The path is too long.","Слишком длинный путь."),
             },
         };

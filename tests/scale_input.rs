@@ -56,7 +56,7 @@ fn million_failure_stream() {
     let summarize = start.elapsed();
     assert_eq!(report.total, 1_000_043);
     assert_eq!((report.succeeded, report.skipped), (41, 2));
-    assert_eq!(report.entries.len(), MAX_INPUT_PATHS);
+    assert_eq!(report.entries.len(), 4096);
     assert_eq!(report.failed_count(), 1_000_000);
     assert_eq!(report.omitted_count(), 995_904);
     assert_eq!(

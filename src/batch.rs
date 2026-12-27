@@ -17,15 +17,18 @@ pub const STALE_ABANDONED_DIR_AGE: Duration = Duration::from_secs(60 * 60);
 /// These are explicit input roots, NOT descendants walked inside a folder.
 /// Count duplicates before deduplication. Windows measures UTF-16 bytes;
 /// Unix keeps the original OS bytes and therefore preserves non-UTF-8 names.
-pub const MAX_INPUT_PATHS: usize = 4096;
-pub const MAX_INPUT_BYTES: usize = 8 * 1024 * 1024;
+pub const MAX_INPUT_PATHS: usize = 65_536;
+pub const MAX_INPUT_BYTES: usize = 32 * 1024 * 1024;
 pub const MAX_PATH_BYTES: usize = 2 * 32767;
 const MAX_BATCH_FILES: usize = MAX_INPUT_PATHS;
 const MAX_ENCODED_PATH_BYTES: usize = 2 * MAX_PATH_BYTES;
 const MAX_BATCH_FILE_BYTES: u64 = (2 * MAX_INPUT_BYTES + 2 * MAX_INPUT_PATHS) as u64;
 
 fn selection_error() -> io::Error {
-    io::Error::new(io::ErrorKind::InvalidInput,"selection exceeds 4096 paths, 8 MiB, or the single path limit; split it into smaller selections")
+    io::Error::new(
+        io::ErrorKind::InvalidInput,
+        "selection exceeds 65536 paths, 32 MiB, or the single path limit; split it into smaller selections",
+    )
 }
 fn malformed() -> io::Error {
     io::Error::new(

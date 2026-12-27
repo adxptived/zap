@@ -4,12 +4,12 @@ use std::path::{Component, Path, PathBuf};
 
 /// Mirror zap::batch without linking the worker into Explorer. These limits
 /// apply to explicitly selected roots *before* deduplication, not descendants.
-pub const MAX_INPUT_PATHS: usize = 4096;
-pub const MAX_INPUT_BYTES: usize = 8 * 1024 * 1024;
+pub const MAX_INPUT_PATHS: usize = 65_536;
+pub const MAX_INPUT_BYTES: usize = 32 * 1024 * 1024;
 pub const MAX_PATH_UNITS: usize = 32_767;
 /// Allow room for offsets, ANSI multibyte input, PIDLs and HGLOBAL slack.
 /// Check GlobalSize before locking or constructing a slice in either server.
-pub const MAX_MEDIUM_BYTES: usize = 16 * 1024 * 1024;
+pub const MAX_MEDIUM_BYTES: usize = 64 * 1024 * 1024;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Rejection {

@@ -642,8 +642,9 @@ mod tests {
         packet.extend([b'y', 0, 0, 0, 0, 0]);
         assert_eq!(hdrop_entries(&packet), Err(Invalid));
 
-        // 4096 × 1024 UTF-16 code units, excluding both list delimiters.
-        let mut path = [b'a', 0].repeat(1024);
+        // MAX_INPUT_PATHS × 256 UTF-16 code units = exact MAX_INPUT_BYTES, excluding delimiters.
+        let units_per_path = selection::MAX_INPUT_BYTES / 2 / MAX_INPUT_PATHS;
+        let mut path = [b'a', 0].repeat(units_per_path);
         path.extend([0, 0]);
         let mut packet = build_hdrop(20, 1, &path.repeat(MAX_INPUT_PATHS));
         packet.extend([0, 0]);

@@ -2238,53 +2238,6 @@ impl ZapApp {
     // Built-in Journal
     // -----------------------------------------------------------------------
 
-    #[allow(dead_code)]
-    pub fn load_journal_entries(&self) -> Vec<JournalEntry> {
-        let lines = journal::read_recent(500).unwrap_or_default();
-        let needle = self.journal_search.trim().to_lowercase();
-        lines
-            .into_iter()
-            .rev()
-            .filter_map(|line| parse_journal_line(&line))
-            .filter(|entry| !self.journal_errors_only || entry.is_error)
-            .filter(|entry| {
-                needle.is_empty()
-                    || entry.path.to_lowercase().contains(&needle)
-                    || entry.action.to_lowercase().contains(&needle)
-                    || entry.outcome.to_lowercase().contains(&needle)
-                    || entry.timestamp.to_lowercase().contains(&needle)
-            })
-            .collect()
-    }
-
-    /// Returns `(total_bytes_freed, total_files_deleted)` over the last 30 days.
-    #[allow(dead_code)]
-    pub fn journal_30d_summary(&self) -> (u64, u64) {
-        let lines = journal::read_recent(5000).unwrap_or_default();
-        let cutoff = SystemTime::now()
-            .checked_sub(Duration::from_secs(30 * 86_400))
-            .unwrap_or(SystemTime::UNIX_EPOCH);
-        let mut total_bytes = 0u64;
-        let mut total_files = 0u64;
-        for line in lines {
-            let Some(entry) = parse_journal_line(&line) else {
-                continue;
-            };
-            if entry.is_error || entry.outcome != "ok" {
-                continue;
-            }
-            if let Ok(ts) = humantime::parse_rfc3339(&entry.timestamp) {
-                if ts < cutoff {
-                    continue;
-                }
-            }
-            let count = parse_batch_succeeded(&entry.path).unwrap_or(1);
-            total_files = total_files.saturating_add(count);
-            total_bytes = total_bytes.saturating_add(0);
-        }
-        (total_bytes, total_files)
-    }
-
     // -----------------------------------------------------------------------
     // Developer Artifact Sweep
     // -----------------------------------------------------------------------
@@ -2721,8 +2674,8 @@ impl DeleteItem {
 fn selection_problem(lang: Language) -> String {
     crate::i18n::pick(
         lang,
-        "Incomplete selection. Clear it and select smaller groups (4096 paths, 8 MiB).",
-        "Выбор неполный. Очистите и добавьте меньшую группу (4096 путей, 8 МиБ).",
+        "Incomplete selection. Clear it and select smaller groups (65,536 paths, 32 MiB).",
+        "Выбор неполный. Очистите и добавьте меньшую группу (65 536 путей, 32 МиБ).",
     )
     .to_owned()
 }
@@ -3034,6 +2987,39 @@ fn parse_time_spec(s: &str) -> Result<SystemTime, String> {
             "Invalid date/age '{s}': {e} (use e.g. 30d, 12h, or 2026-01-01T00:00:00Z)"
         )),
     }
+}
+
+pub fn journal_snapshot(
+    lines: Vec<String>,
+    errors_only: bool,
+    search: &str,
+) -> (u64, Vec<JournalEntry>) {
+    let cutoff = SystemTime::now()
+        .checked_sub(Duration::from_secs(30 * 86_400))
+        .unwrap_or(SystemTime::UNIX_EPOCH);
+    let mut count = 0u64;
+    let needle = search.trim().to_lowercase();
+    let mut entries = Vec::new();
+    for line in lines.into_iter().rev() {
+        let Some(entry) = parse_journal_line(&line) else {
+            continue;
+        };
+        if entry.outcome == "ok"
+            && humantime::parse_rfc3339(&entry.timestamp).is_ok_and(|ts| ts >= cutoff)
+        {
+            count = count.saturating_add(parse_batch_succeeded(&entry.path).unwrap_or(1));
+        }
+        if entries.len() < 500
+            && (!errors_only || entry.is_error)
+            && (needle.is_empty()
+                || [&entry.path, &entry.action, &entry.outcome]
+                    .iter()
+                    .any(|s| s.to_lowercase().contains(&needle)))
+        {
+            entries.push(entry);
+        }
+    }
+    (count, entries)
 }
 
 fn parse_journal_line(line: &str) -> Option<JournalEntry> {

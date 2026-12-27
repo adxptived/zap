@@ -74,9 +74,9 @@ fn main() -> std::process::ExitCode {
                 "Invalid parameters or an unreadable selection."
             },
             if ru {
-                "Проверьте параметры и выберите объекты заново. Лимит списка: 4096 путей и 8 МиБ."
+                "Проверьте параметры и выберите объекты заново. Лимит списка: 65 536 путей и 32 МиБ."
             } else {
-                "Check options and select the items again. List limit: 4096 paths and 8 MiB."
+                "Check options and select the items again. List limit: 65,536 paths and 32 MiB."
             },
         )
     };

@@ -17,6 +17,13 @@ use crate::i18n::pick;
 use zap::failure_report::Reason;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
+pub enum FolderPurpose {
+    Map,
+    Tree,
+    Projects,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
 pub enum ExtraScreen {
     Journal,
     Sweep,
@@ -140,6 +147,7 @@ pub struct ZapRootView {
     pub action_error: Option<String>,
     addition_rejected: bool,
     pub settings_tab: usize,
+    pub advanced_settings: bool,
     pub settings_scroll: ScrollHandle,
     pub result_scroll: ScrollHandle,
     pub error_page: usize,
@@ -153,6 +161,8 @@ pub struct ZapRootView {
     pub extra_screen: Option<ExtraScreen>,
     pub filters_expanded: bool,
     pub timings_expanded: bool,
+    pub(super) history: super::journal_view::History,
+    pub(super) storage: super::storage_view::Storage,
     pub journal_scroll: ScrollHandle,
     pub journal_expanded: std::collections::HashSet<usize>,
     pub sweep_scroll: ScrollHandle,
@@ -236,6 +246,7 @@ impl ZapRootView {
             action_error: None,
             addition_rejected: false,
             settings_tab: 0,
+            advanced_settings: false,
             settings_scroll: ScrollHandle::new(),
             result_scroll: ScrollHandle::new(),
             error_page: 0,
@@ -249,6 +260,8 @@ impl ZapRootView {
             extra_screen: initial_extra,
             filters_expanded: false,
             timings_expanded: false,
+            history: Default::default(),
+            storage: super::storage_view::Storage::new(initial_extra.is_some()),
             journal_scroll: ScrollHandle::new(),
             journal_expanded: std::collections::HashSet::new(),
             sweep_scroll: ScrollHandle::new(),
@@ -584,7 +597,10 @@ impl ZapRootView {
                 self.app.update_taskbar(0., &shown);
             }
         }
-        if (was_active || now_active)
+        let showing_scan = self.storage.running.is_some()
+            && !self.storage.projects
+            && self.extra_screen == Some(ExtraScreen::Sweep);
+        if (was_active || now_active || showing_scan)
             && self.last_poll_notify.elapsed() >= Duration::from_millis(33)
         {
             self.last_poll_notify = Instant::now();
@@ -644,6 +660,7 @@ impl ZapRootView {
         self.open_select = None;
         self.journal_scroll = ScrollHandle::new();
         self.extra_screen = Some(ExtraScreen::Journal);
+        self.reload_history(false, cx);
         cx.notify();
     }
 
@@ -669,6 +686,12 @@ impl ZapRootView {
         self.open_select = None;
         self.sweep_scroll = ScrollHandle::new();
         self.extra_screen = Some(ExtraScreen::Sweep);
+        if self.storage.shortcuts_stale() {
+            self.load_shortcuts(cx);
+        }
+        if self.app.sweep_busy {
+            self.storage.projects = true;
+        }
         cx.notify();
     }
 
@@ -677,7 +700,12 @@ impl ZapRootView {
         cx.notify();
     }
 
-    pub fn pick_sweep_folder(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    pub fn pick_sweep_folder(
+        &mut self,
+        purpose: FolderPurpose,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         if self.app.sweep_busy || self.app.is_running() {
             return;
         }
@@ -698,7 +726,11 @@ impl ZapRootView {
                 match result {
                     Ok(Some(paths)) => {
                         if let Some(dir) = paths.into_iter().next() {
-                            this.app.start_sweep_scan(dir);
+                            match purpose {
+                                FolderPurpose::Map => this.inspect_directory(dir, cx),
+                                FolderPurpose::Tree => this.scan_tree(vec![dir], cx),
+                                FolderPurpose::Projects => this.app.start_sweep_scan(dir),
+                            }
                         }
                     }
                     Ok(None) => return,
@@ -811,8 +843,12 @@ impl ZapRootView {
         self.open_journal(cx);
     }
 
-    fn render_top_nav(&self, theme: &Theme, cx: &mut Context<Self>) -> gpui::AnyElement {
-        let lang = self.app.lang;
+    fn render_navigation(
+        &self,
+        sidebar: bool,
+        theme: &Theme,
+        cx: &mut Context<Self>,
+    ) -> gpui::AnyElement {
         let collecting = self.app.batch_collecting.is_some();
         let active_idx = if self.extra_screen == Some(ExtraScreen::Sweep) {
             1
@@ -827,7 +863,7 @@ impl ZapRootView {
         let home_label: gpui::SharedString = if queue_count > 0 {
             format!("{} ({queue_count})", self.tr("Queue", "Очередь")).into()
         } else {
-            self.tr("Delete", "Удаление").into()
+            self.tr("Files", "Файлы").into()
         };
 
         let nav_item = |id: &'static str,
@@ -838,9 +874,8 @@ impl ZapRootView {
             let hover_bg = theme.bg_hover;
             div()
                 .id(id)
-                .flex_1()
-                .h(px(32.))
-                .px_2()
+                .when(sidebar, |el| el.w_full().h(px(42.)).px_3())
+                .when(!sidebar, |el| el.flex_1().h(px(34.)).justify_center())
                 .rounded(px(8.))
                 .border_1()
                 .border_color(if active {
@@ -855,9 +890,8 @@ impl ZapRootView {
                 })
                 .flex()
                 .items_center()
-                .justify_center()
-                .gap(px(6.))
-                .text_size(px(12.5))
+                .gap(px(if sidebar { 11. } else { 6. }))
+                .text_size(px(if sidebar { 14. } else { 12.5 }))
                 .font_weight(if active {
                     gpui::FontWeight::SEMIBOLD
                 } else {
@@ -873,85 +907,78 @@ impl ZapRootView {
                         .hover(move |s| if active { s } else { s.bg(hover_bg) })
                 })
                 .when(disabled, |el| el.opacity(0.45))
-                .child(gpui::svg().path(icon).size(px(14.)).text_color(if active {
-                    theme.accent_bg
+                .child(gpui::svg().path(icon).size(px(17.)).text_color(if active {
+                    theme.text_primary
                 } else {
                     theme.text_secondary
                 }))
-                .child(label)
+                .child(div().min_w_0().truncate().child(label))
         };
 
         div()
             .flex_none()
-            .w_full()
-            .px_6()
-            .pt_1()
-            .pb_2()
-            .border_b_1()
-            .border_color(theme.border_subtle)
-            .child(
-                div()
-                    .w_full()
-                    .p(px(3.))
-                    .rounded(px(11.))
-                    .bg(theme.bg_surface)
-                    .border_1()
+            .flex()
+            .when(sidebar, |el| {
+                el.flex_col()
+                    .w(px(178.))
+                    .p_3()
+                    .gap_1()
+                    .border_r_1()
                     .border_color(theme.border_subtle)
-                    .flex()
-                    .items_center()
-                    .gap(px(3.))
-                    .child(
-                        nav_item(
-                            "nav-home",
-                            "icons/zap.svg",
-                            home_label,
-                            active_idx == 0,
-                            false,
-                        )
-                        .on_click(cx.listener(|this, _, window, cx| {
-                            this.nav_to_home(window, cx);
-                        })),
-                    )
-                    .child(
-                        nav_item(
-                            "nav-sweep",
-                            "icons/folder.svg",
-                            crate::i18n::nav_sweep(lang).into(),
-                            active_idx == 1,
-                            collecting,
-                        )
-                        .when(!collecting, |el| {
-                            el.on_click(cx.listener(|this, _, window, cx| {
-                                this.nav_to_sweep(window, cx);
-                            }))
-                        }),
-                    )
-                    .child(
-                        nav_item(
-                            "nav-journal",
-                            "icons/report.svg",
-                            crate::i18n::nav_journal(lang).into(),
-                            active_idx == 2,
-                            collecting,
-                        )
-                        .when(!collecting, |el| {
-                            el.on_click(cx.listener(|this, _, window, cx| {
-                                this.nav_to_journal(window, cx);
-                            }))
-                        }),
-                    )
-                    .child(
-                        nav_item(
-                            "nav-settings",
-                            "icons/settings.svg",
-                            self.tr("Settings", "Настройки").into(),
-                            active_idx == 3,
-                            false,
-                        )
-                        .on_click(cx.listener(|this, _, window, cx| {
-                            this.show_settings(window, cx);
-                        })),
-                    ),
+            })
+            .when(!sidebar, |el| el.w_full().px_4().pb_2().gap_1())
+            .child(
+                nav_item(
+                    "nav-home",
+                    "icons/folder.svg",
+                    home_label,
+                    active_idx == 0,
+                    false,
+                )
+                .on_click(cx.listener(|this, _, window, cx| {
+                    this.nav_to_home(window, cx);
+                })),
+            )
+            .child(
+                nav_item(
+                    "nav-sweep",
+                    "icons/broom.svg",
+                    crate::i18n::nav_sweep(self.app.lang).into(),
+                    active_idx == 1,
+                    collecting,
+                )
+                .when(!collecting, |el| {
+                    el.on_click(cx.listener(|this, _, window, cx| {
+                        this.nav_to_sweep(window, cx);
+                    }))
+                }),
+            )
+            .child(
+                nav_item(
+                    "nav-journal",
+                    "icons/history.svg",
+                    crate::i18n::nav_journal(self.app.lang).into(),
+                    active_idx == 2,
+                    collecting,
+                )
+                .when(!collecting, |el| {
+                    el.on_click(cx.listener(|this, _, window, cx| {
+                        this.nav_to_journal(window, cx);
+                    }))
+                }),
+            )
+            .when(sidebar, |el| el.child(div().flex_1()))
+            .child(
+                nav_item(
+                    "nav-settings",
+                    "icons/settings.svg",
+                    self.tr("Settings", "Настройки").into(),
+                    active_idx == 3,
+                    false,
+                )
+                .on_click(cx.listener(|this, _, window, cx| {
+                    this.show_settings(window, cx);
+                })),
             )
             .into_any_element()
     }
@@ -994,6 +1021,7 @@ impl ZapRootView {
     }
 
     fn turn_page(&mut self, down: bool, cx: &mut Context<Self>) {
+        let cleanup_scroll;
         let handle = if self.manual.open || self.path_detail.is_some() {
             &self.path_scroll
         } else if self.choose_mode {
@@ -1003,7 +1031,10 @@ impl ZapRootView {
         } else if let Some(extra) = self.extra_screen {
             match extra {
                 ExtraScreen::Journal => &self.journal_scroll,
-                ExtraScreen::Sweep => &self.sweep_scroll,
+                ExtraScreen::Sweep => {
+                    cleanup_scroll = self.storage.scroll_handle(&self.sweep_scroll);
+                    &cleanup_scroll
+                }
             }
         } else {
             match self.current_screen() {
@@ -1450,7 +1481,7 @@ impl Render for ZapRootView {
             };
             let message = self.app.selection_error.clone().unwrap_or_else(|| self.tr(
                 "Choose fewer or shorter paths (up to 4,096 paths and 8 MiB in total). Check for invalid names. Your queue has not changed.",
-                "Проверьте имена и длину путей. Лимит очереди: 4096 путей, до 8 МиБ суммарно. Прежний список не изменён."
+                "Проверьте имена и длину путей. Лимит очереди: 65 536 путей, до 32 МиБ суммарно. Прежний список не изменён."
             ).to_owned());
             div()
                 .id("blocked-selection")
@@ -1666,7 +1697,7 @@ impl Render for ZapRootView {
         } else if let Some(extra) = self.extra_screen {
             match extra {
                 ExtraScreen::Journal => self.render_journal(&theme, cx).into_any_element(),
-                ExtraScreen::Sweep => self.render_sweep(&theme, cx).into_any_element(),
+                ExtraScreen::Sweep => self.render_cleanup(&theme, cx),
             }
         } else {
             match screen {
@@ -1678,6 +1709,14 @@ impl Render for ZapRootView {
             }
         };
 
+        let sidebar = window.viewport_size().width >= px(740.);
+        let show_nav = !overlay
+            && !self.app.is_running()
+            && !self.app.report_locked()
+            && matches!(
+                screen,
+                AppScreen::Idle | AppScreen::Queue | AppScreen::Settings
+            );
         div()
             .id("zap-root")
             .key_context("ZapRoot")
@@ -1740,96 +1779,115 @@ impl Render for ZapRootView {
                 }
             }))
             .child(render_titlebar(&theme))
-            .when(
-                !overlay
-                    && !self.app.is_running()
-                    && !self.app.report_locked()
-                    && !matches!(
-                        screen,
-                        AppScreen::Processing | AppScreen::Done | AppScreen::WorkerReport
-                    ),
-                |el| el.child(self.render_top_nav(&theme, cx)),
-            )
-            .when(!overlay && self.notice.is_some(), |el| {
-                el.child(
-                    div()
-                        .mx_4()
-                        .mt_2()
-                        .px_3()
-                        .py_2()
-                        .rounded(px(14.))
-                        .bg(theme.bg_surface)
-                        .flex()
-                        .items_center()
-                        .justify_between()
-                        .gap_2()
-                        .child(
-                            div()
-                                .text_size(px(12.))
-                                .text_color(theme.success)
-                                .child(self.notice.clone().unwrap_or_default()),
-                        )
-                        .child(
-                            Button::new("dismiss-notice", self.tr("Dismiss", "Закрыть"))
-                                .compact(true)
-                                .variant(ButtonVariant::Ghost)
-                                .on_click(cx.listener(|this, _, window, cx| {
-                                    this.notice = None;
-                                    this.focus.focus(window);
-                                    cx.notify();
-                                })),
-                        ),
-                )
-            })
-            .when(!overlay && self.action_error.is_some(), |el| {
-                let message = self.action_error.clone().unwrap_or_default();
-                el.child(
-                    div()
-                        .id("action-error-banner")
-                        .mx_3()
-                        .mt_2()
-                        .p_2()
-                        .rounded(theme.radius_sm)
-                        .bg(theme.danger.opacity(0.12))
-                        .border_1()
-                        .border_color(theme.danger.opacity(0.35))
-                        .flex()
-                        .items_center()
-                        .justify_between()
-                        .gap_2()
-                        .child(
-                            div()
-                                .flex_1()
-                                .min_w_0()
-                                .id("action-error-scroll")
-                                .max_h(px(64.))
-                                .overflow_y_scroll()
-                                .text_size(px(12.))
-                                .text_color(theme.danger)
-                                .child(full_path_display(&message)),
-                        )
-                        .child(
-                            Button::new("dismiss-action-error", self.tr("Dismiss", "Закрыть"))
-                                .variant(ButtonVariant::Ghost)
-                                .compact(true)
-                                .on_click(cx.listener(|this, _, window, cx| {
-                                    this.focus.focus(window);
-                                    this.action_error = None;
-                                    cx.notify();
-                                })),
-                        ),
-                )
-            })
             .child(
                 div()
-                    .id("zap-body")
-                    .track_focus(&self.focus)
-                    .key_context(key_ctx)
+                    .flex()
                     .flex_1()
                     .min_h_0()
-                    .flex()
-                    .flex_col()
-                    .child(content),
+                    .w_full()
+                    .when(!sidebar, |el| el.flex_col())
+                    .when(show_nav, |el| {
+                        el.child(self.render_navigation(sidebar, &theme, cx))
+                    })
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .flex_1()
+                            .min_h_0()
+                            .min_w_0()
+                            .when(!overlay && self.notice.is_some(), |el| {
+                                el.child(
+                                    div()
+                                        .mx_4()
+                                        .mt_2()
+                                        .px_3()
+                                        .py_2()
+                                        .rounded(px(14.))
+                                        .bg(theme.bg_surface)
+                                        .flex()
+                                        .items_center()
+                                        .justify_between()
+                                        .gap_2()
+                                        .child(
+                                            div()
+                                                .text_size(px(12.))
+                                                .text_color(theme.success)
+                                                .child(self.notice.clone().unwrap_or_default()),
+                                        )
+                                        .child(
+                                            Button::new(
+                                                "dismiss-notice",
+                                                self.tr("Dismiss", "Закрыть"),
+                                            )
+                                            .compact(true)
+                                            .variant(ButtonVariant::Ghost)
+                                            .on_click(
+                                                cx.listener(|this, _, window, cx| {
+                                                    this.notice = None;
+                                                    this.focus.focus(window);
+                                                    cx.notify();
+                                                }),
+                                            ),
+                                        ),
+                                )
+                            })
+                            .when(!overlay && self.action_error.is_some(), |el| {
+                                let message = self.action_error.clone().unwrap_or_default();
+                                el.child(
+                                    div()
+                                        .id("action-error-banner")
+                                        .mx_3()
+                                        .mt_2()
+                                        .p_2()
+                                        .rounded(theme.radius_sm)
+                                        .bg(theme.danger.opacity(0.12))
+                                        .border_1()
+                                        .border_color(theme.danger.opacity(0.35))
+                                        .flex()
+                                        .items_center()
+                                        .justify_between()
+                                        .gap_2()
+                                        .child(
+                                            div()
+                                                .flex_1()
+                                                .min_w_0()
+                                                .id("action-error-scroll")
+                                                .max_h(px(64.))
+                                                .overflow_y_scroll()
+                                                .text_size(px(12.))
+                                                .text_color(theme.danger)
+                                                .child(full_path_display(&message)),
+                                        )
+                                        .child(
+                                            Button::new(
+                                                "dismiss-action-error",
+                                                self.tr("Dismiss", "Закрыть"),
+                                            )
+                                            .variant(ButtonVariant::Ghost)
+                                            .compact(true)
+                                            .on_click(
+                                                cx.listener(|this, _, window, cx| {
+                                                    this.focus.focus(window);
+                                                    this.action_error = None;
+                                                    cx.notify();
+                                                }),
+                                            ),
+                                        ),
+                                )
+                            })
+                            .child(
+                                div()
+                                    .id("zap-body")
+                                    .track_focus(&self.focus)
+                                    .key_context(key_ctx)
+                                    .flex_1()
+                                    .min_h_0()
+                                    .flex()
+                                    .flex_col()
+                                    .child(content),
+                            ),
+                    ),
             )
     }
 }
