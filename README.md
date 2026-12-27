@@ -131,10 +131,18 @@ With `--json`, exit codes are deterministic: `0` success, `1` failure, `2` inval
 
 ## Windows Explorer & GPUI App
 
-> **Zap Next · local GPUI candidate, not an upstream installer.**  
-> Build these sources. Old published screenshots and installers do not represent this candidate. Read [Windows verification and fixture instructions](docs/VERIFY_RU.md) before trying it with any files. Every Zap-owned window on Windows uses GPUI, including worker status, startup errors, and structured failure reports.
+<p align="center">
+  <img src="assets/screenshots/gpui-main.png" width="49%" alt="Zap Home" />
+  <img src="assets/screenshots/gpui-map.png" width="49%" alt="Zap Space Map" />
+</p>
+<p align="center">
+  <img src="assets/screenshots/gpui-tree.png" width="49%" alt="Zap Disk Tree" />
+  <img src="assets/screenshots/gpui-settings.png" width="49%" alt="Zap Settings" />
+</p>
 
-Right-click files or folders in Explorer and open **Zap**:
+Every Zap-owned window on Windows uses GPUI — including the main app, Cleanup tools (Shortcuts, Space Map, Disk Tree, Build Files), History, Settings, floating worker status HUD, and structured failure reports.
+
+Right-click files or folders in Explorer and open **Zap** (powered by `zap_shell.dll`, supporting up to **65,536** selected items in a single invocation):
 
 | Menu item | What happens |
 | --- | --- |
@@ -148,7 +156,7 @@ Right-clicking empty space inside a folder offers **Zap: Delete open folder…**
 
 - **Structured reports:** Failed roots are grouped by cause with full paths, copy-report actions, and Lock Inspector details for locked files. Zap never kills other apps; where a Windows handle is already open, a short cancel-aware wait retries on that same handle.
 - **Honest retries:** Successful and cancelled items are excluded from retries; only unchanged, independently verified regular files can return to a review queue.
-- **Large queues:** Folders stream through bounded batches. Explicit input lists have a hard limit of 4,096 roots and 8 MiB of native path data; oversized selections are rejected rather than partially executed. On a busy PC, start with `--impact low`.
+- **Large queues:** Folders stream through bounded batches. Explicit input lists support up to **65,536 roots and 32 MiB** of native path data; oversized selections are rejected rather than partially executed. On a busy PC, start with `--impact low`.
 - **Keyboard shortcuts:** `Ctrl+O` (files), `Ctrl+Shift+O` (folders), `Ctrl+L` (path), `Ctrl+P` (preview). Plain `Enter` on the queue is never a destructive shortcut.
 
 ### Settings
