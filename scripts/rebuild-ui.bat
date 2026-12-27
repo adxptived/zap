@@ -1,6 +1,6 @@
 @echo off
 setlocal
-pushd "%~dp0" >nul
+pushd "%~dp0.." >nul
 
 :menu
 cls

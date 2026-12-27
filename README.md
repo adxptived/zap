@@ -185,10 +185,10 @@ Requirements: Rust stable (MSRV 1.89+) x64 MSVC, C++ build tools, Windows SDK (i
 ```shell
 cargo build --locked --workspace --release            # release binaries in target\release
 cargo build --locked --profile release-optimized      # fat LTO optimized binaries
-rebuild.bat                                           # optimized build + installer & portable ZIP
+scripts\rebuild.bat                                   # optimized build + installer & portable ZIP
 ```
 
-`rebuild.ps1 -Full` produces `dist/output/Zap-Setup.exe`, `dist/output/Zap-Portable.zip`, and `SHA256SUMS`. To repackage already staged binaries in `bin`, run `.\rebuild.ps1 -Installer`. Set `ZAP_SIGN_CERT_THUMBPRINT` to sign binaries and the installer.
+`scripts\rebuild.ps1 -Full` produces `dist/output/Zap-Setup.exe`, `dist/output/Zap-Portable.zip`, and `SHA256SUMS`. To repackage already staged binaries in `bin`, run `.\scripts\rebuild.ps1 -Installer`. Set `ZAP_SIGN_CERT_THUMBPRINT` to sign binaries and the installer.
 
 Before submitting changes:
 
@@ -198,7 +198,7 @@ cargo clippy --locked --workspace --all-targets -- -D warnings
 cargo test --locked --workspace -- --test-threads=1
 ```
 
-Contributing guide: [CONTRIBUTING.md](CONTRIBUTING.md) · Security policy: [SECURITY.md](SECURITY.md) · Changelog: [CHANGELOG.md](CHANGELOG.md).
+Contributing guide: [CONTRIBUTING.md](.github/CONTRIBUTING.md) · Security policy: [SECURITY.md](.github/SECURITY.md) · Changelog: [CHANGELOG.md](CHANGELOG.md).
 
 ## License
 

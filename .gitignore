@@ -1,8 +1,8 @@
 # Keep repository guidance tracked.
 !/.gitignore
-!/CONTRIBUTING.md
-!/SECURITY.md
 !/.github/
+!/.github/CONTRIBUTING.md
+!/.github/SECURITY.md
 !/.github/commit-convention.md
 !/.github/changelog-convention.md
 

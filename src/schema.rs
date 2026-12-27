@@ -5,8 +5,8 @@
 use serde_json::{json, Value};
 use std::path::{Path, PathBuf};
 
-/// Embedded AI-agent skill guide (`SKILL.md`).
-pub const SKILL_MD: &str = include_str!("../SKILL.md");
+/// Embedded AI-agent skill guide (`docs/SKILL.md`).
+pub const SKILL_MD: &str = include_str!("../docs/SKILL.md");
 
 const FNV1A_OFFSET_BASIS: u64 = 0xcbf2_9ce4_8422_2325;
 const FNV1A_PRIME: u64 = 0x0000_0100_0000_01b3;

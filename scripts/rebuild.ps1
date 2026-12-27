@@ -12,7 +12,7 @@ param(
 
 $ErrorActionPreference = "Stop"
 
-$Root = Split-Path -Parent $MyInvocation.MyCommand.Path
+$Root = Split-Path -Parent (Split-Path -Parent $MyInvocation.MyCommand.Path)
 $BinDir = Join-Path $Root "bin"
 $DistDir = Join-Path $Root "dist"
 $BuildDir = if ($env:ZAP_BUILD_DIR) { $env:ZAP_BUILD_DIR } else { Join-Path $Root "build" }

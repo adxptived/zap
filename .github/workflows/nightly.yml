@@ -53,7 +53,7 @@ jobs:
       - name: Build optimized installer & portable archive
         if: steps.check.outputs.should_build == 'true'
         shell: powershell
-        run: .\rebuild.ps1 -Full
+        run: .\scripts\rebuild.ps1 -Full
       - name: Run stability & safety stress suite
         if: steps.check.outputs.should_build == 'true'
         shell: powershell

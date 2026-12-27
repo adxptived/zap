@@ -20,7 +20,7 @@ cargo test --workspace -- --test-threads=1
 For packaging changes, also run:
 
 ```text
-powershell -NoProfile -ExecutionPolicy Bypass -File .\rebuild.ps1 -Full
+powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\rebuild.ps1 -Full
 ```
 
 The release build must produce both `dist/output/Zap-Setup.exe` and `dist/output/Zap-Portable.zip`.

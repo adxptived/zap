@@ -49,7 +49,7 @@ jobs:
       - uses: Swatinem/rust-cache@v2
       - name: Build optimized installer & portable archive
         shell: powershell
-        run: .\rebuild.ps1 -Full
+        run: .\scripts\rebuild.ps1 -Full
       - name: Run stability & safety stress suite
         shell: powershell
         run: .\benchmarks\stability_check.ps1 -ZapExe .\bin\zap.exe
