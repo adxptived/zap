@@ -4,7 +4,6 @@ use gpui::{
     div, prelude::*, px, svg, App, ClickEvent, ElementId, IntoElement, SharedString, Window,
 };
 
-use crate::gpui_ui::controls::palette::LAVENDER;
 use crate::gpui_ui::theme::Theme;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -25,6 +24,7 @@ pub struct Button {
     variant: ButtonVariant,
     disabled: bool,
     compact: bool,
+    large: bool,
     keyboard: bool,
     equal: bool,
     on_click: Option<ClickHandler>,
@@ -39,6 +39,7 @@ impl Button {
             variant: ButtonVariant::Secondary,
             disabled: false,
             compact: false,
+            large: false,
             keyboard: true,
             equal: false,
             on_click: None,
@@ -62,6 +63,11 @@ impl Button {
 
     pub fn compact(mut self, compact: bool) -> Self {
         self.compact = compact;
+        self
+    }
+
+    pub fn large(mut self) -> Self {
+        self.large = true;
         self
     }
 
@@ -94,14 +100,12 @@ impl RenderOnce for Button {
             ButtonVariant::Ghost => (gpui::transparent_black(), theme.text_secondary),
             ButtonVariant::Danger => (theme.danger_soft, theme.danger),
         };
-        let fill: gpui::Background = if self.variant == ButtonVariant::Primary {
-            gpui::linear_gradient(
-                180.,
-                gpui::linear_color_stop(gpui::rgb(LAVENDER[0]), 0.),
-                gpui::linear_color_stop(gpui::rgb(LAVENDER[1]), 1.),
-            )
+        let (height, padding, font, icon, radius) = if self.large {
+            (44., 21., 14., 18., 12.)
+        } else if self.compact {
+            (30., 11., 12., 14., 7.)
         } else {
-            bg.into()
+            (36., 16., 13., 16., 9.)
         };
 
         let mut el = div()
@@ -110,31 +114,37 @@ impl RenderOnce for Button {
             .flex_none()
             .items_center()
             .justify_center()
-            .gap(px(7.))
-            .rounded(px(if self.compact { 7. } else { 9. }))
+            .gap(px(if self.compact { 5. } else { 7. }))
+            .rounded(px(radius))
             .border_1()
             .border_color(match self.variant {
-                ButtonVariant::Primary => gpui::rgba(0xFFFFFF40).into(),
+                ButtonVariant::Primary => gpui::transparent_black(),
                 ButtonVariant::Secondary => theme.border_subtle,
                 ButtonVariant::Danger => theme.danger.opacity(0.35),
                 ButtonVariant::Ghost => gpui::transparent_black(),
             })
-            .bg(fill)
+            .bg(bg)
             .text_color(fg)
-            .text_size(px(if self.compact { 12. } else { 13. }))
+            .text_size(px(font))
             .font_weight(gpui::FontWeight::SEMIBOLD)
-            .h(px(if self.compact { 30. } else { 36. }))
-            .px(px(if self.compact { 11. } else { 16. }));
+            .h(px(height))
+            .px(px(padding));
         if self.equal {
             el = el.flex_1().min_w_0();
         }
 
         if let Some(icon_path) = self.icon {
-            el = el.child(svg().path(icon_path).size(px(14.)).text_color(fg));
+            el = el.child(
+                svg()
+                    .flex_none()
+                    .path(icon_path)
+                    .size(px(icon))
+                    .text_color(fg),
+            );
         }
 
         if !self.label.is_empty() {
-            el = el.child(self.label);
+            el = el.child(div().min_w_0().truncate().child(self.label));
         }
 
         if self.disabled {

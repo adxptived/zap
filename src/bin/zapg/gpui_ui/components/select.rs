@@ -73,10 +73,15 @@ impl RenderOnce for Select {
         let radius_md = theme.radius_md;
 
         let focus_color = theme.success;
-        let mut root = div().relative().child(
+        // Anchor at the trigger's right midpoint. Symmetric clearance keeps the
+        // trigger visible when GPUI flips the popup above it near the bottom.
+        const HEIGHT: f32 = 32.;
+        const WIDTH: f32 = 176.;
+        let mut root = div().relative().flex_none().child(
             div()
                 .id(self.id)
-                .min_w(px(148.))
+                .min_w(px(WIDTH))
+                .h(px(HEIGHT))
                 .px(px(10.))
                 .py(px(5.))
                 .rounded(radius_sm)
@@ -120,8 +125,7 @@ impl RenderOnce for Select {
                 // Deferred popup controls must never activate a row or settings
                 // toggle underneath the menu, including in virtualized lists.
                 .occlude()
-                .mt(px(4.))
-                .min_w(px(164.))
+                .min_w(px(WIDTH))
                 .p(px(4.))
                 .rounded(radius_md)
                 .bg(bg_surface)
@@ -181,10 +185,16 @@ impl RenderOnce for Select {
 
             root = root.child(
                 deferred(
-                    anchored()
-                        .anchor(Corner::TopRight)
-                        .snap_to_window()
-                        .child(menu),
+                    div()
+                        .absolute()
+                        .right_0()
+                        .top(px(HEIGHT / 2.))
+                        .size_0()
+                        .child(
+                            anchored()
+                                .anchor(Corner::TopRight)
+                                .child(div().py(px(HEIGHT / 2. + 4.)).child(menu)),
+                        ),
                 )
                 .with_priority(1),
             );

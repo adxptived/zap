@@ -896,9 +896,13 @@ mod view {
                     t.text_primary,
                     t.bg_surface,
                 ),
-                Target::Action if phase.terminal() => {
-                    ("hud-action", None, "Esc", t.accent_fg, t.accent_bg)
-                }
+                Target::Action if phase.terminal() => (
+                    "hud-action",
+                    Some("icons/check.svg"),
+                    "Esc",
+                    t.accent_fg,
+                    t.accent_bg,
+                ),
                 Target::Action if !enabled => {
                     ("hud-action", None, "", t.text_secondary, t.bg_active)
                 }
@@ -1037,6 +1041,18 @@ mod view {
                 } else {
                     t.success
                 };
+                let strip_icon = match current {
+                    Phase::Complete => "icons/check.svg",
+                    Phase::Error | Phase::Incomplete => "icons/alert-triangle.svg",
+                    Phase::Cancelled => "icons/x.svg",
+                    Phase::PauseRequested => "icons/pause.svg",
+                    _ => match s.mode {
+                        StatusMode::Recycle => "icons/trash.svg",
+                        StatusMode::Shred => "icons/flame.svg",
+                        StatusMode::Preview => "icons/eye.svg",
+                        StatusMode::Delete => "icons/zap.svg",
+                    },
+                };
                 return div()
                     .id("hud-strip")
                     .size_full()
@@ -1044,6 +1060,9 @@ mod view {
                     .items_center()
                     .px(px(8.))
                     .gap(px(6.))
+                    .rounded(px(8.))
+                    .border_1()
+                    .border_color(t.border_subtle)
                     .font_family(t.font_sans)
                     .text_size(px(12.))
                     .text_color(t.text_primary)
@@ -1059,7 +1078,7 @@ mod view {
                             this.toggle_dock(window, cx);
                         }
                     }))
-                    .child(svg().path("icons/zap.svg").size(px(16.)).text_color(tone))
+                    .child(svg().path(strip_icon).size(px(15.)).text_color(tone))
                     .child(
                         div()
                             .flex_1()
@@ -1088,6 +1107,20 @@ mod view {
                 .text_size(px(13.))
                 .text_color(t.text_secondary)
                 .child(elapsed);
+            let (badge_icon, badge_fg, badge_bg) = match current {
+                Phase::Complete => ("icons/check.svg", t.success, t.success_soft),
+                Phase::Error | Phase::Incomplete => {
+                    ("icons/alert-triangle.svg", t.danger, t.danger_soft)
+                }
+                Phase::Cancelled => ("icons/x.svg", t.text_secondary, t.bg_active),
+                Phase::PauseRequested => ("icons/pause.svg", t.text_secondary, t.bg_active),
+                _ => match s.mode {
+                    StatusMode::Recycle => ("icons/trash.svg", t.success, t.success_soft),
+                    StatusMode::Shred => ("icons/flame.svg", t.danger, t.danger_soft),
+                    StatusMode::Preview => ("icons/eye.svg", t.text_primary, t.bg_active),
+                    StatusMode::Delete => ("icons/zap.svg", t.success, t.success_soft),
+                },
+            };
             let mut heading = div()
                 .w_full()
                 .flex()
@@ -1095,24 +1128,29 @@ mod view {
                 .h(px(24.))
                 .gap(px(8.))
                 .child(
-                    svg()
-                        .path("icons/zap.svg")
-                        .size(px(18.))
-                        .text_color(t.success),
+                    div()
+                        .size(px(22.))
+                        .flex_none()
+                        .rounded(px(6.))
+                        .bg(badge_bg)
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .child(svg().path(badge_icon).size(px(14.)).text_color(badge_fg)),
                 )
                 .child(
                     div()
                         .font_weight(FontWeight::BOLD)
-                        .text_size(px(15.))
+                        .text_size(px(14.5))
                         .child("Zap"),
                 )
-                .child(div().mx(px(3.)).w(px(1.)).h(px(15.)).bg(t.border_strong))
+                .child(div().mx(px(2.)).w(px(1.)).h(px(14.)).bg(t.border_strong))
                 .child(
                     div()
                         .flex_1()
                         .min_w_0()
                         .truncate()
-                        .text_size(px(14.))
+                        .text_size(px(13.5))
                         .font_weight(FontWeight::SEMIBOLD)
                         .child(caption),
                 );
@@ -1203,10 +1241,10 @@ mod view {
             let (done, failed) = segments(s, current);
             let mut track = div()
                 .w_full()
-                .h(px(3.))
+                .h(px(6.))
                 .flex()
                 .overflow_hidden()
-                .rounded(px(3.))
+                .rounded_full()
                 .bg(t.bg_active);
             if done > 0. {
                 let color = if matches!(current, Phase::StopRequested | Phase::PauseRequested) {
@@ -1264,15 +1302,38 @@ mod view {
             };
             let summary = div()
                 .w_full()
-                .truncate()
-                .text_size(px(12.))
-                .line_height(px(18.))
-                .text_color(if text.target_is_error {
-                    t.danger
-                } else {
-                    t.text_secondary
-                })
-                .child(line);
+                .flex()
+                .items_center()
+                .gap(px(6.))
+                .child(
+                    svg()
+                        .path(if text.target_is_error {
+                            "icons/alert-triangle.svg"
+                        } else {
+                            "icons/folder.svg"
+                        })
+                        .size(px(13.))
+                        .flex_none()
+                        .text_color(if text.target_is_error {
+                            t.danger
+                        } else {
+                            t.text_muted
+                        }),
+                )
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .truncate()
+                        .text_size(px(12.))
+                        .line_height(px(18.))
+                        .text_color(if text.target_is_error {
+                            t.danger
+                        } else {
+                            t.text_secondary
+                        })
+                        .child(line),
+                );
             let copy = if self.copied_until.is_some() {
                 self.tr("Copied", "Скопировано")
             } else if compact {
@@ -1288,22 +1349,52 @@ mod view {
                 .gap_2()
                 .child(self.button(Target::Copy, copy, compact, cx));
             if s.report.is_some() {
+                let hover = t.bg_hover;
                 actions = actions.child(
                     div()
                         .id("hud-report")
                         .cursor_pointer()
-                        .text_size(px(13.))
+                        .px(px(8.))
+                        .h(px(26.))
+                        .rounded(t.radius_sm)
+                        .bg(t.bg_active)
+                        .hover(move |s| s.bg(hover))
+                        .flex()
+                        .items_center()
+                        .gap(px(5.))
+                        .text_size(px(12.5))
+                        .font_weight(FontWeight::MEDIUM)
                         .text_color(t.text_primary)
-                        .child(self.tr("Report ›", "Отчёт ›"))
+                        .child(
+                            svg()
+                                .path("icons/report.svg")
+                                .size(px(13.))
+                                .text_color(t.text_primary),
+                        )
+                        .child(self.tr("Report", "Отчёт"))
                         .on_click(cx.listener(|this, _, w, cx| this.open_report(w, cx))),
                 );
             } else if self.expanded {
+                let hover = t.bg_hover;
                 actions = actions.child(
                     div()
                         .id("collapse")
                         .cursor_pointer()
+                        .px(px(8.))
+                        .h(px(26.))
+                        .rounded(t.radius_sm)
+                        .hover(move |s| s.bg(hover))
+                        .flex()
+                        .items_center()
+                        .gap(px(4.))
                         .text_size(px(12.))
                         .text_color(t.text_secondary)
+                        .child(
+                            svg()
+                                .path("icons/chevron-down.svg")
+                                .size(px(13.))
+                                .text_color(t.text_secondary),
+                        )
                         .child(self.tr("Collapse", "Свернуть"))
                         .on_click(cx.listener(|this, _, w, cx| this.toggle_dock(w, cx))),
                 );
@@ -1319,13 +1410,14 @@ mod view {
                 .flex()
                 .flex_col()
                 .justify_between()
+                .rounded(px(10.))
                 .bg(t.bg_surface)
                 .border_1()
-                .border_color(t.border_subtle)
+                .border_color(t.border_strong)
                 .font_family(t.font_sans)
                 .text_color(t.text_primary)
-                .px(px(if compact { 12. } else { 20. }))
-                .py(px(6.))
+                .px(px(if compact { 14. } else { 18. }))
+                .py(px(8.))
                 .child(heading)
                 .child(metrics)
                 .child(track)

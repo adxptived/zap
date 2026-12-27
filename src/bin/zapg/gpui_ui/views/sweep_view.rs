@@ -113,6 +113,11 @@ impl ZapRootView {
                                     self.tr("Select all", "Выбрать все")
                                 },
                             )
+                            .icon(if all_selected {
+                                "icons/x.svg"
+                            } else {
+                                "icons/check.svg"
+                            })
                             .compact(true)
                             .variant(ButtonVariant::Ghost)
                             .on_click(cx.listener(
@@ -345,11 +350,18 @@ impl ZapRootView {
                                 .variant(ButtonVariant::Ghost)
                                 .disabled(busy)
                                 .on_click(cx.listener(
-                                    |this, _, window, cx| this.pick_sweep_folder(window, cx),
+                                    |this, _, window, cx| {
+                                        this.pick_sweep_folder(
+                                            super::root::FolderPurpose::Projects,
+                                            window,
+                                            cx,
+                                        )
+                                    },
                                 )),
                             )
                             .child(
                                 Button::new("sweep-scan", i18n::sweep_scan(lang))
+                                    .icon("icons/search.svg")
                                     .compact(true)
                                     .disabled(busy)
                                     .on_click(cx.listener(|this, _, _, cx| {

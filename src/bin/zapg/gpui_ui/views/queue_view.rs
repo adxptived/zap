@@ -175,6 +175,7 @@ impl ZapRootView {
                     )
                     .child(
                         Button::new("review-changes", self.tr("Reviewed", "Проверено"))
+                            .icon("icons/check.svg")
                             .compact(true)
                             .disabled(busy)
                             .on_click(cx.listener(|this, _, window, cx| {
@@ -411,6 +412,7 @@ impl ZapRootView {
 
         let clear = || {
             Button::new("clear-queue", self.tr("Clear list", "Очистить список"))
+                .icon("icons/x.svg")
                 .disabled(busy || len == 0)
                 .on_click(cx.listener(|this, _, window, cx| {
                     if !this.verify_queue_click() {
@@ -534,6 +536,13 @@ impl ZapRootView {
                                 .flex()
                                 .items_center()
                                 .gap_2()
+                                .child(
+                                    svg()
+                                        .path("icons/filter.svg")
+                                        .size(px(14.))
+                                        .flex_none()
+                                        .text_color(theme.text_secondary),
+                                )
                                 .child(
                                     div()
                                         .text_size(px(12.5))
@@ -752,6 +761,7 @@ impl ZapRootView {
                                             "filter-clear-btn",
                                             self.tr("Reset", "Сбросить"),
                                         )
+                                        .icon("icons/refresh.svg")
                                         .compact(true)
                                         .variant(ButtonVariant::Ghost)
                                         .disabled(busy)
@@ -917,7 +927,7 @@ impl ZapRootView {
         }
 
         let primary_label = if self.app.dry_run {
-            self.tr("Run preview", "Запустить предпросмотр")
+            self.tr("Run preview", "Проверить файлы")
         } else if self.app.recycle {
             self.tr("Move to Recycle Bin", "Переместить в корзину")
         } else if self.app.shred {

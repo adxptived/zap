@@ -9,3 +9,6 @@ pub mod settings_view;
 pub mod sweep_view;
 
 pub use root::ZapRootView;
+mod storage_scan;
+mod storage_tree;
+mod storage_view;

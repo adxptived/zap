@@ -1,6 +1,6 @@
 //! Zap matte design tokens for the GPUI frontend.
 
-use super::controls::palette::{DARK, LAVENDER, LAVENDER_TEXT, LIGHT};
+use super::controls::palette::{DARK, GRAPHITE, LIGHT, SILVER};
 use gpui::{px, rgb, rgba, Global, Hsla, Pixels, SharedString, WindowAppearance};
 
 #[derive(Clone)]
@@ -51,13 +51,13 @@ impl Theme {
             bg_surface: rgb(s.card).into(),
             bg_hover: rgb(s.hover).into(),
             bg_active: rgb(s.selected).into(),
-            border_subtle: rgba(if dark { 0xFFFFFF14 } else { 0x0F172A18 }).into(),
-            border_strong: rgba(if dark { 0xFFFFFF2A } else { 0x0F172A38 }).into(),
+            border_subtle: rgba(if dark { 0xC8D8F018 } else { 0x1A24381E }).into(),
+            border_strong: rgba(if dark { 0xC8D8F036 } else { 0x1A24384A }).into(),
             text_primary: rgb(s.text).into(),
             text_secondary: rgb(s.secondary).into(),
             text_muted: rgb(s.muted).into(),
-            accent_bg: rgb(LAVENDER[1]).into(),
-            accent_fg: rgb(LAVENDER_TEXT).into(),
+            accent_bg: rgb(if dark { SILVER } else { GRAPHITE }).into(),
+            accent_fg: rgb(if dark { GRAPHITE } else { SILVER }).into(),
             danger: rgb(s.danger).into(),
             danger_soft: rgb(s.warning).into(),
             success: rgb(s.success).into(),

@@ -1,6 +1,6 @@
 use std::rc::Rc;
 
-use gpui::{div, prelude::*, px, App, ElementId, IntoElement, SharedString, Window};
+use gpui::{div, prelude::*, px, svg, App, ElementId, IntoElement, SharedString, Window};
 
 use crate::gpui_ui::theme::Theme;
 
@@ -10,6 +10,7 @@ type SelectHandler = Rc<dyn Fn(&usize, &mut Window, &mut App)>;
 pub struct SegmentedControl {
     id: ElementId,
     options: Vec<SharedString>,
+    icons: Vec<&'static str>,
     selected: usize,
     disabled: bool,
     tabs: bool,
@@ -21,11 +22,17 @@ impl SegmentedControl {
         Self {
             id: id.into(),
             options,
+            icons: Vec::new(),
             selected,
             disabled: false,
             tabs: false,
             on_select: None,
         }
+    }
+
+    pub fn icons(mut self, icons: Vec<&'static str>) -> Self {
+        self.icons = icons;
+        self
     }
 
     pub fn tabs(mut self) -> Self {
@@ -73,6 +80,12 @@ impl RenderOnce for SegmentedControl {
         for (idx, label) in self.options.into_iter().enumerate() {
             let active = idx == self.selected;
             let on_select = self.on_select.clone();
+            let icon = self.icons.get(idx).copied();
+            let fg = if active {
+                theme.text_primary
+            } else {
+                theme.text_secondary
+            };
             let item = div()
                 .id(("seg", idx))
                 .border_1()
@@ -81,14 +94,12 @@ impl RenderOnce for SegmentedControl {
                 } else {
                     gpui::transparent_black()
                 })
+                .flex()
+                .items_center()
+                .justify_center()
+                .gap(px(6.))
                 .when(self.tabs, |el| {
-                    el.flex_1()
-                        .flex()
-                        .items_center()
-                        .justify_center()
-                        .h(px(30.))
-                        .rounded(px(7.))
-                        .text_size(px(12.5))
+                    el.flex_1().h(px(30.)).rounded(px(7.)).text_size(px(12.5))
                 })
                 .when(!self.tabs, |el| {
                     el.px(px(10.)).py(px(4.)).rounded(px(6.)).text_size(px(12.))
@@ -107,11 +118,7 @@ impl RenderOnce for SegmentedControl {
                 } else {
                     gpui::transparent_black()
                 })
-                .text_color(if active {
-                    theme.text_primary
-                } else {
-                    theme.text_secondary
-                })
+                .text_color(fg)
                 .when(!self.disabled, |el| {
                     let hover_bg = theme.bg_active;
                     el.tab_index(0)
@@ -123,6 +130,15 @@ impl RenderOnce for SegmentedControl {
                                 cb(&idx, window, cx);
                             }
                         })
+                })
+                .when_some(icon, |el, path| {
+                    el.child(
+                        svg()
+                            .path(path)
+                            .size(px(if self.tabs { 14. } else { 13. }))
+                            .flex_none()
+                            .text_color(fg),
+                    )
                 })
                 .child(label);
             container = container.child(item);

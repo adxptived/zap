@@ -11,14 +11,16 @@ use crate::gpui_ui::theme::Theme;
 use crate::gpui_ui::views::root::{OpenSelect, UpdateCheckState, ZapRootView};
 use crate::i18n::{self, impact_label, language_label, mode_label};
 
-fn section_card(theme: &Theme, title: &'static str, rows: Vec<AnyElement>) -> AnyElement {
+fn section_card(
+    theme: &Theme,
+    icon: &'static str,
+    title: &'static str,
+    rows: Vec<AnyElement>,
+) -> AnyElement {
     let mut card = div()
         .w_full()
-        .rounded(px(14.))
-        .bg(theme.bg_surface)
-        .border_1()
+        .border_t_1()
         .border_color(theme.border_subtle)
-        .px_4()
         .py_1()
         .flex()
         .flex_col();
@@ -41,11 +43,24 @@ fn section_card(theme: &Theme, title: &'static str, rows: Vec<AnyElement>) -> An
         .child(
             div()
                 .px_1()
-                .text_size(px(12.))
-                .line_height(px(16.))
-                .font_weight(gpui::FontWeight::SEMIBOLD)
-                .text_color(theme.text_muted)
-                .child(title),
+                .flex()
+                .items_center()
+                .gap(px(7.))
+                .child(
+                    gpui::svg()
+                        .path(icon)
+                        .size(px(16.))
+                        .flex_none()
+                        .text_color(theme.text_secondary),
+                )
+                .child(
+                    div()
+                        .text_size(px(16.))
+                        .line_height(px(22.))
+                        .font_weight(gpui::FontWeight::SEMIBOLD)
+                        .text_color(theme.text_primary)
+                        .child(title),
+                ),
         )
         .child(card)
         .into_any_element()
@@ -115,6 +130,12 @@ impl ZapRootView {
             |preset: SettingsPreset, id: &'static str, label: &'static str| {
                 let is_active = active_settings_preset == Some(preset);
                 Button::new(id, label)
+                    .icon(match preset {
+                        SettingsPreset::Auto => "icons/auto.svg",
+                        SettingsPreset::Fast => "icons/zap.svg",
+                        SettingsPreset::Safe => "icons/shield.svg",
+                        SettingsPreset::Quiet => "icons/quiet.svg",
+                    })
                     .variant(if is_active {
                         ButtonVariant::Primary
                     } else {
@@ -129,29 +150,30 @@ impl ZapRootView {
             };
         let profile_hint = match active_settings_preset {
             Some(SettingsPreset::Auto) => self.tr(
-                "Adapts to your CPU automatically · Instant Vacate on · yields on battery.",
-                "Подстраивается под ваш процессор · Instant Vacate вкл · экономия от батареи.",
+                "Adjusts speed to your processor and reduces load on battery power.",
+                "Подбирает скорость под процессор и снижает нагрузку при работе от батареи.",
             ),
             Some(SettingsPreset::Fast) => self.tr(
-                "Maximum speed: up to 16 threads, normal priority, Instant Vacate on.",
-                "Максимум скорости: до 16 потоков, обычный приоритет, Instant Vacate вкл.",
+                "Uses up to 16 threads, even on battery power.",
+                "Использует до 16 потоков даже при работе от батареи.",
             ),
             Some(SettingsPreset::Safe) => self.tr(
-                "Recycle Bin default, balanced load, confirmation above 1 GB / 10k items.",
-                "Корзина по умолчанию, баланс нагрузки, подтверждение свыше 1 ГБ / 10k файлов.",
+                "Moves files to the Recycle Bin. Asks first above 1 GB or 10,000 files.",
+                "Перемещает в корзину. Запрашивает подтверждение свыше 1 ГБ или 10 000 файлов.",
             ),
             Some(SettingsPreset::Quiet) => self.tr(
                 "Lowest CPU and disk impact for quiet background cleanup.",
-                "Минимальная нагрузка на CPU и диск для тихой фоновой очистки.",
+                "Снижает нагрузку на процессор и диск во время очистки.",
             ),
             None => self.tr(
                 "Custom combination of speed, mode, and safety settings.",
-                "Индивидуальная комбинация скорости, режима и защиты.",
+                "Вы настроили параметры вручную.",
             ),
         };
         let settings_presets_card = section_card(
             theme,
-            self.tr("Quick profiles", "Профили настроек"),
+            "icons/auto.svg",
+            self.tr("Quick profiles", "Профиль"),
             vec![div()
                 .w_full()
                 .py_2()
@@ -212,6 +234,7 @@ impl ZapRootView {
 
         let general_card = section_card(
             theme,
+            "icons/settings.svg",
             self.tr("General", "Основные"),
             vec![
                 SettingRow::new(
@@ -239,8 +262,9 @@ impl ZapRootView {
                 .into_any_element(),
                 SettingRow::new(
                     i18n::setting_theme(lang),
-                    SegmentedControl::new("seg-theme", theme_options, theme_selected).on_select(
-                        cx.listener(|this, idx, _, cx| {
+                    SegmentedControl::new("seg-theme", theme_options, theme_selected)
+                        .icons(vec!["icons/monitor.svg", "icons/sun.svg", "icons/moon.svg"])
+                        .on_select(cx.listener(|this, idx, _, cx| {
                             this.app.settings_draft.theme = match *idx {
                                 1 => ThemePreference::Light,
                                 2 => ThemePreference::Dark,
@@ -248,8 +272,7 @@ impl ZapRootView {
                             };
                             this.save_setting(false);
                             cx.notify();
-                        }),
-                    ),
+                        })),
                 )
                 .into_any_element(),
                 SettingRow::new(
@@ -271,24 +294,6 @@ impl ZapRootView {
                     .on_select(cx.listener(|this, idx, window, cx| {
                         this.focus.focus(window);
                         this.toggle_default_mode(*idx);
-                        cx.notify();
-                    })),
-                )
-                .into_any_element(),
-                SettingRow::new(
-                    i18n::setting_shred_passes(lang),
-                    SegmentedControl::new(
-                        "seg-shred-passes",
-                        vec!["1".into(), "3".into(), "7".into()],
-                        shred_pass_selected,
-                    )
-                    .on_select(cx.listener(|this, idx, _, cx| {
-                        this.app.settings_draft.shred_passes = match *idx {
-                            0 => 1,
-                            2 => 7,
-                            _ => 3,
-                        };
-                        this.save_setting(false);
                         cx.notify();
                     })),
                 )
@@ -318,8 +323,27 @@ impl ZapRootView {
         };
         let perf_card = section_card(
             theme,
-            self.tr("Performance & speed", "Производительность и скорость"),
+            "icons/zap.svg",
+            self.tr("Deletion settings", "Параметры удаления"),
             vec![
+                SettingRow::new(
+                    i18n::setting_shred_passes(lang),
+                    SegmentedControl::new(
+                        "seg-shred-passes",
+                        vec!["1".into(), "3".into(), "7".into()],
+                        shred_pass_selected,
+                    )
+                    .on_select(cx.listener(|this, idx, _, cx| {
+                        this.app.settings_draft.shred_passes = match *idx {
+                            0 => 1,
+                            2 => 7,
+                            _ => 3,
+                        };
+                        this.save_setting(false);
+                        cx.notify();
+                    })),
+                )
+                .into_any_element(),
                 SettingRow::new(
                     self.tr("Speed profile", "Профиль скорости"),
                     SegmentedControl::new("seg-impact", impact_options, impact_selected).on_select(
@@ -429,7 +453,7 @@ impl ZapRootView {
             self.tr("Top right", "Справа сверху"),
             self.tr("Bottom left", "Слева снизу"),
             self.tr("Bottom right", "Справа снизу"),
-            self.tr("Custom offsets", "По координатам"),
+            self.tr("Custom position", "По координатам"),
             self.tr("On taskbar", "На панели задач"),
         ];
         let pos = placements
@@ -472,11 +496,11 @@ impl ZapRootView {
             let primary = draft.status.monitor.eq_ignore_ascii_case("primary");
             hud_rows.push(
                 SettingRow::new(
-                    self.tr("Display", "Монитор"),
+                    self.tr("Monitor", "Монитор"),
                     SegmentedControl::new(
                         "status-display",
                         vec![
-                            self.tr("At cursor", "У курсора").into(),
+                            self.tr("With cursor", "С курсором").into(),
                             self.tr("Primary", "Основной").into(),
                         ],
                         usize::from(primary),
@@ -527,8 +551,8 @@ impl ZapRootView {
                 SettingRow::new(
                     if draft.status.placement == Taskbar {
                         self.tr(
-                            "Drag to a free spot on the taskbar",
-                            "Перетащите на свободное место панели",
+                            "Drag the preview to a free spot on the taskbar",
+                            "Перетащите образец на свободное место панели задач",
                         )
                     } else {
                         self.tr(
@@ -536,7 +560,8 @@ impl ZapRootView {
                             "Перетащите образец, чтобы сохранить позицию",
                         )
                     },
-                    Button::new("hud-sample", self.tr("Preview", "Пример"))
+                    Button::new("hud-sample", self.tr("Preview", "Показать"))
+                        .icon("icons/eye.svg")
                         .variant(ButtonVariant::Secondary)
                         .compact(true)
                         .on_click(cx.listener(|this, _, _, cx| {
@@ -586,7 +611,7 @@ impl ZapRootView {
             }
             hud_rows.push(
                 SettingRow::new(
-                    self.tr("Hide result after (s)", "Скрывать итог через (с)"),
+                    self.tr("Show result for (seconds)", "Время показа результата, сек."),
                     Stepper::new("hud-time", draft.status.dwell_seconds as usize, 1, 30).on_change(
                         cx.listener(|this, delta, _, cx| {
                             let status = &mut this.app.settings_draft.status;
@@ -600,9 +625,15 @@ impl ZapRootView {
                 .into_any_element(),
             );
         }
-        let status_card = section_card(theme, self.tr("Status panel", "Панель статуса"), hud_rows);
+        let status_card = section_card(
+            theme,
+            "icons/monitor.svg",
+            self.tr("Status panel", "Панель статуса"),
+            hud_rows,
+        );
         let notifications = section_card(
             theme,
+            "icons/alert-triangle.svg",
             self.tr("Background errors", "Ошибки фоновых операций"),
             vec![
                 SettingRow::new(
@@ -649,10 +680,14 @@ impl ZapRootView {
         );
         let behavior_card = section_card(
             theme,
+            "icons/auto.svg",
             self.tr("Behavior", "Поведение"),
             vec![
                 SettingRow::new(
-                    self.tr("Close after success", "Закрывать после успеха"),
+                    self.tr(
+                        "Close when finished successfully",
+                        "Закрывать окно после успешного удаления",
+                    ),
                     Switch::new("sw-autoclose", draft.auto_close).on_toggle(cx.listener(
                         |this, _, _, cx| {
                             this.app.settings_draft.auto_close ^= true;
@@ -663,7 +698,7 @@ impl ZapRootView {
                 )
                 .into_any_element(),
                 SettingRow::new(
-                    self.tr("Record journal", "Вести журнал"),
+                    self.tr("Save history", "Сохранять историю"),
                     Switch::new("sw-journal", draft.journal).on_toggle(cx.listener(
                         |this, _, _, cx| {
                             this.app.settings_draft.journal ^= true;
@@ -676,6 +711,7 @@ impl ZapRootView {
                 SettingRow::new(
                     self.tr("Windows Recycle Bin", "Корзина Windows"),
                     Button::new("settings-recycle-bin", self.tr("Open", "Открыть"))
+                        .icon("icons/trash.svg")
                         .variant(ButtonVariant::Secondary)
                         .compact(true)
                         .on_click(cx.listener(|this, _, _, cx| {
@@ -818,6 +854,7 @@ impl ZapRootView {
         }
         let safety_card = section_card(
             theme,
+            "icons/shield.svg",
             self.tr("Safety & protection", "Безопасность и защита"),
             safety_rows,
         );
@@ -850,6 +887,7 @@ impl ZapRootView {
                         )
                         .child(
                             Button::new(("reboot-cancel", idx), self.tr("Cancel", "Отменить"))
+                                .icon("icons/x.svg")
                                 .compact(true)
                                 .variant(ButtonVariant::Ghost)
                                 .on_click(cx.listener(move |_, _, _, cx| {
@@ -863,6 +901,7 @@ impl ZapRootView {
                 .collect();
             section_card(
                 theme,
+                "icons/refresh.svg",
                 self.tr(
                     "Pending reboot deletions",
                     "Запланировано удаление при перезагрузке",
@@ -912,6 +951,7 @@ impl ZapRootView {
         }
         let shortcuts_card = section_card(
             theme,
+            "icons/keyboard.svg",
             self.tr("Keyboard shortcuts", "Горячие клавиши"),
             shortcut_rows,
         );
@@ -932,8 +972,31 @@ impl ZapRootView {
             scroll_body = scroll_body
                 .child(settings_presets_card)
                 .child(general_card)
-                .child(perf_card)
-                .child(behavior_card);
+                .child(behavior_card)
+                .child(
+                    div().flex_none().flex().child(
+                        Button::new(
+                            "advanced-performance",
+                            if self.advanced_settings {
+                                self.tr("Hide advanced settings", "Скрыть дополнительные настройки")
+                            } else {
+                                self.tr("Advanced settings", "Дополнительные настройки")
+                            },
+                        )
+                        .icon(if self.advanced_settings {
+                            "icons/chevron-down.svg"
+                        } else {
+                            "icons/next.svg"
+                        })
+                        .variant(ButtonVariant::Ghost)
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.open_select = None;
+                            this.advanced_settings = !this.advanced_settings;
+                            cx.notify();
+                        })),
+                    ),
+                )
+                .when(self.advanced_settings, |el| el.child(perf_card));
         } else if self.settings_tab == 2 {
             scroll_body = scroll_body
                 .child(safety_card)
@@ -948,6 +1011,13 @@ impl ZapRootView {
             let preset_button = |preset: MenuPreset, id: &'static str, label: &'static str| {
                 let is_active = active_preset == Some(preset);
                 Button::new(id, label)
+                    .icon(match preset {
+                        MenuPreset::Standard => "icons/check.svg",
+                        MenuPreset::Minimal => "icons/minus.svg",
+                        MenuPreset::Safe => "icons/shield.svg",
+                        MenuPreset::Full => "icons/shortcuts.svg",
+                        MenuPreset::ShiftOnly => "icons/locked.svg",
+                    })
                     .variant(if is_active {
                         ButtonVariant::Primary
                     } else {
@@ -962,6 +1032,7 @@ impl ZapRootView {
             };
             let presets_card = section_card(
                 theme,
+                "icons/shortcuts.svg",
                 self.tr("Menu presets", "Готовые профили меню"),
                 vec![div()
                     .w_full()
@@ -1014,6 +1085,7 @@ impl ZapRootView {
             let layout_selected = usize::from(menu.layout == MenuLayout::Flat);
             let appearance_card = section_card(
                 theme,
+                "icons/eye.svg",
                 self.tr("Appearance & visibility", "Внешний вид и показ"),
                 vec![
                     SettingRow::new(
@@ -1090,6 +1162,7 @@ impl ZapRootView {
 
             let items_card = section_card(
                 theme,
+                "icons/files.svg",
                 self.tr("File & folder commands", "Команды для файлов и папок"),
                 vec![
                     SettingRow::new(
@@ -1148,6 +1221,7 @@ impl ZapRootView {
 
             let background_card = section_card(
                 theme,
+                "icons/folder.svg",
                 self.tr("Folder background commands", "Команды на фоне открытой папки"),
                 vec![
                     SettingRow::new(
@@ -1309,6 +1383,7 @@ impl ZapRootView {
             }
             let integrations_card = section_card(
                 theme,
+                "icons/external.svg",
                 self.tr("Integrations", "Интеграции"),
                 vec![
                     SettingRow::new(
@@ -1408,6 +1483,7 @@ impl ZapRootView {
                                     "about-download-update",
                                     format!("{} v{latest}", self.tr("Download", "Скачать")),
                                 )
+                                .icon("icons/download.svg")
                                 .variant(ButtonVariant::Primary)
                                 .compact(true)
                                 .on_click(cx.listener(
@@ -1522,6 +1598,7 @@ impl ZapRootView {
                                     i18n::check_for_updates(lang)
                                 },
                             )
+                            .icon("icons/refresh.svg")
                             .variant(ButtonVariant::Primary)
                             .compact(true)
                             .disabled(checking)
@@ -1553,11 +1630,13 @@ impl ZapRootView {
 
             let links_card = section_card(
                 theme,
+                "icons/globe.svg",
                 self.tr("Links & support", "Ссылки и поддержка"),
                 vec![
                     SettingRow::new(
                         self.tr("GitHub repository", "Репозиторий GitHub"),
                         Button::new("about-repo", self.tr("Open", "Открыть"))
+                            .icon("icons/external.svg")
                             .variant(ButtonVariant::Secondary)
                             .compact(true)
                             .on_click(cx.listener(|_, _, _, cx| {
@@ -1569,6 +1648,7 @@ impl ZapRootView {
                     SettingRow::new(
                         self.tr("Releases & Nightly builds", "Релизы и Nightly-сборки"),
                         Button::new("about-releases", self.tr("Open", "Открыть"))
+                            .icon("icons/external.svg")
                             .variant(ButtonVariant::Secondary)
                             .compact(true)
                             .on_click(cx.listener(|_, _, _, cx| {
@@ -1583,6 +1663,7 @@ impl ZapRootView {
                     SettingRow::new(
                         self.tr("Benchmarks", "Бенчмарки"),
                         Button::new("about-benchmarks", self.tr("Open", "Открыть"))
+                            .icon("icons/external.svg")
                             .variant(ButtonVariant::Secondary)
                             .compact(true)
                             .on_click(cx.listener(|_, _, _, cx| {
@@ -1599,6 +1680,7 @@ impl ZapRootView {
                     SettingRow::new(
                         self.tr("Report a bug", "Сообщить об ошибке"),
                         Button::new("about-issues", self.tr("Open", "Открыть"))
+                            .icon("icons/external.svg")
                             .variant(ButtonVariant::Secondary)
                             .compact(true)
                             .on_click(cx.listener(|_, _, _, cx| {
@@ -1649,6 +1731,7 @@ impl ZapRootView {
                     |el, update_menu| {
                         el.child(
                             Button::new("settings-retry", self.tr("Retry save", "Сохранить снова"))
+                                .icon("icons/refresh.svg")
                                 .compact(true)
                                 .on_click(cx.listener(move |this, _, _, cx| {
                                     this.save_setting(update_menu);
@@ -1685,6 +1768,12 @@ impl ZapRootView {
                                 ],
                                 self.settings_tab,
                             )
+                            .icons(vec![
+                                "icons/settings.svg",
+                                "icons/folder.svg",
+                                "icons/shield.svg",
+                                "icons/info.svg",
+                            ])
                             .tabs()
                             .on_select(cx.listener(
                                 |this, idx, _, cx| {

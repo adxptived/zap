@@ -14,34 +14,34 @@ pub struct Surface {
     pub positive: u32,
 }
 pub const DARK: Surface = Surface {
-    base: 0x0B0D12,
-    card: 0x131720,
-    hover: 0x1C2230,
-    selected: 0x242D40,
-    text: 0xF4F6FA,
-    secondary: 0xB8C2D4,
-    muted: 0x94A0B8,
-    danger: 0xFF9E92,
-    warning: 0x2F171A,
-    success: 0x7EC4FF,
-    positive: 0x13263D,
+    base: 0x191A1D,
+    card: 0x232428,
+    hover: 0x2C2D31,
+    selected: 0x35363B,
+    text: 0xF6F6F7,
+    secondary: 0xCACBD0,
+    muted: 0xB1B2B9,
+    danger: 0xFFACA0,
+    warning: 0x321D1D,
+    success: 0xBBCDE2,
+    positive: 0x262C32,
 };
 pub const LIGHT: Surface = Surface {
-    base: 0xF1F4F9,
+    base: 0xF4F4F5,
     card: 0xFFFFFF,
-    hover: 0xE6ECF5,
-    selected: 0xDCE5F2,
-    text: 0x0F141F,
-    secondary: 0x424D61,
-    muted: 0x4E5A70,
-    danger: 0xA82319,
-    warning: 0xFDECEB,
-    success: 0x1B52A6,
-    positive: 0xE3EEFD,
+    hover: 0xE9E9EC,
+    selected: 0xE1E2E6,
+    text: 0x111520,
+    secondary: 0x465063,
+    muted: 0x4E586B,
+    danger: 0x9E261B,
+    warning: 0xFDECE9,
+    success: 0x324E69,
+    positive: 0xE3ECF7,
 };
-/// Luminous cobalt-blue gradient with crisp white foreground (WCAG AA >= 4.9).
-pub const LAVENDER: [u32; 2] = [0x2D6AE0, 0x1D54C4];
-pub const LAVENDER_TEXT: u32 = 0xFFFFFF;
+/// Matte silver on graphite, reversed for light surfaces.
+pub const SILVER: u32 = 0xECEDEF;
+pub const GRAPHITE: u32 = 0x25262A;
 // The supplied reference swatch is a comparison point, not the default
 // button fill. Secondary actions use the current appearance's surface.
 #[cfg(test)]
@@ -77,9 +77,7 @@ mod tests {
             readable(p.success, p.positive);
             readable(p.danger, p.warning);
         }
-        for bg in LAVENDER {
-            readable(LAVENDER_TEXT, bg)
-        }
+        readable(SILVER, GRAPHITE);
         readable(0xFFFFFF, REFERENCE_NEUTRAL);
     }
 }

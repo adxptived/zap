@@ -7,8 +7,8 @@ use gpui::{
 
 use super::theme::Theme;
 
-pub const INITIAL_WIDTH: f32 = 620.0;
-pub const INITIAL_HEIGHT: f32 = 720.0;
+pub const INITIAL_WIDTH: f32 = 844.0;
+pub const INITIAL_HEIGHT: f32 = 684.0;
 pub const MIN_WIDTH: f32 = 560.0;
 pub const MIN_HEIGHT: f32 = 600.0;
 
@@ -29,7 +29,7 @@ pub fn window_options(cx: &mut App) -> WindowOptions {
 pub fn render_titlebar(theme: &Theme) -> impl IntoElement {
     div()
         .id("titlebar")
-        .h(px(38.))
+        .h(px(48.))
         .w_full()
         .flex()
         .items_center()
@@ -47,41 +47,17 @@ pub fn render_titlebar(theme: &Theme) -> impl IntoElement {
                 .items_center()
                 .gap_2()
                 .child(
-                    div()
-                        .size(px(22.))
-                        .rounded(px(6.))
-                        .bg(theme.bg_surface)
-                        .border_1()
-                        .border_color(theme.border_strong)
-                        .flex()
-                        .items_center()
-                        .justify_center()
-                        .child(
-                            svg()
-                                .path("icons/zap.svg")
-                                .size(px(13.))
-                                .text_color(theme.accent_bg),
-                        ),
+                    svg()
+                        .path("icons/zap.svg")
+                        .size(px(23.))
+                        .text_color(theme.text_primary),
                 )
                 .child(
                     div()
-                        .text_size(px(13.))
+                        .text_size(px(19.))
                         .font_weight(gpui::FontWeight::SEMIBOLD)
                         .text_color(theme.text_primary)
                         .child("Zap"),
-                )
-                .child(
-                    div()
-                        .px(px(6.))
-                        .py(px(1.))
-                        .rounded(px(5.))
-                        .bg(theme.bg_surface)
-                        .border_1()
-                        .border_color(theme.border_subtle)
-                        .text_size(px(10.5))
-                        .font_family(theme.font_mono.clone())
-                        .text_color(theme.text_muted)
-                        .child(concat!("v", env!("CARGO_PKG_VERSION"))),
                 ),
         )
         .child(

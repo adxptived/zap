@@ -51,9 +51,9 @@ impl RenderOnce for SettingRow {
         if let Some(desc) = self.description {
             left = left.child(
                 div()
-                    .text_size(px(11.5))
-                    .line_height(px(16.))
-                    .text_color(theme.text_muted)
+                    .text_size(px(12.))
+                    .line_height(px(17.))
+                    .text_color(theme.text_secondary)
                     .child(desc),
             );
         }

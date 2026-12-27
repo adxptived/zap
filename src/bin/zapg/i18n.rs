@@ -39,7 +39,7 @@ pub fn impact_label(impact: Impact, ui_lang: Language) -> &'static str {
 #[cfg_attr(not(windows), allow(dead_code))]
 pub fn mode_label(mode: DefaultMode, ui_lang: Language) -> &'static str {
     match mode {
-        DefaultMode::Delete => pick(ui_lang, "Quick delete", "Быстрое удаление"),
+        DefaultMode::Delete => pick(ui_lang, "Permanent delete", "Удалить навсегда"),
         DefaultMode::Recycle => pick(ui_lang, "Recycle Bin", "В корзину"),
         DefaultMode::Shred => pick(ui_lang, "Shred", "Затирание"),
     }
@@ -102,12 +102,12 @@ pub fn risk_badge_label(badge: &RiskBadge, ui_lang: Language) -> String {
 // Navigation / secondary tools
 #[cfg_attr(not(windows), allow(dead_code))]
 pub fn nav_journal(lang: Language) -> &'static str {
-    pick(lang, "Journal", "Журнал")
+    pick(lang, "History", "История")
 }
 
 #[cfg_attr(not(windows), allow(dead_code))]
 pub fn nav_sweep(lang: Language) -> &'static str {
-    pick(lang, "Sweep", "Очистка")
+    pick(lang, "Cleanup", "Очистка")
 }
 
 #[cfg_attr(not(windows), allow(dead_code))]
@@ -125,8 +125,8 @@ pub fn journal_errors_only(lang: Language) -> &'static str {
 pub fn journal_empty(lang: Language) -> &'static str {
     pick(
         lang,
-        "No journal entries yet.",
-        "Записей в журнале пока нет.",
+        "No operations yet.",
+        "Здесь появятся завершённые операции.",
     )
 }
 
@@ -138,7 +138,7 @@ pub fn journal_30d_header(lang: Language) -> &'static str {
 // Sweep
 #[cfg_attr(not(windows), allow(dead_code))]
 pub fn sweep_scan(lang: Language) -> &'static str {
-    pick(lang, "Scan artifacts", "Найти артефакты")
+    pick(lang, "Scan artifacts", "Найти лишние файлы")
 }
 
 #[cfg_attr(not(windows), allow(dead_code))]
@@ -314,7 +314,7 @@ pub fn setting_instant_vacate_hint(lang: Language) -> &'static str {
 
 #[cfg_attr(not(windows), allow(dead_code))]
 pub fn setting_shred_passes(lang: Language) -> &'static str {
-    pick(lang, "Shred passes", "Проходы затирания")
+    pick(lang, "Shred passes", "Сколько раз перезаписывать данные")
 }
 
 #[cfg_attr(not(windows), allow(dead_code))]

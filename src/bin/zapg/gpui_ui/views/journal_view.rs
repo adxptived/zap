@@ -18,7 +18,9 @@ struct JournalBatch {
 
 fn format_timestamp(raw: &str) -> String {
     // "2026-12-27T15:53:05Z" -> "2026-12-27 · 15:53"
-    if raw.len() >= 16 && raw.as_bytes().get(10) == Some(&b'T') {
+    if raw.get(..16).is_some_and(|prefix| prefix.is_ascii())
+        && raw.as_bytes().get(10) == Some(&b'T')
+    {
         format!("{} · {}", &raw[..10], &raw[11..16])
     } else {
         raw.to_owned()
@@ -78,24 +80,83 @@ fn group_into_batches(entries: Vec<JournalEntry>) -> Vec<JournalBatch> {
     batches
 }
 
+const PAGE: usize = 20;
+
+#[derive(Default)]
+pub(super) struct History {
+    generation: u64,
+    busy: bool,
+    clearing: bool,
+    batches: Vec<JournalBatch>,
+    count: u64,
+    page: usize,
+    has_entries: bool,
+}
+
 impl ZapRootView {
+    pub(super) fn reload_history(&mut self, clear: bool, cx: &mut Context<Self>) {
+        if self.history.clearing {
+            return;
+        }
+        self.history.generation += 1;
+        let generation = self.history.generation;
+        self.history.busy = true;
+        self.history.clearing = clear;
+        self.journal_expanded.clear();
+        self.history.page = 0;
+        self.journal_scroll = Default::default();
+        let errors = self.app.journal_errors_only;
+        let search = self.app.journal_search.clone();
+        let task = cx.background_executor().spawn(async move {
+            if clear {
+                zap::journal::clear()?;
+            }
+            let lines = zap::journal::read_recent(5000)?;
+            let has_entries = !lines.is_empty();
+            let (count, entries) = crate::app::journal_snapshot(lines, errors, &search);
+            Ok::<_, std::io::Error>((count, group_into_batches(entries), has_entries))
+        });
+        cx.spawn(async move |view, cx| {
+            let result = task.await;
+            let _ = view.update(cx, |this, cx| {
+                if generation != this.history.generation {
+                    return;
+                }
+                this.history.busy = false;
+                this.history.clearing = false;
+                match result {
+                    Ok((count, batches, has_entries)) => {
+                        this.history.count = count;
+                        this.history.batches = batches;
+                        this.history.has_entries = has_entries;
+                        if clear {
+                            this.notice =
+                                Some(this.tr("History cleared", "История очищена").to_owned());
+                        }
+                    }
+                    Err(e) => {
+                        this.history.batches.clear();
+                        this.history.count = 0;
+                        this.history.has_entries = false;
+                        this.action_error = Some(e.to_string());
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
     pub fn render_journal(&self, theme: &Theme, cx: &mut Context<Self>) -> impl IntoElement {
         let lang = self.app.lang;
-        let (bytes_30d, files_30d) = self.app.journal_30d_summary();
-        let entries = self.app.load_journal_entries();
-        let has_entries = !entries.is_empty() || files_30d > 0;
-        let batches = group_into_batches(entries);
-
-        let summary_text = if bytes_30d > 0 {
-            format!(
-                "{files_30d} {}  ·  {}",
-                i18n::items_word(lang, files_30d),
-                self.size_label(bytes_30d)
-            )
+        let files = self.history.count;
+        let batches = &self.history.batches;
+        let has_entries = self.history.has_entries && !self.history.busy;
+        let summary_text = if self.history.busy {
+            "…".to_owned()
         } else {
-            format!("{files_30d} {}", i18n::items_word(lang, files_30d))
+            format!("{files} {}", i18n::items_word(lang, files))
         };
-
         let mut list = div()
             .id("journal-scroll")
             .track_scroll(&self.journal_scroll)
@@ -108,7 +169,7 @@ impl ZapRootView {
             .pb_4()
             .gap_2();
 
-        if batches.is_empty() {
+        if self.history.busy || batches.is_empty() {
             list = list.child(
                 div()
                     .flex_1()
@@ -118,10 +179,21 @@ impl ZapRootView {
                     .py_8()
                     .text_size(px(13.))
                     .text_color(theme.text_secondary)
-                    .child(i18n::journal_empty(lang)),
+                    .child(if self.history.busy {
+                        self.tr("Loading…", "Загрузка…")
+                    } else if self.app.journal_errors_only {
+                        self.tr("No errors found", "Ошибок нет")
+                    } else {
+                        i18n::journal_empty(lang)
+                    }),
             );
         } else {
-            for (batch_idx, batch) in batches.into_iter().enumerate() {
+            for (batch_idx, batch) in batches
+                .iter()
+                .enumerate()
+                .skip(self.history.page * PAGE)
+                .take(PAGE)
+            {
                 let count = batch.items.len();
                 let is_multi = count > 1;
                 let expanded = self.journal_expanded.contains(&batch_idx);
@@ -208,10 +280,27 @@ impl ZapRootView {
                                     )
                                     .child(
                                         div()
-                                            .text_size(px(12.5))
-                                            .font_weight(FontWeight::SEMIBOLD)
-                                            .text_color(theme.text_primary)
-                                            .child(localize_action(&batch.action, lang)),
+                                            .flex()
+                                            .items_center()
+                                            .gap(px(5.))
+                                            .child(
+                                                svg()
+                                                    .path(match batch.action.as_str() {
+                                                        "recycle" => "icons/trash.svg",
+                                                        "shred" => "icons/flame.svg",
+                                                        _ => "icons/zap.svg",
+                                                    })
+                                                    .size(px(13.))
+                                                    .flex_none()
+                                                    .text_color(theme.text_secondary),
+                                            )
+                                            .child(
+                                                div()
+                                                    .text_size(px(12.5))
+                                                    .font_weight(FontWeight::SEMIBOLD)
+                                                    .text_color(theme.text_primary)
+                                                    .child(localize_action(&batch.action, lang)),
+                                            ),
                                     ),
                             )
                             .child(
@@ -354,7 +443,7 @@ impl ZapRootView {
                         .flex()
                         .flex_col()
                         .gap_1();
-                    for (item_idx, item) in batch.items.into_iter().take(50).enumerate() {
+                    for (item_idx, item) in batch.items.iter().take(50).enumerate() {
                         let copy_p = item.path.clone();
                         let open_p = item.path.clone();
                         let has_parent = Path::new(&item.path)
@@ -380,7 +469,7 @@ impl ZapRootView {
                                             } else {
                                                 theme.text_secondary
                                             })
-                                            .child(item.path),
+                                            .child(item.path.clone()),
                                     )
                                     .child(
                                         div()
@@ -494,10 +583,11 @@ impl ZapRootView {
                                             "journal-errors-only",
                                             self.app.journal_errors_only,
                                         )
+                                        .disabled(self.history.clearing)
                                         .on_toggle(
                                             cx.listener(|this, _, _, cx| {
                                                 this.app.journal_errors_only ^= true;
-                                                this.journal_expanded.clear();
+                                                this.reload_history(false, cx);
                                                 cx.notify();
                                             }),
                                         ),
@@ -510,18 +600,7 @@ impl ZapRootView {
                                     .variant(ButtonVariant::Danger)
                                     .disabled(!has_entries)
                                     .on_click(cx.listener(|this, _, _, cx| {
-                                        match zap::journal::clear() {
-                                            Ok(()) => {
-                                                this.journal_expanded.clear();
-                                                this.notice = Some(
-                                                    this.tr("Journal cleared", "Журнал очищен")
-                                                        .to_owned(),
-                                                );
-                                            }
-                                            Err(err) => {
-                                                this.action_error = Some(err.to_string());
-                                            }
-                                        }
+                                        this.reload_history(true, cx);
                                         cx.notify();
                                     })),
                             ),
@@ -557,5 +636,61 @@ impl ZapRootView {
                     ),
             )
             .child(list)
+            .when(!self.history.busy && batches.len() > PAGE, |el| {
+                let page = self.history.page;
+                let pages = batches.len().div_ceil(PAGE);
+                el.child(
+                    div()
+                        .flex()
+                        .flex_none()
+                        .justify_center()
+                        .items_center()
+                        .gap_3()
+                        .pb_3()
+                        .child(
+                            Button::new("history-prev", self.tr("Previous", "Назад"))
+                                .icon("icons/arrow-left.svg")
+                                .compact(true)
+                                .disabled(page == 0)
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.history.page = this.history.page.saturating_sub(1);
+                                    this.journal_scroll = Default::default();
+                                    cx.notify();
+                                })),
+                        )
+                        .child(format!("{} / {}", page + 1, pages))
+                        .child(
+                            Button::new("history-next", self.tr("Next", "Далее"))
+                                .icon("icons/next.svg")
+                                .compact(true)
+                                .disabled(page + 1 >= pages)
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.history.page += 1;
+                                    this.journal_scroll = Default::default();
+                                    cx.notify();
+                                })),
+                        ),
+                )
+            })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn history_filter_keeps_summary_and_recent_order() {
+        let ts = humantime::format_rfc3339(std::time::SystemTime::now()).to_string();
+        let mut lines = vec![format!("{ts}\tdelete\terror:locked\tfailed")];
+        lines.extend((0..510).map(|i| format!("{ts}\tdelete\tok\tfile{i}")));
+        let (total, errors) = crate::app::journal_snapshot(lines.clone(), true, "");
+        assert_eq!(total, 510);
+        assert_eq!(errors.len(), 1);
+        let (total, entries) = crate::app::journal_snapshot(lines, false, "");
+        assert_eq!(total, 510);
+        assert_eq!(entries.len(), 500);
+        assert_eq!(entries[0].path, "file509");
+        assert_eq!(group_into_batches(entries).len(), 1);
+        assert_eq!(format_timestamp("aaaaaaaaaaTaaaaé"), "aaaaaaaaaaTaaaaé");
     }
 }

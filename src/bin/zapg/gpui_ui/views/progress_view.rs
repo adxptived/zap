@@ -558,6 +558,11 @@ impl ZapRootView {
                         .gap_2()
                         .child(
                             Button::new("pause-btn", label)
+                                .icon(if self.app.is_paused() {
+                                    "icons/play.svg"
+                                } else {
+                                    "icons/pause.svg"
+                                })
                                 .equal()
                                 .disabled(stopping)
                                 .on_click(cx.listener(|this, _, _, cx| {
@@ -576,6 +581,7 @@ impl ZapRootView {
                                     self.tr("Stop", "Остановить")
                                 },
                             )
+                            .icon("icons/x.svg")
                             .equal()
                             .variant(ButtonVariant::Danger)
                             .disabled(stopping)
@@ -619,6 +625,7 @@ impl ZapRootView {
                         .justify_between()
                         .child(
                             Button::new("errors-prev", self.tr("Previous", "Назад"))
+                                .icon("icons/arrow-left.svg")
                                 .compact(true)
                                 .variant(ButtonVariant::Ghost)
                                 .disabled(range.start == 0)
@@ -637,6 +644,7 @@ impl ZapRootView {
                         )
                         .child(
                             Button::new("errors-next", self.tr("Next", "Далее"))
+                                .icon("icons/next.svg")
                                 .compact(true)
                                 .variant(ButtonVariant::Ghost)
                                 .disabled(range.end == failures)
@@ -674,6 +682,7 @@ impl ZapRootView {
                             "retry-admin-btn",
                             self.tr("Request admin…", "Запросить права…"),
                         )
+                        .icon("icons/shield.svg")
                         .variant(ButtonVariant::Ghost)
                         .compact(true)
                         .disabled(self.app.checking_retry() || !can_retry)
@@ -706,7 +715,8 @@ impl ZapRootView {
                         })),
                     )
                     .child(
-                        Button::new("open-log-btn", self.tr("Journal", "Журнал"))
+                        Button::new("open-log-btn", self.tr("History", "История"))
+                            .icon("icons/history.svg")
                             .variant(ButtonVariant::Ghost)
                             .compact(true)
                             .on_click(cx.listener(|this, _, _, cx| {
@@ -732,6 +742,7 @@ impl ZapRootView {
                             self.tr("Review failed items", "Проверить для повтора")
                         },
                     )
+                    .icon("icons/refresh.svg")
                     .equal()
                     .disabled(self.app.checking_retry() || !can_retry)
                     .on_click(cx.listener(|this, _, window, cx| {
@@ -782,6 +793,11 @@ impl ZapRootView {
                         self.tr("Done", "Готово")
                     },
                 )
+                .icon(if review {
+                    "icons/arrow-left.svg"
+                } else {
+                    "icons/check.svg"
+                })
                 .equal()
                 .variant(ButtonVariant::Primary)
                 .on_click(cx.listener(move |this, _, window, cx| {

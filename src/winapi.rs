@@ -374,6 +374,8 @@ pub struct RawDirEntry<'a> {
     pub name: &'a [u16],
     pub attributes: u32,
     pub size: u64,
+    /// NT directory listings include allocation size. FindFirstFile does not.
+    pub allocated: Option<u64>,
     last_write_time_ticks: u64,
 }
 
@@ -454,6 +456,7 @@ pub(crate) fn for_each_dir_entry_while(
                 name,
                 attributes: data.dwFileAttributes,
                 size: (u64::from(data.nFileSizeHigh) << 32) | u64::from(data.nFileSizeLow),
+                allocated: None,
                 last_write_time_ticks: (u64::from(data.ftLastWriteTime.high) << 32)
                     | u64::from(data.ftLastWriteTime.low),
             })
@@ -493,6 +496,7 @@ const NT_FILE_DIRECTORY_INFORMATION: i32 = 1;
 /// Byte offsets inside `FILE_DIRECTORY_INFORMATION`.
 const DIR_INFO_LAST_WRITE_TIME: usize = 24;
 const DIR_INFO_END_OF_FILE: usize = 40;
+const DIR_INFO_ALLOCATION_SIZE: usize = 48;
 const DIR_INFO_ATTRIBUTES: usize = 56;
 const DIR_INFO_NAME_LENGTH: usize = 60;
 const DIR_INFO_NAME: usize = 64;
@@ -1081,7 +1085,7 @@ impl DirHandle {
     }
 
     /// Like `for_each_entry`, but stops enumeration when the visitor returns false.
-    pub(crate) fn for_each_entry_while(
+    pub fn for_each_entry_while(
         &self,
         mut f: impl FnMut(RawDirEntry<'_>) -> bool,
     ) -> io::Result<()> {
@@ -1135,7 +1139,7 @@ impl DirListing {
         }
         loop {
             if self.offset.is_none() {
-                if self.calls >= 2 && self.buf.len() < 8 * 1024 {
+                if self.calls >= 1 && self.buf.len() < 8 * 1024 {
                     self.buf.resize(8 * 1024, 0);
                 }
                 self.calls += 1;
@@ -1177,7 +1181,7 @@ impl DirListing {
                 ));
             }
             // SAFETY: the fixed header fits; its UTF-16 tail is checked below.
-            let (next, attributes, name_bytes, last_write_time, size, name_ptr) = unsafe {
+            let (next, attributes, name_bytes, last_write_time, size, allocated, name_ptr) = unsafe {
                 let record = self.buf.as_ptr().cast::<u8>().add(offset);
                 let read_u32 = |at: usize| record.add(at).cast::<u32>().read_unaligned();
                 let read_i64 = |at: usize| record.add(at).cast::<i64>().read_unaligned();
@@ -1187,6 +1191,7 @@ impl DirListing {
                     read_u32(DIR_INFO_NAME_LENGTH) as usize,
                     read_i64(DIR_INFO_LAST_WRITE_TIME),
                     read_i64(DIR_INFO_END_OF_FILE) as u64,
+                    read_i64(DIR_INFO_ALLOCATION_SIZE).max(0) as u64,
                     record.add(DIR_INFO_NAME).cast::<u16>(),
                 )
             };
@@ -1209,6 +1214,7 @@ impl DirListing {
                     name,
                     attributes,
                     size,
+                    allocated: Some(allocated),
                     last_write_time_ticks: if last_write_time > 0 {
                         last_write_time as u64
                     } else {
